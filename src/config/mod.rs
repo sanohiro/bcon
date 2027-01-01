@@ -689,17 +689,17 @@ pub struct KeyTable {
 
 impl KeyTable {
     /// Panes and tabs behind one prefix. Every preset but "none" has it.
+    /// The prefix followed by an arrow has swapped panes since 1.x.
     fn builtin() -> Self {
         toml::from_str(r#"
             enter = "ctrl+shift+p"
             once = true
             split_right = "r"
             split_down = "d"
-            pane_left = "left"
-            pane_right = "right"
-            pane_up = "up"
-            pane_down = "down"
-            swap_pane = "s"
+            swap_left = "left"
+            swap_right = "right"
+            swap_up = "up"
+            swap_down = "down"
             zoom_pane = "z"
             equalize_splits = "e"
             close_pane = "x"

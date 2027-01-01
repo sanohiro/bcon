@@ -1027,6 +1027,8 @@ struct KeyTable {
     enter: config::ParsedKeybinds,
     once: bool,
     keys: Bindings,
+    /// The plain arrows swap panes, so the pane navigation keys do too
+    arrows_swap: bool,
     /// Shown while the table is active, in the order of the file
     help: Vec<String>,
 }
@@ -1043,9 +1045,17 @@ impl KeyTable {
             Some(Self {
                 enter: config::ParsedKeybinds::parse(&table.enter),
                 once: table.once, keys: Bindings::new(&keys),
+                arrows_swap: ["left", "right", "up", "down"].iter().all(|arrow|
+                    entries[&format!("swap_{arrow}")].iter().any(|key| key.eq_ignore_ascii_case(arrow))),
                 help: std::iter::once(format!("[{name}] Esc:exit")).chain(help).collect(),
             })
         }).collect()
+    }
+
+    /// Direction to swap panes for a key that the table itself does not list.
+    fn swap_choice(&self, key: &input::evdev::RawKeyEvent, shortcuts: &Bindings) -> Option<pane::NavDirection> {
+        (self.arrows_swap && !self.keys.matches(key) && !key.matches_binding(&self.enter))
+            .then(|| shortcuts.swap_choice(key)).flatten()
     }
 
     /// Accept the keys of the table while the modifiers of the prefix are
@@ -1078,6 +1088,40 @@ fn a_key_table_accepts_keys_while_the_prefix_is_held() {
     assert_eq!(press(25, held), (false, true), "the prefix again, not p");
     assert_eq!(press(19, (true, false, false)), (false, false), "Ctrl+R");
     assert_eq!(press(16, held), (false, false), "q is not in the table");
+}
+
+/// `Ctrl+Shift+P` and a direction swap panes as in 1.x.
+#[test]
+fn the_built_in_key_table_keeps_the_directions_for_swapping() {
+    use pane::NavDirection::*;
+    use xkbcommon::xkb::keysyms;
+    let table = &KeyTable::load(&config::Config::default())[0];
+    let choice = |keys: &config::KeybindConfig, keycode, keysym, held| {
+        let key = input::evdev::RawKeyEvent {
+            alternate: None, keypad: None, num_lock: false, mods_super: false, repeat_chord_changed: false,
+            keycode, action: input::KeyAction::Press, time_usec: 0, keysym, xkb_state: 0, utf8: "".into(),
+            is_press: true, mods_ctrl: held, mods_shift: held, mods_alt: false,
+        };
+        table.swap_choice(&key, &Bindings::new(keys)).or_else(||
+            table.keys.swap.iter().find(|(_, keys)| key.matches_binding(keys)).map(|(direction, _)| *direction))
+    };
+    let (default, vim) = (config::KeybindConfig::default(), config::KeybindConfig::vim_preset());
+    for held in [false, true] {
+        for (code, sym, direction) in [(105, keysyms::KEY_Left, Left), (106, keysyms::KEY_Right, Right),
+                                       (103, keysyms::KEY_Up, Up), (108, keysyms::KEY_Down, Down)] {
+            assert_eq!(choice(&default, code, sym, held), Some(direction));
+        }
+        for (code, sym, direction) in [(35, keysyms::KEY_h, Left), (38, keysyms::KEY_l, Right),
+                                       (37, keysyms::KEY_k, Up), (36, keysyms::KEY_j, Down)] {
+            assert_eq!(choice(&vim, code, sym, held), Some(direction));
+            assert_eq!(choice(&default, code, sym, held), None);
+        }
+        assert_eq!(choice(&vim, 19, keysyms::KEY_r, held), None);
+    }
+    // The chord for moving between panes wins over the plain key of the table.
+    let keys = config::KeybindConfig { pane_down: vec!["ctrl+shift+n".into()], ..default };
+    assert_eq!(choice(&keys, 49, keysyms::KEY_N, true), Some(Down));
+    assert_eq!(choice(&keys, 49, keysyms::KEY_n, false), None);
 }
 
 /// Arrange the help of a key table: on one line if it fits, otherwise in columns.
@@ -4180,10 +4224,18 @@ Install seatd/logind or run as root (or set BCON_BACKEND=vt when root). Error: {
             while let Some(mut event) = pending_input.pop_front() {
                 end_key_mode!();
                 let table = key_mode.map(|(index, _)| &key_tables[index]);
-                if let (Some(table), input::evdev::InputEvent::Key(raw)) = (table, &mut event) {
-                    if raw.is_press { table.forget_held_prefix(raw); }
-                }
                 let shortcuts = &bindings;
+                let mut swap_direction = None;
+                if let (Some(table), input::evdev::InputEvent::Key(raw)) = (table, &mut event) {
+                    if raw.action == input::KeyAction::Press && pending_swap.is_none() {
+                        swap_direction = table.swap_choice(raw, shortcuts);
+                    }
+                    if swap_direction.is_some() {
+                        key_mode = key_mode.map(|(index, used)| (index, used || table.once));
+                    } else if raw.is_press {
+                        table.forget_held_prefix(raw);
+                    }
+                }
                 let bindings = table.map_or(shortcuts, |table| &table.keys);
                 if let input::evdev::InputEvent::Mouse(input::MouseEvent::Hold(resting)) = event {
                     // A touch stops the motion where it is. Lifting without
@@ -4232,7 +4284,6 @@ Install seatd/logind or run as root (or set BCON_BACKEND=vt when root). Error: {
                 }
                 // Keep modifier releases paired with the original key presses.
                 // Unrelated input cancels the prompt and follows normal dispatch.
-                let mut swap_direction = None;
                 if let Some((_, deadline)) = pending_swap {
                     use input::evdev::InputEvent;
                     use xkbcommon::xkb::keysyms;
@@ -4428,7 +4479,7 @@ Install seatd/logind or run as root (or set BCON_BACKEND=vt when root). Error: {
                             continue;
                         }
                     }
-                    // A direction for the swap prompt needs no key in the table.
+                    // A direction for swapping needs no key in the table.
                     if let Some(table) = table.filter(|_| swap_direction.is_none()) {
                         use input::KeyAction::Repeat;
                         if input::is_modifier_keysym(raw.keysym) { continue; }

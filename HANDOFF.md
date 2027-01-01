@@ -57,7 +57,8 @@ review of all settings and approved these changes:
 - The help bar of a key table keeps the order of the file and wraps.
 - The user tried the result on the VM on January 1, 2027, kept
   `hide_when_typing` on and approved a key table by default: `bcon` on
-  `Ctrl+Shift+P` (`KeyTable::builtin`). Swapping panes moved to `S` in it.
+  `Ctrl+Shift+P` (`KeyTable::builtin`). Released keys must not change even in
+  2.0, so an arrow (or a pane navigation key) still swaps panes in it.
 - Not decided: turning `terminal.ime` on when Fcitx5 is installed.
 - Not run: the QEMU cases. `url-copy` in `tests/automation/qemu/run.py` was
   rewritten for the labels, and the swap case for the key table.

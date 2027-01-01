@@ -623,19 +623,19 @@ class Guest:
             # The application keeps modified arrows even with an adjacent pane.
             self.keys("alt+shift+left alt+shift+right alt+shift+up alt+shift+down ctrl+shift+x")
             def prompt(im):
-                # Only the swap toast has a second line of text.
-                return im.crop((716, 722, 1004, 742)).convert("L").getextrema()[1] > 130
+                # The bar of the key table covers the last rows.
+                return im.crop((8, 722, 1004, 766)).convert("L").getextrema()[1] > 130
 
-            self.keys("ctrl+shift+p s")
+            self.keys("ctrl+shift+p")
             self.expect("swap-prompt", prompt)
             self.key("esc")
             self.expect("swap-cancel", lambda im: not prompt(im) and marker(im, False))
-            self.keys("ctrl+shift+p s")
+            self.keys("ctrl+shift+p")
             self.key("left")
             self.expect("swap-left", lambda im: marker(im, True) and not marker(im, False))
             # Keep both modifiers pressed between the prefix and direction.
             for code, down in [("ctrl", True), ("shift", True), ("p", True), ("p", False),
-                               ("s", True), ("s", False), ("right", True), ("right", False), ("shift", False), ("ctrl", False)]:
+                               ("right", True), ("right", False), ("shift", False), ("ctrl", False)]:
                 key = {"type": "qcode", "data": code}
                 self.qmp("input-send-event", events=[
                     {"type": "key", "data": {"key": key, "down": down}}

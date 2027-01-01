@@ -43,6 +43,8 @@ passthrough. Users who need persistent sessions can run tmux or screen.
 - Do not add features that are off or unbound by default. Nobody finds them,
   they still need maintenance, and a long list of options does not make users
   happier. bcon should be pleasant to use without any configuration.
+- Keep the keys of released versions working as they did, also in a major
+  release. New features use keys that were free.
 - Give users control over features they may want to enable or disable.
 - Make normal startup fast without tuning. Choose optimizations automatically
   based on the environment. Do not add CLI flags, environment variables or

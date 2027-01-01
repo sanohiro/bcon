@@ -34,7 +34,7 @@ start a different configured shortcut.
 | Close Pane | `Ctrl+Shift+W` | same | `Alt+Shift+W` | Close active pane |
 | Pane Navigate | `Ctrl+Shift+Arrow` | `Ctrl+Shift+H/J/K/L` | `Ctrl+Shift+Arrow` | Move focus between panes |
 | Panes and tabs | `Ctrl+Shift+P` | same | same | Show the [single keys for panes and tabs](#panes-and-tabs-with-single-keys) |
-| Swap Panes | `Ctrl+Shift+P`, `S`, then `Arrow` | `Ctrl+Shift+P`, `S`, then `H/J/K/L` or `Arrow` | same | Exchange positions with a neighbor and keep focus on the moved pane |
+| Swap Panes | `Ctrl+Shift+P` then `Arrow` | `Ctrl+Shift+P` then `H/J/K/L` or `Arrow` | same | Exchange positions with a neighbor and keep focus on the moved pane |
 | Pane Resize | `Ctrl+Shift+Alt+Arrow` | `Ctrl+Shift+Alt+H/J/K/L` | `Ctrl+Shift+Alt+Arrow` | Resize active pane |
 | Zoom Pane | `Ctrl+Shift+Z` | same | same | Toggle pane zoom |
 | New Tab | `Ctrl+Shift+T` | same | same | Open new tab |
@@ -53,8 +53,7 @@ Choose a column with `preset` in `[keybinds]`, and a key for [any other action](
 | Key | Action |
 |-----|--------|
 | `R` / `D` | Split to the right / down |
-| `Arrow` | Move to another pane |
-| `S`, then `Arrow` | [Swap panes](#swap-panes) |
+| `Arrow` | [Swap panes](#swap-panes) |
 | `Z` | Zoom the pane |
 | `E` | Give the panes equal sizes |
 | `X` | Close the pane |
@@ -99,8 +98,8 @@ whole, and OSC 8 links by their target. Change the key with `hints` in
 
 ## Swap panes
 
-Press `Ctrl+Shift+P`, then `S`, and choose a neighbor with an arrow within
-four seconds. You may keep `Ctrl+Shift` held. Press `Esc` to cancel. The pane navigation keys also choose a direction, so the Vim
+Press `Ctrl+Shift+P` and choose a neighbor with an arrow. You may keep
+`Ctrl+Shift` held. Press `Esc` to cancel. The pane navigation keys also choose a direction, so the Vim
 preset accepts `H/J/K/L`. Focus follows the moved pane and the split ratios stay fixed.
 The defaults also leave `Alt+Shift+Arrow` available to applications in splits.
 
@@ -110,7 +109,7 @@ focused pane, including even splits that differ by one pixel due to rounding.
 Resize commands leave the split ratio unchanged while zoomed. At the outer edge
 of the layout the command leaves the panes and focus in place.
 
-Set `swap_pane` under `[keybinds]` to start with one key. Optional direct shortcuts `swap_left`, `swap_right`, `swap_up`
+Set `swap_pane` under `[keybinds]` for a prefix that only swaps panes. Optional direct shortcuts `swap_left`, `swap_right`, `swap_up`
 and `swap_down` are unbound by default. Remove any explicit bindings
 such as `alt+shift+left` from older settings to release those keys.
 

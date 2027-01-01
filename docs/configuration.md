@@ -79,7 +79,7 @@ Existing files keep working. `bcon --check-config` lists the settings that have 
 | `copy_url` in `[keybinds]` | `hints`. Its [labels](keybinds.md#copy-with-labels) include links |
 | `scale` in `[appearance]` | `size` in `[font]` |
 
-`--init-config` of 1.x wrote every shortcut into the file, so later changes to the defaults do not reach it. To follow them, replace the lines under `[keybinds]` that you never changed with one line, for example `preset = "default"`. `Ctrl+Shift+P` used to swap panes. It now opens the [keys for panes and tabs](keybinds.md#panes-and-tabs-with-single-keys), with swapping on `S`. Files that still contain the line for `swap_pane` keep the old behavior. Emacs users should write `preset = "emacs"`, which also leaves `Alt` with digits to applications.
+`--init-config` of 1.x wrote every shortcut into the file, so later changes to the defaults do not reach it. To follow them, replace the lines under `[keybinds]` that you never changed with one line, for example `preset = "default"`. `Ctrl+Shift+P` and an arrow still swap panes. The same prefix now also offers [more keys for panes and tabs](keybinds.md#panes-and-tabs-with-single-keys), unless the file contains a line for `swap_pane` with this key. Emacs users should write `preset = "emacs"`, which also leaves `Alt` with digits to applications.
 
 These defaults changed. Each line restores the behavior of 1.x:
 
@@ -98,7 +98,7 @@ command_finish = false
 previous_prompt = []
 next_prompt = []
 select_tab = []
-swap_pane = "ctrl+shift+p"   # Replaces the keys for panes and tabs
+swap_pane = "ctrl+shift+p"   # Only swap panes, without the other keys
 ```
 
 ## Copy recent or historical command output
