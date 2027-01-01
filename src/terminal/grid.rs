@@ -1976,6 +1976,13 @@ pub struct CursorAppearance {
     pub blink: bool,
 }
 
+#[derive(Debug, Clone, PartialEq)]
+pub struct FinishedCommand {
+    pub command: String,
+    pub time: std::time::Duration,
+    pub exit_code: Option<i32>,
+}
+
 /// Shell integration state (OSC 133)
 #[derive(Debug, Clone, Default)]
 pub struct ShellState {
@@ -1985,6 +1992,12 @@ pub struct ShellState {
     pub command_row: Option<usize>,
     /// Last command exit code
     pub last_exit_code: Option<i32>,
+    /// Where the prompt ended (OSC 133 B)
+    pub(super) input: Option<(u64, usize)>,
+    /// Command line and start time of the running command
+    pub(super) running: Option<(String, std::time::Instant)>,
+    /// Commands that ran long enough to report, until the main loop takes them
+    pub finished: Vec<FinishedCommand>,
     /// Absolute row and column of OSC 133 C and D, with an exclusive end.
     pub(super) output: [Option<(u64, usize)>; 2],
     pub(super) pending_prompt: Option<(u64, usize)>,
@@ -2197,6 +2210,8 @@ pub struct Grid {
     pub cursor: CursorAppearance,
     /// Shell integration
     pub shell: ShellState,
+    /// Shortest command to report when it finishes
+    pub report_commands: Option<std::time::Duration>,
     /// Keyboard protocol
     pub keyboard: KeyboardState,
     /// Dynamic colors
@@ -2357,6 +2372,7 @@ impl Grid {
             sync_deadline: None,
             cursor: CursorAppearance::default(),
             shell: ShellState::default(),
+            report_commands: None,
             keyboard: KeyboardState::default(),
             colors: DynamicColors::default(),
             default_colors: DefaultColors { fg: (255, 255, 255), bg: (0, 0, 0), cursor: (255, 255, 255), selection_bg: (0, 0, 0) },

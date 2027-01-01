@@ -193,11 +193,15 @@ device = "auto"              # "auto" は各 GPU を probe して接続中のデ
 
 [notifications]
 enabled = true               # OSC 9/99/777 通知を有効化 (デフォルト: true)
+command_finish = "never"     # コマンドの終了を通知: "never"、"unfocused" (別のペイン、タブ、コンソールを見ているとき)、"always"
+command_finish_after = 5     # この秒数以上かかったコマンドだけを通知
 
 [paths]
 screenshot_dir = "~/Pictures"
 clipboard_file = ""          # 既定はメモリに保存
 ```
+
+`command_finish` を使うには、シェルが OSC 133 でコマンドの開始と終了を伝える必要があります。fish 4 は標準で対応しています。ほかのシェルではシェル統合スクリプトを使ってください。
 
 一般ユーザーで実行する場合は `paths.clipboard_file` に本人だけが読み書きできるファイルを指定できます。
 

@@ -15,6 +15,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `mouse.wheel_natural_scroll` reverses the wheel of mice.
 - [Settings for pointing devices](docs/configuration.md#mouse-and-touchpad-settings): acceleration, left-handed use, scrolling distance, button scrolling and middle button emulation in `[mouse]`, and click, tap and drag behavior in the new `[touchpad]` section. They apply as soon as you save the file.
 - `keyboard.numlock` turns Num Lock on or off at startup.
+- `notifications.command_finish = "unfocused"` reports commands that ran for five seconds or more in another pane or tab, with their result and time. The shell must support OSC 133.
 - `Ctrl+Shift+O` [labels the paths, links, hashes and numbers](docs/keybinds.md#copy-with-labels) on screen. Type a label to copy the text, with `Shift` to paste it too.
 - `Alt+1` to `Alt+9` switch to a tab by its number, and `Ctrl+Shift+Alt+T` names the tab. The Emacs preset leaves `Alt` with digits to applications. Set `keybinds.select_tab = []` to turn the keys off.
 - Rectangular selection: drag with `Ctrl+Alt` held, or press `Ctrl+V` in copy mode.

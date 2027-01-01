@@ -1791,6 +1791,23 @@ impl<'a> Performer<'a> {
         }
     }
 
+    /// First row of the command line, as shown after the prompt
+    fn typed_command(&mut self) -> Option<String> {
+        let (row, col) = self.grid.shell.input.take()?;
+        let oldest = self.grid.scrollback_total() - self.grid.scrollback_len() as u64;
+        let index = usize::try_from(row.checked_sub(oldest)?).ok()?;
+        if index >= self.grid.scrollback_len() + self.grid.rows() { return None; }
+        let (mut line, mut columns) = (String::new(), Vec::new());
+        self.grid.search_line(index, &mut line, &mut columns);
+        let start = columns.partition_point(|&(start, _)| usize::from(start) < col);
+        let end = line.trim_end().len();
+        // Text set apart at the right edge is a second prompt.
+        if end > start && usize::from(columns[end - 1].1) + 2 >= self.grid.cols() {
+            if let Some(gap) = line[start..end].rfind("   ") { line.truncate(start + gap); }
+        }
+        Some(line.split_off(start))
+    }
+
     /// OSC 133 - Shell Integration (iTerm2/FinalTerm compatible)
     fn handle_osc_133(&mut self, params: &[&[u8]]) {
         if params.len() < 2 {
@@ -1824,10 +1841,17 @@ impl<'a> Performer<'a> {
             "B" => {
                 // Prompt ended, command input starts
                 trace!("Shell integration: prompt ended, command input starts");
+                self.grid.shell.input = Some(position);
             }
             "C" => {
                 // Command started (user pressed enter)
                 trace!("Shell integration: command execution started");
+                let reported = params[2..].iter().find_map(|param| param.strip_prefix(b"cmdline_url="))
+                    .and_then(|url| String::from_utf8(percent_decode(url)).ok());
+                let command = reported.or_else(|| self.typed_command()).unwrap_or_default();
+                let command = command.lines().next().unwrap_or_default().trim()
+                    .chars().filter(|c| !c.is_control()).take(200).collect();
+                self.grid.shell.running = Some((command, std::time::Instant::now()));
                 self.grid.shell.output = [Some(position), None];
                 self.grid.shell.command_row = Some(self.grid.cursor_row);
             }
@@ -1855,6 +1879,13 @@ impl<'a> Performer<'a> {
                     }
                 }
                 self.grid.shell.last_exit_code = exit_code;
+                if let Some((command, start)) = self.grid.shell.running.take() {
+                    let time = start.elapsed();
+                    let finished = &mut self.grid.shell.finished;
+                    if self.grid.report_commands.is_some_and(|least| time >= least) && finished.len() < 32 {
+                        finished.push(super::grid::FinishedCommand { command, time, exit_code });
+                    }
+                }
                 self.grid.shell.command_row = None;
             }
             _ => {

@@ -945,6 +945,8 @@ fn configure_terminal(term: &mut terminal::Terminal, cfg: &config::Config, cell_
     term.refresh_indexed_images();
     term.grid.scroll_on_input = cfg.terminal.scroll_on_input;
     term.set_notifications_enabled(cfg.notifications.enabled);
+    term.grid.report_commands = (cfg.notifications.command_finish != config::CommandFinish::Never)
+        .then(|| Duration::from_secs(cfg.notifications.command_finish_after));
     term.allow_kitty_remote = cfg.security.allow_kitty_remote;
     term.allow_clipboard_read = cfg.security.allow_clipboard_read;
 }
@@ -5729,9 +5731,18 @@ Install seatd/logind or run as root (or set BCON_BACKEND=vt when root). Error: {
             }
         }
 
+        let focused_pane = (restore.master && !display_paused).then(|| tab_mgr.active_pane_id());
         for pane in tab_mgr.tabs.iter_mut().flat_map(|tab| tab.panes.values_mut()) {
             let term = &mut pane.terminal;
             needs_redraw |= term.advance_search();
+            for done in std::mem::take(&mut term.grid.shell.finished) {
+                let wanted = match cfg.notifications.command_finish {
+                    config::CommandFinish::Never => false,
+                    config::CommandFinish::Unfocused => focused_pane != Some(pane.id),
+                    config::CommandFinish::Always => true,
+                };
+                if wanted { term.notify_command(done); }
+            }
             // Detect new notifications and create toast entries (skip when muted)
             let current_seq = term.notification_seq;
             needs_redraw |= notification_panel_open && current_seq > term.last_notification_seq;

@@ -872,11 +872,25 @@ impl Default for TerminalConfig {
 pub struct NotificationConfig {
     /// Enable notification system (OSC 9/99/777). Default: true
     pub enabled: bool,
+    /// When to report that a long command finished (OSC 133). Default: never
+    pub command_finish: CommandFinish,
+    /// Seconds a command must run to be reported. Default: 5
+    pub command_finish_after: u64,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CommandFinish {
+    #[default]
+    Never,
+    /// Only for panes without keyboard focus or while another console is shown
+    Unfocused,
+    Always,
 }
 
 impl Default for NotificationConfig {
     fn default() -> Self {
-        Self { enabled: true }
+        Self { enabled: true, command_finish: CommandFinish::Never, command_finish_after: 5 }
     }
 }
 

@@ -18,7 +18,10 @@ wait for its release.
   `Ctrl+Shift+Alt+T` names one (`SearchState::naming`, `Tab::name`).
 - Done: `Ctrl+Shift+O` labels paths, links, hashes and numbers
   (`src/hints.rs`, `Terminal::visible_targets`).
-- Next: notifications when a long command finishes, then the rest of the survey.
+- Done: `notifications.command_finish` reports long commands (OSC 133), off by
+  default as in kitty and Ghostty (`Terminal::notify_command`).
+- Next: the rest of the survey, such as dimming inactive panes, equal splits,
+  a key that clears the history and a scroll position indicator.
 
 ## How text looks (done)
 

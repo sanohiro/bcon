@@ -1408,6 +1408,27 @@ impl Terminal {
         self.clipboard.set_path(path);
     }
 
+    /// Add a notification about the command that has just finished.
+    pub fn notify_command(&mut self, done: grid::FinishedCommand) {
+        if !self.notifications_enabled { return; }
+        let grid::FinishedCommand { command, time, exit_code } = done;
+        let title = match exit_code {
+            Some(code) if code != 0 => format!("Command failed ({code})"),
+            _ => "Command finished".to_string(),
+        };
+        let time = match time.as_secs() {
+            s @ 0..60 => format!("{s} s"),
+            s @ 60..3600 => format!("{} min {} s", s / 60, s % 60),
+            s => format!("{} h {} min", s / 3600, s / 60 % 60),
+        };
+        let body = if command.is_empty() { time } else { format!("{command} ({time})") };
+        self.notifications.push_back(Notification {
+            live: None, id: None, title, body, urgency: 1, timestamp: std::time::Instant::now(),
+        });
+        self.notification_seq += 1;
+        if self.notifications.len() > MAX_NOTIFICATIONS { self.notifications.pop_front(); }
+    }
+
     pub fn set_notifications_enabled(&mut self, enabled: bool) {
         self.notifications_enabled = enabled;
         if !enabled {
@@ -7744,6 +7765,46 @@ mod review_regression_tests {
         feed(&mut t, b"\x1b]66;w=3;abc\x07\x1b]66;s=2;X\x07");
         assert_eq!(t.grid.cell(0, 11).ch(), 'c');
         assert_eq!(t.grid.cell(1, 0).ch(), 'X');
+    }
+
+    #[test]
+    fn finished_commands_carry_their_text_time_and_result() {
+        let run = |bytes: &str| {
+            let mut t = term(30, 4, b"");
+            t.grid.report_commands = Some(std::time::Duration::ZERO);
+            feed(&mut t, bytes.as_bytes());
+            let done = std::mem::take(&mut t.grid.shell.finished);
+            (t, done)
+        };
+        let (mut t, done) = run("\x1b]133;A\x07日 $ \x1b]133;B\x07make 全部\r\n\x1b]133;C\x07out\r\n\x1b]133;D;2\x07\x1b]133;A\x07$ ");
+        assert_eq!((done[0].command.as_str(), done[0].exit_code), ("make 全部", Some(2)));
+        for (seconds, body) in [(59, "make (59 s)"), (83, "make (1 min 23 s)"), (7500, "make (2 h 5 min)")] {
+            t.notify_command(grid::FinishedCommand { command: "make".into(), time: std::time::Duration::from_secs(seconds), exit_code: Some(2) });
+            let last = t.notifications.back().unwrap();
+            assert_eq!((last.title.as_str(), last.body.as_str()), ("Command failed (2)", body));
+        }
+        // The shell can report the command itself.
+        let (mut t, done) = run("$ \x1b]133;B\x07x\r\n\x1b]133;C;cmdline_url=sleep%2010%0Als\x07\x1b]133;D;0\x07");
+        assert_eq!(done[0].command, "sleep 10");
+        t.notify_command(grid::FinishedCommand { command: String::new(), time: std::time::Duration::from_secs(5), exit_code: Some(0) });
+        let last = t.notifications.back().unwrap();
+        assert_eq!((last.title.as_str(), last.body.as_str()), ("Command finished", "5 s"));
+        // An empty prompt and a second D report nothing.
+        assert!(run("\x1b]133;A\x07$ \x1b]133;B\x07\r\n\x1b]133;D\x07").1.is_empty());
+        // Typed ahead, two commands finish at once.
+        let one = |name: &str, code: i32| format!("\x1b]133;B\x07{name}\r\n\x1b]133;C\x07\x1b]133;D;{code}\x07");
+        let done = run(&(one("make", 1) + &one("ls", 0))).1;
+        assert_eq!(done.iter().map(|d| (d.command.as_str(), d.exit_code)).collect::<Vec<_>>(), [("make", Some(1)), ("ls", Some(0))]);
+        // A prompt at the right edge is not part of the command.
+        for (typed, command) in [("make  a", "make  a"), ("echo   a", "echo   a")] {
+            assert_eq!(run(&one(&format!("{typed}\x1b[24G~/src\x1b[3G"), 0)).1[0].command, command);
+            assert_eq!(run(&one(typed, 0)).1[0].command, command);
+        }
+        // Short commands are not kept.
+        let mut t = term(30, 4, b"");
+        t.grid.report_commands = Some(std::time::Duration::from_secs(5));
+        feed(&mut t, one("ls", 0).as_bytes());
+        assert!(t.grid.shell.finished.is_empty());
     }
 
     #[test]

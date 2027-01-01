@@ -194,11 +194,15 @@ device = "auto"              # "auto" probes each GPU and selects one with a con
 
 [notifications]
 enabled = true               # Enable OSC 9/99/777 notifications (default: true)
+command_finish = "never"     # Report finished commands: "never", "unfocused" (other panes, tabs and consoles) or "always"
+command_finish_after = 5     # Only commands that ran for at least this many seconds
 
 [paths]
 screenshot_dir = "~/Pictures"
 clipboard_file = ""          # Use memory for the clipboard (default)
 ```
+
+`command_finish` needs a shell that reports commands through OSC 133. Fish 4 does so by itself, other shells through their shell integration scripts.
 
 Unprivileged sessions can set `paths.clipboard_file` to a private file owned by the user.
 
