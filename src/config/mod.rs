@@ -233,6 +233,8 @@ pub struct MouseConfig {
     /// Values > 1.0 make the cursor faster, < 1.0 slower.
     /// Recommended: 1.5–2.0 for 4K displays.
     pub speed: f64,
+    /// Integer artwork scale for the mouse pointer, independent of motion.
+    pub pointer_scale: i32,
     /// Enable tap-to-click on touchpads (default: true)
     pub tap_to_click: bool,
     /// Enable natural (reverse) scrolling on touchpads (default: false)
@@ -251,6 +253,7 @@ impl Default for MouseConfig {
     fn default() -> Self {
         Self {
             speed: 1.0,
+            pointer_scale: 1,
             tap_to_click: true,
             natural_scroll: false,
             disable_while_typing: true,
@@ -1544,6 +1547,7 @@ impl Config {
 # [mouse]
 # speed = 1.0                # Cursor speed multiplier (default: 1.0)
 #                            # Recommended: 1.5-2.0 for 4K displays
+# pointer_scale = 1          # Mouse pointer size multiplier (1-4)
 # tap_to_click = true        # Enable tap-to-click on touchpads
 # natural_scroll = false     # Enable natural (reverse) scrolling
 # disable_while_typing = true # Disable touchpad while typing

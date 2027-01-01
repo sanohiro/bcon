@@ -85,3 +85,18 @@ fn checking_a_fifo_does_not_wait_for_a_writer() {
     assert!(!result.status.success());
     assert!(String::from_utf8_lossy(&result.stderr).contains("regular configuration file"));
 }
+
+#[test]
+fn pointer_scale_accepts_whole_factors_one_through_four() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("config.toml");
+    for (value, valid) in [("1", true), ("2", true), ("4", true), ("0", false), ("5", false), ("1.5", false)] {
+        std::fs::write(&path, format!("[mouse]\npointer_scale = {value}")).unwrap();
+        let result = Command::new(env!("CARGO_BIN_EXE_bcon"))
+            .env("BCON_CONFIG", &path)
+            .arg("--check-config")
+            .output()
+            .unwrap();
+        assert_eq!(result.status.success(), valid, "pointer_scale = {value}");
+    }
+}

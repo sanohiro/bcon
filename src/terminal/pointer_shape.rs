@@ -33,9 +33,9 @@ impl PointerShape {
     }
 
     /// Bounds of the software overlay, including its outline and hotspot.
-    pub fn bounds(self, x: i32, y: i32) -> [i32; 4] {
+    pub fn bounds(self, x: i32, y: i32, scale: i32) -> [i32; 4] {
         let (mut left, mut top, mut right, mut bottom) = (0, 0, 0, 0);
-        self.draw(|dx, dy, w, h, _| {
+        self.draw(scale, |dx, dy, w, h, _| {
             left = left.min(dx);
             top = top.min(dy);
             right = right.max(dx + w);
@@ -45,7 +45,7 @@ impl PointerShape {
     }
 
     /// White rectangles relative to the hotspot, painted over a black outline.
-    pub fn draw(self, mut rect: impl FnMut(i32, i32, i32, i32, bool)) {
+    pub fn draw(self, scale: i32, mut rect: impl FnMut(i32, i32, i32, i32, bool)) {
         let parts: &[(i32, i32, i32, i32)] = match self {
             Self::EwResize | Self::NsResize => &[
                 (-7, 0, 15, 1), (-6, -1, 1, 3), (6, -1, 1, 3),
@@ -70,7 +70,10 @@ impl PointerShape {
         for outline in [1, 0] {
             for &(x, y, w, h) in parts {
                 let (x, y, w, h) = if self == Self::NsResize { (y, x, h, w) } else { (x, y, w, h) };
-                rect(x - outline, y - outline, w + 2 * outline, h + 2 * outline, outline == 0);
+                // Keep the hotspot inside the same source pixel at every scale.
+                let offset = (scale - 1) / 2;
+                rect((x - outline) * scale - offset, (y - outline) * scale - offset,
+                     (w + 2 * outline) * scale, (h + 2 * outline) * scale, outline == 0);
             }
         }
     }
@@ -82,6 +85,13 @@ fn resize_cursor_names_and_bounds() {
     for shape in [EwResize, NsResize] {
         assert_eq!(PointerShape::parse(shape.name().as_bytes()), Some(shape));
     }
-    assert_eq!(EwResize.bounds(0, 0), [-8, -4, 17, 9]);
-    assert_eq!(NsResize.bounds(0, 0), [-4, -8, 9, 17]);
+    assert_eq!(EwResize.bounds(0, 0, 1), [-8, -4, 17, 9]);
+    assert_eq!(NsResize.bounds(0, 0, 1), [-4, -8, 9, 17]);
+}
+
+#[test]
+fn pointer_damage_tracks_scaled_artwork() {
+    assert_eq!(PointerShape::Arrow.bounds(0, 0, 1), [-1, -1, 12, 17]);
+    assert_eq!(PointerShape::Arrow.bounds(5, 6, 2), [3, 4, 24, 34]);
+    assert_eq!(PointerShape::Text.bounds(0, 0, 3), [-13, -22, 27, 45]);
 }

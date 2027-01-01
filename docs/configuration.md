@@ -64,6 +64,8 @@ Set `copy_last_output = "ctrl+shift+o"` under `[keybinds]` to try it. All preset
 
 Set `copy_url = "ctrl+shift+g"` under `[keybinds]` to list visible links in the focused pane. This action is unbound by default. Press 1–9 to copy, Left, Right or the scroll wheel to change pages, or Esc to cancel. An OSC 8 target takes precedence over its displayed label. No external application is launched. Plain text links support HTTP, HTTPS, FTP, FTPS, SFTP and file schemes in any letter case. Copying preserves the original spelling.
 
+Set `pointer_scale = 2` under `[mouse]` to double the pointer on a high-density display. The scale applies to all pointer shapes, including pane resize handles. It leaves pointer speed and the terminal text cursor unchanged. If the hardware cursor plane cannot fit the scaled shapes, bcon draws the pointer in software.
+
 Under `[mouse]`, `word_delimiters` adds characters to the default whitespace boundaries used for double-click selection. Paths stay intact by default. With `select_quoted = true`, double-click inside matching single or double quotes to select the contents, including spaces and visible soft wraps. With `hide_when_typing = true`, pressing a printable key (including Shift) hides the pointer unless dragging or holding Ctrl, Alt or Super. Movement, clicks and scrolling restore it.
 
 Clicks on scrollback stay local. When part of the live screen is visible, mouse reports on those rows use the application’s coordinates. Wheel and trackpad scrolling stay local until you return to the bottom.
@@ -172,6 +174,7 @@ xkb_options = "ctrl:nocaps"  # XKB options (Caps Lock as Ctrl)
 word_delimiters = ""
 select_quoted = false
 hide_when_typing = false
+pointer_scale = 1            # Pointer size multiplier (1-4, default 1)
 hide_after_ms = 0           # Idle pointer timeout in ms. Zero disables it.
 speed = 1.0                  # Cursor speed multiplier (default: 1.0)
                              # Auto-scaled by resolution (e.g. 2.0x on 4K)

@@ -44,6 +44,10 @@ impl Diagnostics {
 
     pub fn finish(mut self, mut cfg: Config) -> (Config, Self) {
         self.check_keys(&cfg.keybinds);
+        if !(1..=4).contains(&cfg.mouse.pointer_scale) {
+            self.errors.push("mouse.pointer_scale must be an integer from 1 to 4".into());
+            cfg.mouse.pointer_scale = 1;
+        }
         let display = &cfg.display;
         self.check_display(
             "display",
