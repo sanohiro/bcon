@@ -1,9 +1,9 @@
-//! History motion that outlasts the input that caused it: coasting after
-//! the fingers have left the touchpad, and half-page steps.
+//! History motion between input events: following fingers on the touchpad,
+//! coasting after they have left, and half-page steps.
 //!
 //! Distances are in rows and positive values move towards the live screen.
 //! Positions follow elapsed time, so late frames do not change where a
-//! motion ends. Every motion ends on a whole row.
+//! motion ends. Motion without fingers ends on a whole row.
 use crate::pane::PaneId;
 use std::collections::VecDeque;
 use std::time::{Duration, Instant};
@@ -88,7 +88,12 @@ enum Shape {
     Settle,
     /// Let the eye follow a jump asked for by a key.
     Page,
+    /// The last two reports of moving fingers, with the rows covered.
+    Follow { from: Option<(Instant, f64)>, to: (Instant, f64) },
 }
+
+/// Fingers that report less often are followed report by report.
+const REPORT_GAP: Duration = Duration::from_millis(24);
 
 pub struct Glide {
     pub pane: PaneId,
@@ -101,6 +106,9 @@ pub struct Glide {
     distance: f64,
     moved: f64,
     shape: Shape,
+    /// Time of the last frame, and how far the frames are from a refresh.
+    last: Option<Instant>,
+    phase: Option<Duration>,
 }
 
 impl Glide {
@@ -119,21 +127,64 @@ impl Glide {
         } else {
             (Shape::Settle, 0.1)
         };
-        Some(Self { pane, stream, pointer, start, duration: Duration::from_secs_f64(seconds), distance, moved: 0.0, shape })
+        Some(Self { pane, stream, pointer, start, duration: Duration::from_secs_f64(seconds), distance, moved: 0.0, shape, last: None, phase: None })
     }
 
     /// Complete the clipped row in the direction of the last motion. A wheel
     /// does not report when it stops, so `start` lies after a short wait.
     pub fn align(pane: PaneId, stream: u64, pointer: (f64, f64), direction: f64, clipped: f64, start: Instant) -> Self {
         Self { pane, stream, pointer, start, duration: Duration::from_millis(100),
-            distance: if direction > 0.0 { 1.0 - clipped } else { -clipped }, moved: 0.0, shape: Shape::Settle }
+            distance: if direction > 0.0 { 1.0 - clipped } else { -clipped }, moved: 0.0, shape: Shape::Settle, last: None, phase: None }
     }
 
     /// Move by whole rows, plus what is `left` of an earlier step. Holding
     /// the key then runs smoothly and stops at the last row asked for.
     pub fn page(pane: PaneId, pointer: (f64, f64), rows: f64, left: f64, start: Instant) -> Self {
         Self { pane, stream: 0, pointer, start, duration: Duration::from_millis(150),
-            distance: rows + left, moved: 0.0, shape: Shape::Page }
+            distance: rows + left, moved: 0.0, shape: Shape::Page, last: None, phase: None }
+    }
+
+    /// Follow fingers that moved by `rows`.
+    pub fn follow(pane: PaneId, stream: u64, pointer: (f64, f64), rows: f64, at: Instant) -> Self {
+        Self { pane, stream, pointer, start: at, duration: Duration::ZERO, distance: rows, moved: 0.0,
+            shape: Shape::Follow { from: None, to: (at, rows) }, last: None, phase: None }
+    }
+
+    /// Add a report to a motion that follows fingers.
+    pub fn report(&mut self, rows: f64, at: Instant) -> bool {
+        let Shape::Follow { from, to } = &mut self.shape else { return false };
+        // Some pads split a movement into events with the same time.
+        if at > to.0 { *from = Some(*to); }
+        self.distance += rows;
+        *to = (at.max(to.0), self.distance);
+        true
+    }
+
+    /// Rows that fingers covered before they left, but no frame has shown.
+    pub fn unshown(&self) -> f64 {
+        match self.shape {
+            Shape::Follow { .. } => self.forward(self.distance - self.moved),
+            _ => 0.0,
+        }
+    }
+
+    /// Reports come every 7 to 11 ms, so some frames get one more than
+    /// others. Show where the fingers were half a report before the frame.
+    /// The latest report is that old on average, so this adds no delay.
+    fn finger_position(&self, now: Instant) -> Option<f64> {
+        let Shape::Follow { from: Some(from), to } = self.shape else { return None };
+        let gap = (to.0 - from.0).as_secs_f64();
+        let age = now.saturating_duration_since(from.0).as_secs_f64() / gap;
+        (gap < REPORT_GAP.as_secs_f64() && age < 2.5)
+            .then(|| from.1 + (to.1 - from.1) * (age - 0.5).clamp(0.0, 1.5))
+    }
+
+    /// Fingers that stop may already be passed. Do not go back for that.
+    fn forward(&self, step: f64) -> f64 {
+        match self.shape {
+            Shape::Follow { from: Some(from), to } if step * (to.1 - from.1) < 0.0 => 0.0,
+            _ => step,
+        }
     }
 
     /// Rows still ahead of a half-page step.
@@ -141,15 +192,32 @@ impl Glide {
         matches!(self.shape, Shape::Page).then_some(self.distance - self.moved)
     }
 
+    /// A hand on the pad stops this motion.
+    pub fn coasts(&self) -> bool { matches!(self.shape, Shape::Fling { .. } | Shape::Settle) }
+
     fn elapsed(&self, now: Instant) -> f64 {
         now.saturating_duration_since(self.start).min(self.duration).as_secs_f64()
     }
 
     pub fn finished(&self, now: Instant) -> bool {
+        // Keep the speed for the next report.
+        if let Shape::Follow { to, .. } = self.shape { return now.saturating_duration_since(to.0) >= REPORT_GAP * 2; }
         now.saturating_duration_since(self.start) >= self.duration
     }
 
-    /// Rows to move for a frame drawn at `now`.
+    /// The time a frame drawn at `now` should show. Frames start a varying
+    /// time after a refresh but are seen at even intervals, so keep the
+    /// distance to the `refresh` that the first one had.
+    pub fn frame_time(&mut self, now: Instant, refresh: Option<Instant>) -> Instant {
+        let at = match refresh {
+            Some(refresh) if matches!(self.shape, Shape::Follow { .. }) => refresh,
+            Some(refresh) => refresh + *self.phase.get_or_insert(now.saturating_duration_since(refresh)),
+            None => now,
+        };
+        *self.last.insert(self.last.map_or(at, |last| last.max(at)))
+    }
+
+    /// Rows to move for a frame that shows the time `now`.
     pub fn advance(&mut self, now: Instant) -> f64 {
         let position = if self.finished(now) { self.distance } else {
             let elapsed = self.elapsed(now);
@@ -162,10 +230,11 @@ impl Glide {
                     let left = 1.0 - elapsed / self.duration.as_secs_f64();
                     self.distance * (1.0 - left.powi(3))
                 }
+                Shape::Follow { .. } => self.finger_position(now).unwrap_or(self.distance),
             }
         };
-        let step = position - self.moved;
-        self.moved = position;
+        let step = self.forward(position - self.moved);
+        self.moved += step;
         step
     }
 
@@ -197,6 +266,74 @@ pub fn boost(speed: f64, caught: Option<(f64, Instant)>, now: Instant) -> f64 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Steps of 60 Hz frames while reports of one row come every 8 ms.
+    fn follow(lift: usize, frames: u32) -> (Glide, Vec<f64>) {
+        let (start, ms) = (Instant::now(), |ms: f64| Duration::from_secs_f64(ms / 1000.0));
+        let mut glide = Glide::follow(PANE, 1, (0., 0.), 1.0, start);
+        let (mut reports, mut steps) = (1, vec![]);
+        for frame in 0..frames {
+            let now = start + ms(5.0) + Duration::from_micros(16_667) * frame;
+            while reports < lift && start + ms(8.0) * reports as u32 <= now {
+                assert!(glide.report(1.0, start + ms(8.0) * reports as u32));
+                reports += 1;
+            }
+            steps.push(glide.advance(now));
+        }
+        (glide, steps)
+    }
+
+    #[test]
+    fn fingers_move_the_view_evenly_between_reports() {
+        let (_, steps) = follow(usize::MAX, 60);
+        // The first report is shown at once.
+        assert_eq!(steps[0], 1.0);
+        assert!(steps[2..].iter().all(|step| (step - 16.667 / 8.0).abs() < 0.01), "{steps:?}");
+        // No further behind than the latest report is on average.
+        let shown: f64 = steps.iter().sum();
+        assert!((shown - (1.0 + (5.0 + 16.667 * 59.0) / 8.0 - 0.5)).abs() < 0.01, "{shown}");
+    }
+
+    #[test]
+    fn fingers_that_stop_do_not_bounce_the_view() {
+        for lift in 20..40 {
+            let (glide, steps) = follow(lift, 40);
+            assert!(steps.iter().all(|step| *step >= 0.0), "{steps:?}");
+            let shown: f64 = steps.iter().sum();
+            assert!((0.0..=0.5 + 1e-9).contains(&(shown - lift as f64)), "{lift} reports, {shown} rows");
+            assert_eq!(glide.unshown(), 0.0);
+        }
+        // Lifting right after a report leaves rows for the coasting to show.
+        let (mut glide, steps) = follow(15, 10);
+        assert!(glide.report(1.0, Instant::now() + Duration::from_secs(1)));
+        assert!((glide.unshown() - (16.0 - steps.iter().sum::<f64>())).abs() < 1e-9);
+    }
+
+    #[test]
+    fn slow_reports_and_sudden_turns_are_followed() {
+        let (start, gap) = (Instant::now(), Duration::from_millis(40));
+        let mut glide = Glide::follow(PANE, 1, (0., 0.), 1.0, start);
+        assert_eq!(glide.advance(start), 1.0);
+        assert!(glide.report(1.0, start + gap));
+        assert_eq!(glide.advance(start + gap), 1.0);
+        for i in 1..9 { assert!(glide.report(-1.0, start + gap + Duration::from_millis(8) * i)); }
+        let end = start + gap + Duration::from_millis(8 * 8 + 30);
+        assert_eq!(glide.advance(end), -8.0);
+        assert!(!glide.finished(end) && glide.finished(end + Duration::from_millis(20)));
+    }
+
+    #[test]
+    fn coasting_ignores_when_in_a_refresh_a_frame_starts() {
+        let (start, period) = (Instant::now(), Duration::from_micros(16_667));
+        let mut glide = Glide::new(PANE, 1, (0., 0.), 60.0, 0.0, start).unwrap();
+        let times: Vec<_> = (0..20).map(|i| {
+            let refresh = start + period * i;
+            glide.frame_time(refresh + Duration::from_micros(300 + 700 * u64::from(i % 4)), Some(refresh))
+        }).collect();
+        assert!(times.windows(2).all(|t| t[1] - t[0] == period));
+        // Losing the refresh must not turn time back.
+        assert!(glide.frame_time(times[19] - period / 2, None) == times[19]);
+    }
 
     const PANE: PaneId = PaneId(1);
 

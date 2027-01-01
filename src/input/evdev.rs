@@ -519,7 +519,7 @@ pub enum MouseEvent {
     /// Negative values scroll up or left. Local history uses lines.
     /// `release` holds the lines per second of fingers that left in motion,
     /// and how long ago they last moved.
-    Scroll { axis: Axis, finger: bool, lines: f64, notches: f64, release: Option<(f64, Duration)>, x: f64, y: f64, stream: u64 },
+    Scroll { axis: Axis, finger: bool, lines: f64, notches: f64, release: Option<(f64, Duration)>, x: f64, y: f64, stream: u64, at: Instant },
     /// Fingers rest on the touchpad (true) or stopped resting (false).
     Hold(bool),
     /// libinput was suspended after a dispatch error.
@@ -1190,6 +1190,10 @@ impl EvdevKeyboard {
                             let previous = self.stream;
                             let stream = self.pointer_stream(scroll.device(), source);
                             if stream != previous { self.trail = Trail::default(); }
+                            let age = crate::latency::monotonic_usec()
+                                .map_or(0, |now| now.saturating_sub(scroll.time_usec()));
+                            let now = Instant::now();
+                            let at = now.checked_sub(Duration::from_micros(age)).unwrap_or(now);
                             for axis in [Axis::Vertical, Axis::Horizontal] {
                                 let (notches, lines_per_notch) = match &scroll {
                                     PointerEvent::ScrollWheel(s) if s.has_axis(axis) =>
@@ -1220,7 +1224,7 @@ impl EvdevKeyboard {
                                     }
                                     let notches = notches * factor;
                                     events.push_back(InputEvent::Mouse(MouseEvent::Scroll {
-                                        axis, finger, lines: notches * lines_per_notch, notches, release, x, y, stream,
+                                        axis, finger, lines: notches * lines_per_notch, notches, release, x, y, stream, at,
                                     }));
                                 }
                             }
@@ -1318,7 +1322,7 @@ impl EvdevKeyboard {
                             let (x, y) = self.logical_mouse();
                             events.push_back(InputEvent::Mouse(MouseEvent::Scroll {
                                 axis: Axis::Vertical, finger: true, lines: 0.0, notches: 0.0, release: None,
-                                x, y, stream: self.stream,
+                                x, y, stream: self.stream, at: Instant::now(),
                             }));
                         }
                         // A mouse or touchpad going away (Bluetooth sleep)

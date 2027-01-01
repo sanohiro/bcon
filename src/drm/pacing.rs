@@ -15,6 +15,8 @@ pub struct Pacing {
     flipped: Option<Instant>,
     /// Frames in a row that each took one refresh period.
     steady: u32,
+    /// Recent flips in a row that were whole refresh periods apart.
+    regular: u32,
     /// Time from starting a frame to handing it to the display.
     cost: Duration,
     slack: Duration,
@@ -26,7 +28,7 @@ pub struct Pacing {
 
 impl Default for Pacing {
     fn default() -> Self {
-        Self { flipped: None, steady: 0, cost: Duration::ZERO, slack: MIN_SLACK, pause: 0, started: None, aim: None }
+        Self { flipped: None, steady: 0, regular: 0, cost: Duration::ZERO, slack: MIN_SLACK, pause: 0, started: None, aim: None }
     }
 }
 
@@ -37,6 +39,15 @@ impl Pacing {
         if self.steady < 3 || self.pause > 0 || budget > period / 2 { return None; }
         let next = self.flipped? + period;
         (now < next).then(|| next - budget)
+    }
+
+    /// The last refresh of a display that has shown regular ones lately.
+    /// Motion measured from it advances evenly, whenever a frame is drawn.
+    pub fn refresh(&self, now: Instant, period: Duration) -> Option<Instant> {
+        let last = self.flipped.filter(|_| self.regular >= 2)?;
+        let passed = now.saturating_duration_since(last).as_nanos() / period.as_nanos();
+        // The mode's rate is rounded, so do not count far ahead.
+        (passed < 4).then(|| last + period * passed as u32)
     }
 
     pub fn started(&mut self, now: Instant, period: Duration) {
@@ -69,6 +80,11 @@ impl Pacing {
             self.slack = self.slack.saturating_sub(Duration::from_micros(1)).max(MIN_SLACK);
         }
         self.steady = if one { self.steady + 1 } else { 0 };
+        if let Some(interval) = interval.filter(|i| *i < period * 4) {
+            let periods = interval.as_secs_f64() / period.as_secs_f64();
+            let whole = periods > 0.5 && (periods - periods.round()).abs() < 0.1;
+            self.regular = if whole { self.regular + 1 } else { 0 };
+        }
     }
 }
 
@@ -191,5 +207,22 @@ mod tests {
             let missed = ((now - start).as_secs_f64() / PERIOD.as_secs_f64()).round() as u32 - 6000;
             assert!(missed <= 6, "{gpu} ms: {missed}");
         }
+    }
+
+    #[test]
+    fn refreshes_are_known_only_on_a_regular_display() {
+        let (mut pacing, start) = (Pacing::default(), Instant::now());
+        for i in [1, 2, 4] { pacing.flipped(start + PERIOD * i, PERIOD); }
+        let last = start + PERIOD * 4;
+        assert_eq!(pacing.refresh(last + ms(2.0), PERIOD), Some(last));
+        assert_eq!(pacing.refresh(last + PERIOD * 2 + ms(2.0), PERIOD), Some(last + PERIOD * 2));
+        // The event can arrive before the time it reports.
+        assert_eq!(pacing.refresh(last - ms(1.0), PERIOD), Some(last));
+        assert_eq!(pacing.refresh(last + PERIOD * 5, PERIOD), None);
+        // A pause says nothing. A virtual display that flips at once does.
+        pacing.flipped(last + ms(500.0), PERIOD);
+        assert!(pacing.refresh(last + ms(501.0), PERIOD).is_some());
+        pacing.flipped(last + ms(507.0), PERIOD);
+        assert!(pacing.refresh(last + ms(508.0), PERIOD).is_none());
     }
 }
