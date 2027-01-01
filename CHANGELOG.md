@@ -20,6 +20,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 - Underlines leave a gap around descenders such as g and y, so double and curly underlines no longer cross the letters. Japanese, Chinese and Korean text keeps a continuous line.
 - Icons from the Mono variants of Nerd Fonts use the blank cell after them and appear at the usual size. Automatic detection prefers the other variants.
+- Dim text is easier to read. It keeps two thirds of its contrast instead of half, similar to kitty and Alacritty.
 - The shades ░▒▓ are evenly spaced. On black, ░ was much too bright.
 - Rounded Powerline separators have sharper edges.
 

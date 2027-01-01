@@ -13,6 +13,7 @@ changes and the rejected ones. All judgments used screenshots, not a panel.
 - Ligature pieces: `pieces_join` in `src/font/shaper.rs`. Joined glyphs have
   their own atlas entries, stretched to the rounded cell (`GlyphKey::joined`).
 - Underline gaps: `clear_spans` and `keep_line` in `src/main.rs`.
+- Dim text keeps two thirds of its contrast (`faint` in `src/main.rs`).
 - Icons of Mono Nerd Fonts: `widen_icon` in `src/font/lcd_atlas.rs`.
 - Generated symbols: `src/drawing/blocks.rs` and `src/drawing/branch.rs`.
 - On January 1, 860 unit and two CLI tests passed on ARM64 (root and user) and

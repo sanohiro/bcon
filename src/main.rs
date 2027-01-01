@@ -349,17 +349,18 @@ fn decorations_scale_with_large_cells() {
     assert_eq!([16., 20., 28., 38., 60.].map(decoration_height), [1., 1., 1., 2., 3.]);
 }
 
-/// Faint text (SGR 2) moves halfway to its background, so it stays weaker
-/// than normal text on light themes too.
+/// Faint text (SGR 2) moves a third of the way to its background, so it stays
+/// weaker than normal text on light themes too. Halfway was hard to read on black.
 fn faint(fg: [f32; 4], bg: [f32; 4]) -> [f32; 4] {
-    [(fg[0] + bg[0]) * 0.5, (fg[1] + bg[1]) * 0.5, (fg[2] + bg[2]) * 0.5, fg[3]]
+    let mix = |i: usize| (2. * fg[i] + bg[i]) / 3.;
+    [mix(0), mix(1), mix(2), fg[3]]
 }
 
 #[test]
 fn faint_text_loses_contrast_on_dark_and_light_backgrounds() {
     let (black, white) = ([0., 0., 0., 1.], [1.; 4]);
-    assert_eq!(faint(white, black), [0.5, 0.5, 0.5, 1.]);
-    assert_eq!(faint(black, white), [0.5, 0.5, 0.5, 1.]);
+    assert_eq!(faint(white, black), [2. / 3., 2. / 3., 2. / 3., 1.]);
+    assert_eq!(faint(black, white), [1. / 3., 1. / 3., 1. / 3., 1.]);
 }
 
 struct BlockText {
