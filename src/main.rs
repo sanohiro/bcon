@@ -356,6 +356,51 @@ fn decoration_height(cell_h: f32) -> f32 {
     (cell_h * 0.05).round().max(1.0)
 }
 
+/// Parts of a line outside the marked glyph columns and a margin around them.
+/// Leave out pieces up to `sliver` wide, such as the inside of a descender.
+fn clear_spans(ink: &[bool], margin: usize, sliver: usize) -> impl Iterator<Item = (f32, f32)> + '_ {
+    let mut next = 0;
+    std::iter::from_fn(move || loop {
+        let start = next;
+        if start >= ink.len() { return None; }
+        let hit = ink[start..].iter().position(|&i| i).map(|i| start + i);
+        let end = hit.map_or(ink.len(), |hit| hit.saturating_sub(margin).max(start));
+        next = hit.map_or(ink.len(), |hit| {
+            hit + ink[hit..].iter().take_while(|&&i| i).count() + margin
+        });
+        if end - start > sliver || (start == 0 && end == ink.len()) {
+            return Some((start as f32, end as f32));
+        }
+    })
+}
+
+/// A short run can consist of nothing but descenders. Its line may carry a
+/// diagnostic, so draw it across them instead of dropping it.
+fn keep_line(ink: &mut [bool], margin: usize, sliver: usize) {
+    if clear_spans(ink, margin, sliver).next().is_none() {
+        ink.fill(false);
+    }
+}
+
+#[test]
+fn underlines_leave_room_around_descenders() {
+    let spans = |ink: &str, margin| {
+        clear_spans(&ink.bytes().map(|b| b == b'#').collect::<Vec<_>>(), margin, 2 * margin).collect::<Vec<_>>()
+    };
+    assert_eq!(spans("..", 1), [(0., 2.)]);
+    assert_eq!(spans("....#.....", 1), [(0., 3.), (6., 10.)]);
+    assert_eq!(spans(".....#..#.....", 1), [(0., 4.), (10., 14.)]);
+    assert_eq!(spans("#........#", 2), []);
+    assert_eq!(spans("#.........#", 2), [(3., 8.)]);
+    assert_eq!(spans("###", 1), []);
+    let mut ink = [false, true, true, true, false];
+    keep_line(&mut ink, 1, 2);
+    assert_eq!(ink, [false; 5]);
+    let mut ink = [true, false, false, false, false, false];
+    keep_line(&mut ink, 1, 2);
+    assert!(ink[0]);
+}
+
 #[test]
 fn decorations_scale_with_large_cells() {
     assert_eq!([16., 20., 28., 38., 60.].map(decoration_height), [1., 1., 1., 2., 3.]);
@@ -2919,6 +2964,7 @@ Install seatd/logind or run as root (or set BCON_BACKEND=vt when root). Error: {
         first_underline: usize,
     }
     let mut row_paint = Vec::new();
+    let mut ink = Vec::new();
     let mut previous_background = None;
 
     // A search has its own Fcitx context and receiver. Delayed commits
@@ -7714,6 +7760,7 @@ Install seatd/logind or run as root (or set BCON_BACKEND=vt when root). Error: {
                 }
             }
 
+            let row_glyphs = row_start..text_renderer.instance_count();
             // Glyph quads are opaque. Lines drawn first lost the pixels where
             // descenders and kanji touch them. The background pass already
             // located the first decorated cell.
@@ -7783,86 +7830,62 @@ Install seatd/logind or run as root (or set BCON_BACKEND=vt when root). Error: {
                 let run_y = margin_y + row as f32 * cell_h;
                 let underline_y = run_y + cell_h - 1.0 - line_h;
 
+                // Leave gaps around descenders. Ideographs and drawn symbols
+                // reach the line all the time, so it stays whole below them.
+                let margin = line_h as usize;
+                let mut mark = |renderer: &gpu::LcdTextRendererInstanced, top: f32, height: f32, sliver: usize| {
+                    ink.clear();
+                    ink.resize(run_w.round() as usize, false);
+                    renderer.mark_ink(row_glyphs.clone(), [top, top + height], run_x, &mut ink, &glyph_atlas);
+                    for col in run_start..run_end {
+                        let cell = term.display_cell(row, col);
+                        if cell.width != 1 || cell.ch() >= '\u{2500}' {
+                            let x = |col: usize| ((col - run_start) as f32 * cell_w).round() as usize;
+                            ink[x(col)..x(col + 1)].fill(false);
+                        }
+                    }
+                    keep_line(&mut ink, margin, sliver);
+                };
+
                 // Draw according to underline style
+                use terminal::grid::UnderlineStyle;
                 match run_style {
-                    terminal::grid::UnderlineStyle::None => {
-                        // Single line for hyperlinks
-                        if run_has_hyperlink {
-                            text_renderer.push_rect(
-                                run_x,
-                                underline_y,
-                                run_w,
-                                line_h,
-                                run_color,
-                                &glyph_atlas,
-                            );
+                    // Single line for hyperlinks
+                    UnderlineStyle::None | UnderlineStyle::Single => {
+                        mark(&text_renderer, underline_y, line_h, 2 * margin);
+                        for (start, end) in clear_spans(&ink, margin, 2 * margin) {
+                            text_renderer.push_rect(run_x + start, underline_y, end - start, line_h, run_color, &glyph_atlas);
                         }
                     }
-                    terminal::grid::UnderlineStyle::Single => {
-                        text_renderer.push_rect(
-                            run_x,
-                            underline_y,
-                            run_w,
-                            line_h,
-                            run_color,
-                            &glyph_atlas,
-                        );
+                    UnderlineStyle::Double => {
+                        mark(&text_renderer, underline_y - 2.0 * line_h, 3.0 * line_h, 2 * margin);
+                        for (start, end) in clear_spans(&ink, margin, 2 * margin) {
+                            for y in [underline_y - 2.0 * line_h, underline_y] {
+                                text_renderer.push_rect(run_x + start, y, end - start, line_h, run_color, &glyph_atlas);
+                            }
+                        }
                     }
-                    terminal::grid::UnderlineStyle::Double => {
-                        text_renderer.push_rect(
-                            run_x,
-                            underline_y - 2.0 * line_h,
-                            run_w,
-                            line_h,
-                            run_color,
-                            &glyph_atlas,
-                        );
-                        text_renderer.push_rect(
-                            run_x,
-                            underline_y,
-                            run_w,
-                            line_h,
-                            run_color,
-                            &glyph_atlas,
-                        );
-                    }
-                    terminal::grid::UnderlineStyle::Curly => {
+                    UnderlineStyle::Curly => {
                         let wave = CurlyWave::new(cell_w, cell_h, ascent);
-                        curly_renderer.push_curly(
-                            run_x, run_y + wave.top, run_w, cell_h - wave.top, run_color,
-                            wave.amplitude, wave.wavelength, wave.thickness, run_y + wave.center,
-                        );
-                    }
-                    terminal::grid::UnderlineStyle::Dotted => {
-                        let dot_size = line_h;
-                        let gap = 2.0 * line_h;
-                        let mut dx = run_x;
-                        while dx < run_x + run_w {
-                            text_renderer.push_rect(
-                                dx,
-                                underline_y,
-                                dot_size.min(run_x + run_w - dx),
-                                line_h,
-                                run_color,
-                                &glyph_atlas,
+                        // Less than half a wave looks like a stray speck.
+                        let sliver = (wave.wavelength / 2.) as usize - 1;
+                        mark(&text_renderer, run_y + wave.top, cell_h - wave.top, sliver);
+                        for span in clear_spans(&ink, margin, sliver) {
+                            curly_renderer.push_curly(
+                                run_x, run_y + wave.top, run_w, cell_h - wave.top, run_color,
+                                wave.amplitude, wave.wavelength, wave.thickness, run_y + wave.center, span,
                             );
-                            dx += dot_size + gap;
                         }
                     }
-                    terminal::grid::UnderlineStyle::Dashed => {
-                        let dash_len = 4.0 * line_h;
-                        let gap = 2.0 * line_h;
-                        let mut dx = run_x;
-                        while dx < run_x + run_w {
-                            text_renderer.push_rect(
-                                dx,
-                                underline_y,
-                                dash_len.min(run_x + run_w - dx),
-                                line_h,
-                                run_color,
-                                &glyph_atlas,
-                            );
-                            dx += dash_len + gap;
+                    UnderlineStyle::Dotted | UnderlineStyle::Dashed => {
+                        mark(&text_renderer, underline_y, line_h, 2 * margin);
+                        let on = if run_style == UnderlineStyle::Dotted { 1 } else { 4 } * line_h as usize;
+                        let blocked = |x: usize| ink[x.saturating_sub(margin)..(x + margin + 1).min(ink.len())].contains(&true);
+                        for start in (0..ink.len()).step_by(on + 2 * line_h as usize) {
+                            // Shorten dashes next to a glyph.
+                            let Some(first) = (start..(start + on).min(ink.len())).find(|&x| !blocked(x)) else { continue };
+                            let end = (first..(start + on).min(ink.len())).find(|&x| blocked(x)).unwrap_or((start + on).min(ink.len()));
+                            text_renderer.push_rect(run_x + first as f32, underline_y, (end - first) as f32, line_h, run_color, &glyph_atlas);
                         }
                     }
                 }

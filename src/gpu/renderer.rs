@@ -463,6 +463,7 @@ impl CurlyRenderer {
     /// * `wavelength` - Wavelength
     /// * `thickness` - Line thickness
     /// * `base_y` - Base Y coordinate for wave
+    /// * `span` - Part of the run to draw, relative to `x`
     pub fn push_curly(
         &mut self,
         x: f32,
@@ -474,21 +475,23 @@ impl CurlyRenderer {
         wavelength: f32,
         thickness: f32,
         base_y: f32,
+        span: (f32, f32),
     ) {
         let [r, g, b, a] = color;
+        let (left, right) = (x + span.0, x + span.1);
 
         // 4 vertices in one extend (reduces function call overhead)
         // Each vertex: pos(2) + rect(4) + color(4) + params(4) = 14 floats
         #[rustfmt::skip]
         self.vertices.extend_from_slice(&[
             // top-left
-            x, y,           x, y, w, h,  r, g, b, a,  amplitude, wavelength, thickness, base_y,
+            left, y,        x, y, w, h,  r, g, b, a,  amplitude, wavelength, thickness, base_y,
             // top-right
-            x + w, y,       x, y, w, h,  r, g, b, a,  amplitude, wavelength, thickness, base_y,
+            right, y,       x, y, w, h,  r, g, b, a,  amplitude, wavelength, thickness, base_y,
             // bottom-right
-            x + w, y + h,   x, y, w, h,  r, g, b, a,  amplitude, wavelength, thickness, base_y,
+            right, y + h,   x, y, w, h,  r, g, b, a,  amplitude, wavelength, thickness, base_y,
             // bottom-left
-            x, y + h,       x, y, w, h,  r, g, b, a,  amplitude, wavelength, thickness, base_y,
+            left, y + h,    x, y, w, h,  r, g, b, a,  amplitude, wavelength, thickness, base_y,
         ]);
 
         self.run_count += 1;

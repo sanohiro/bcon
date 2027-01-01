@@ -1538,7 +1538,7 @@ fn undercurl_survives_cell_backgrounds_and_stays_in_its_row() {
         text.push_rect(0., h, w * 8., h, [0., 0., 0.2, 1.], &atlas);
         text.push_text_with_bg("gypqj_te", 0., (h + a).round(), [1.; 4], [0., 0., 0.2], &atlas);
         curly.push_curly(0., h + wave.top, w * 8., h - wave.top, [1., 0., 0., 1.],
-            wave.amplitude, wave.wavelength, wave.thickness, h + wave.center);
+            wave.amplitude, wave.wavelength, wave.thickness, h + wave.center, (0., w * 8.));
         atlas.upload_if_dirty(gl);
         text.flush(gl, &atlas, 256, 256);
         curly.flush(gl, 256, 256);

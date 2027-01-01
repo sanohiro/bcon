@@ -1122,6 +1122,13 @@ impl LcdGlyphAtlas {
             .flat_map(|row| row[x..x + w].iter().copied()).collect()
     }
 
+    /// Whether a texel is clearly part of a glyph instead of its faint fringe
+    pub(crate) fn has_ink(&self, x: usize, y: usize) -> bool {
+        let channels = AtlasFormat::new(self.lcd_mode).channels;
+        let start = (y * self.atlas_width as usize + x) * channels;
+        self.atlas_data.get(start..start + channels).is_some_and(|texel| texel.iter().any(|&v| v >= 64))
+    }
+
     pub fn solid_uv(&self) -> (f32, f32) {
         self.solid_uv
     }
@@ -1853,6 +1860,7 @@ impl LcdGlyphAtlas {
         self.tofu_aliases = Default::default();
         self.fallback_sources.clear();
         self.fitted_icons.clear();
+        self.wide_icons.clear();
         self.cell_masks.clear();
         self.clusters.clear();
         self.phased_glyphs.clear();
@@ -1860,7 +1868,6 @@ impl LcdGlyphAtlas {
         self.bold_glyphs.clear();
         self.bold_phased_glyphs.clear();
         self.italic_glyphs.clear();
-        self.wide_icons.clear();
         self.italic_phased_glyphs.clear();
         self.bold_italic_glyphs.clear();
         self.bold_italic_phased_glyphs.clear();

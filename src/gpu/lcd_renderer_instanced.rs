@@ -521,6 +521,27 @@ impl LcdTextRendererInstanced {
         self.instances.len()
     }
 
+    /// Mark the pixel columns from `left` where these glyphs have ink in a band of rows.
+    pub(crate) fn mark_ink(
+        &self, glyphs: std::ops::Range<usize>, [top, bottom]: [f32; 2], left: f32, ink: &mut [bool], atlas: &LcdGlyphAtlas,
+    ) {
+        for glyph in &self.instances[glyphs] {
+            let [x, y, w, h] = glyph.rect;
+            // Rectangles have an empty atlas extent.
+            if glyph.atlas[2] == 0 || y >= bottom || y + h <= top || x + w <= left { continue; }
+            let [ax, ay, aw, ah] = glyph.atlas.map(|v| f32::from(v) / 2.);
+            let rows = (top.max(y) - y) as usize..(bottom.min(y + h) - y).ceil() as usize;
+            for col in 0..w as usize {
+                let offset = x - left + col as f32;
+                let Some(mark) = ink.get_mut(offset as usize).filter(|_| offset >= 0.) else { continue };
+                let u = ax + (col as f32 + 0.5) * aw / w;
+                *mark |= rows.clone().any(|row| {
+                    atlas.has_ink(u as usize, (ay + (row as f32 + 0.5) * ah / h) as usize)
+                });
+            }
+        }
+    }
+
     /// Keep OSC 66 glyphs inside the assigned cells, including under a block cursor.
     pub(crate) fn fit_text_width(&mut self, start: usize, origin: f32, width: f32) {
         let glyphs = &mut self.instances[start..];
