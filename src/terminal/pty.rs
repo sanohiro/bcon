@@ -1066,6 +1066,22 @@ enum Reap {
     Finish(std::sync::mpsc::Sender<()>),
 }
 
+/// Collect a child in the background and end its process group if it stays.
+fn reap(child: &mut std::process::Child) -> std::io::Result<()> {
+    let pid = Pid::from_raw(child.id() as i32);
+    if reaper().as_ref().is_none_or(|tx| tx.send(Reap::Child(pid)).is_err()) {
+        let _ = child.kill();
+        child.wait()?;
+    }
+    Ok(())
+}
+
+/// End a helper without waiting for one that is stuck in the kernel.
+pub(super) fn end_helper(child: &mut std::process::Child) {
+    let _ = child.kill();
+    let _ = reap(child);
+}
+
 fn reaper() -> &'static Option<std::sync::mpsc::Sender<Reap>> {
     static REAPER: std::sync::OnceLock<Option<std::sync::mpsc::Sender<Reap>>> =
         std::sync::OnceLock::new();

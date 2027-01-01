@@ -57,7 +57,10 @@ fn backend_mode_from_str(s: &str) -> Option<BackendMode> {
         "auto" => Some(BackendMode::Auto),
         "seatd" => Some(BackendMode::Seatd),
         "vt" | "vt_process" | "vt-process" => Some(BackendMode::Vt),
-        _ => None,
+        _ => {
+            warn!("Unknown backend {s:?}, using auto");
+            None
+        }
     }
 }
 
@@ -9257,6 +9260,9 @@ Install seatd/logind or run as root (or set BCON_BACKEND=vt when root). Error: {
     drop(service);
 
     if let Some(job) = screenshot_job {
+        let _ = job.result.recv();
+    }
+    if let Some((_, job)) = history_job {
         let _ = job.result.recv();
     }
 

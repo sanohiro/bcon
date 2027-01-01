@@ -197,15 +197,7 @@ struct Shell {
 
 impl Shell {
     fn reap(mut self) -> Result<()> {
-        let pid = Pid::from_raw(self.child.id() as i32);
-        if reaper()
-            .as_ref()
-            .is_none_or(|tx| tx.send(Reap::Child(pid)).is_err())
-        {
-            let _ = self.child.kill();
-            self.child.wait()?;
-        }
-        Ok(())
+        Ok(super::reap(&mut self.child)?)
     }
 }
 

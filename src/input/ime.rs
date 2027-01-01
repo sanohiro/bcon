@@ -879,11 +879,13 @@ fn ime_thread(
 
     // Keep the wake socket open through runtime teardown, so EOF cannot
     // repeatedly wake the main loop while background tasks are stopping.
+    let startup = ready_tx.clone();
     rt.block_on(async {
         tokio::select! {
             _ = cancelled => {}
             result = ime_async_main(&event_tx, key_rx, ready_tx, endpoint, focused) => {
-                if let Err(e) = result {
+                // The caller reports an error while it still waits for the connection.
+                if let Err(mpsc::SendError(Err(e))) = result.map_or_else(|e| startup.send(Err(e)), |()| Ok(())) {
                     warn!("IME thread error: {e}");
                 }
             }
@@ -1301,6 +1303,13 @@ mod launcher_tests {
         let gone = clients.each_ref().map(|c| c.disconnected());
         assert_eq!(gone, [true, true]);
         Ok(())
+    }
+
+    #[test]
+    fn a_failed_start_reports_its_reason() {
+        let endpoint = Endpoint { address: "no address".into(), launching: false };
+        let Err(e) = ImeClient::try_new(endpoint) else { panic!("connected to nothing") };
+        assert!(!e.to_string().contains("setup ended"), "{e}");
     }
 
     /// Separate wakeups could put the parts of one update in two frames.

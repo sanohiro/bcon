@@ -27,33 +27,36 @@ pub(crate) fn raise_thread(name: &str) {
 /// limit is too low, nothing changes.
 pub(crate) fn keep_in_memory() {
     #[cfg(target_os = "linux")]
-    {
-        let start = std::time::Instant::now();
-        // SAFETY: changes only how the kernel reclaims this process.
-        let locked = unsafe { libc::mlockall(libc::MCL_CURRENT | libc::MCL_ONFAULT) } == 0;
-        LOCKED.store(locked, std::sync::atomic::Ordering::Relaxed);
-        if locked {
-            log::info!("Keeping the terminal in memory ({:?})", start.elapsed());
-        } else {
-            log::debug!("Memory is not locked: {}", std::io::Error::last_os_error());
-        }
+    lock_pages(&mut LOCKED.lock().unwrap_or_else(|e| e.into_inner()));
+}
+
+#[cfg(target_os = "linux")]
+fn lock_pages(locked: &mut bool) {
+    let start = std::time::Instant::now();
+    // SAFETY: changes only how the kernel reclaims this process.
+    *locked = unsafe { libc::mlockall(libc::MCL_CURRENT | libc::MCL_ONFAULT) } == 0;
+    if *locked {
+        log::info!("Keeping the terminal in memory ({:?})", start.elapsed());
+    } else {
+        log::debug!("Memory is not locked: {}", std::io::Error::last_os_error());
     }
 }
 
 #[cfg(target_os = "linux")]
-static LOCKED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+static LOCKED: std::sync::Mutex<bool> = std::sync::Mutex::new(false);
 
 /// Return freed heap pages to the system. Locked pages do not go back.
 #[cfg(all(target_os = "linux", target_env = "gnu"))]
 pub(crate) fn trim_heap() {
-    let locked = LOCKED.load(std::sync::atomic::Ordering::Relaxed);
+    // A second trim must not find the pages unlocked and leave them so.
+    let mut locked = LOCKED.lock().unwrap_or_else(|e| e.into_inner());
     // SAFETY: glibc owns the allocator and synchronizes its arenas.
     // Unlocking changes only how the kernel reclaims this process.
     unsafe {
-        if locked { libc::munlockall(); }
+        if *locked { libc::munlockall(); }
         libc::malloc_trim(0);
     }
-    if locked { keep_in_memory(); }
+    if *locked { lock_pages(&mut locked); }
 }
 
 #[cfg(all(test, target_os = "linux"))]

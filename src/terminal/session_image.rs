@@ -164,8 +164,7 @@ pub struct SessionImageOpener {
 
 impl Drop for SessionImageOpener {
     fn drop(&mut self) {
-        let _ = self.child.kill();
-        let _ = self.child.wait();
+        super::pty::end_helper(&mut self.child);
     }
 }
 
