@@ -1,7 +1,7 @@
 //! Merges the configuration files: names from 1.x, the key preset and the
 //! precedence of configured keys.
 
-use super::{merge_value, Config, Diagnostics, KeybindConfig, ParsedKeybind};
+use super::{merge_value, Config, Diagnostics, KeyTarget, KeybindConfig, ParsedKeybind};
 use anyhow::Result;
 use std::collections::{BTreeMap, HashMap};
 use toml::{Table, Value};
@@ -82,8 +82,49 @@ pub struct Layers {
     value: Value,
     files: usize,
     keys: Keys,
-    /// `enter` of the key tables
-    prefixes: Keys,
+    /// Whether the preset comes with the built-in key tables
+    builtin_tables: bool,
+    /// The key tables of the files alone, and who assigned their keys
+    tables: Value,
+    table_keys: BTreeMap<String, Keys>,
+}
+
+/// The last file that assigns each key
+type Owners = HashMap<(bool, bool, bool, KeyTarget), usize>;
+
+fn owners<'a>(keys: impl Iterator<Item = &'a Vec<(usize, String)>>) -> Owners {
+    let mut owners = Owners::new();
+    for (file, key) in keys.flatten() {
+        let Some(chord) = ParsedKeybind::parse(key).chord() else { continue };
+        let owner = owners.entry(chord).or_insert(*file);
+        *owner = (*owner).max(*file);
+    }
+    owners
+}
+
+/// Take the keys that a later file assigned to something else. Returns
+/// whether any was taken.
+fn settle(name: &str, keys: &mut Vec<(usize, String)>, owners: &Owners, notes: &mut Vec<String>) -> bool {
+    let lost = |(file, key): &(usize, String)|
+        ParsedKeybind::parse(key).chord().is_some_and(|chord| owners[&chord] > *file);
+    if !keys.iter().any(lost) { return false; }
+    if name.ends_with("select_tab") {
+        // An empty entry keeps the numbers of the following tabs.
+        for key in keys.iter_mut().filter(|key| lost(key)) { key.1.clear(); }
+        return true;
+    }
+    let last = keys.last().map(|(_, key)| key.clone()).unwrap_or_default();
+    keys.retain(|key| !lost(key));
+    if keys.is_empty() { notes.push(format!("{name} has no key left. Your settings use {last:?} for something else")); }
+    true
+}
+
+fn list(keys: &[(usize, String)]) -> Value {
+    Value::Array(keys.iter().map(|(_, key)| key.as_str().into()).collect())
+}
+
+fn table_keys(table: &Table, file: usize) -> impl Iterator<Item = (String, Vec<(usize, String)>)> + '_ {
+    table.iter().filter(|(name, _)| *name != "once").map(move |(name, value)| (name.clone(), bindings(value, file)))
 }
 
 impl Layers {
@@ -91,7 +132,7 @@ impl Layers {
         let value = Value::try_from(Config::default()).expect("Config::default must serialize cleanly");
         let keys = value["keybinds"].as_table().into_iter().flatten()
             .map(|(action, keys)| (action.clone(), bindings(keys, 0))).collect();
-        Self { value, files: 0, keys, prefixes: Keys::new() }
+        Self { value, files: 0, keys, builtin_tables: true, tables: Table::new().into(), table_keys: BTreeMap::new() }
     }
 
     /// Merge a file. This also gives its settings the names of this version.
@@ -102,8 +143,10 @@ impl Layers {
             if let Some(own) = section(layer, "keybinds") {
                 match own.remove("preset") {
                     None => {}
-                    Some(Value::String(name)) => self.keys = preset(&name)?.iter()
-                        .map(|(action, keys)| (action.clone(), bindings(keys, 0))).collect(),
+                    Some(Value::String(name)) => {
+                        self.keys = preset(&name)?.iter().map(|(action, keys)| (action.clone(), bindings(keys, 0))).collect();
+                        self.builtin_tables = name != "none";
+                    }
                     Some(other) => anyhow::bail!("keybinds.preset must be a string, not {}", other.type_str()),
                 }
                 for (action, value) in own {
@@ -113,8 +156,12 @@ impl Layers {
             if let Some(urls) = urls {
                 self.keys.entry("hints".into()).or_default().extend(bindings(&urls, self.files));
             }
-            for (name, table) in section(layer, "key_tables").into_iter().flatten() {
-                if let Some(enter) = table.get("enter") { self.prefixes.insert(name.clone(), bindings(enter, self.files)); }
+            if let Some(tables) = layer.get("key_tables") {
+                merge_value(&mut self.tables, tables.clone());
+                for (name, table) in tables.as_table().into_iter().flatten() {
+                    let Some(table) = table.as_table() else { continue };
+                    self.table_keys.entry(name.clone()).or_default().extend(table_keys(table, self.files));
+                }
             }
         }
         merge_value(&mut self.value, layer.clone());
@@ -129,40 +176,43 @@ impl Layers {
     /// Give every key to one action and check the result
     pub fn finish(mut self, mut diagnostics: Diagnostics) -> (Config, Diagnostics) {
         let notes = &mut diagnostics.notes;
-        let chord = |key: &str| ParsedKeybind::parse(key).chord();
-        let mut owners = HashMap::new();
-        for (file, key) in self.keys.values().chain(self.prefixes.values()).flatten() {
-            let Some(chord) = chord(key) else { continue };
-            let owner = owners.entry(chord).or_insert(*file);
-            *owner = (*owner).max(*file);
-        }
-        let lost = |(file, key): &(usize, String)| chord(key).is_some_and(|chord| owners[&chord] > *file);
-        let mut drop_lost = |name: &str, keys: &mut Vec<(usize, String)>| {
-            let Some((_, last)) = keys.last().cloned() else { return };
-            keys.retain(|key| !lost(key));
-            if keys.is_empty() { notes.push(format!("{name} has no key left. Your settings use {last:?} for something else")); }
-        };
-        for (action, keys) in self.keys.iter_mut().filter(|(action, _)| !recovers_display(action)) {
-            if action == "select_tab" {
-                // An empty entry keeps the numbers of the following tabs.
-                for key in keys.iter_mut().filter(|key| lost(key)) { key.1.clear(); }
-            } else {
-                drop_lost(action, keys);
-            }
-        }
-        let list = |keys: Vec<(usize, String)>| Value::Array(keys.into_iter().map(|(_, key)| key.into()).collect());
-        if let Some(tables) = self.value.as_table_mut().and_then(|value| section(value, "key_tables")) {
-            for (name, mut keys) in self.prefixes {
-                let written = !keys.is_empty();
-                drop_lost(&format!("key_tables.{name}"), &mut keys);
-                if written && keys.is_empty() {
-                    tables.remove(&name);
-                } else if let Some(table) = section(tables, &name) {
-                    table.insert("enter".into(), list(keys));
+        let mut tables = Value::Table(Table::new());
+        if self.builtin_tables {
+            tables = Value::try_from(Config::default().key_tables).expect("the built-in key tables must serialize cleanly");
+            for (name, table) in tables.as_table().into_iter().flatten() {
+                let keys = self.table_keys.entry(name.clone()).or_default();
+                for (action, value) in table_keys(table.as_table().unwrap_or(&Table::new()), 0) {
+                    keys.entry(action).or_insert(value);
                 }
             }
         }
-        self.value["keybinds"] = Value::Table(self.keys.into_iter().map(|(action, keys)| (action, list(keys))).collect());
+        merge_value(&mut tables, self.tables);
+
+        let prefixes = self.table_keys.values().filter_map(|keys| keys.get("enter"));
+        let shortcuts = owners(self.keys.values().chain(prefixes));
+        for (action, keys) in self.keys.iter_mut().filter(|(action, _)| !recovers_display(action)) {
+            settle(action, keys, &shortcuts, notes);
+        }
+        for (name, mut keys) in self.table_keys {
+            let Some(tables) = tables.as_table_mut() else { break };
+            let enter = keys.remove("enter");
+            if let Some(mut enter) = enter {
+                settle(&format!("key_tables.{name}"), &mut enter, &shortcuts, notes);
+                // `enter = []` turns a table off.
+                if enter.is_empty() {
+                    tables.remove(&name);
+                    continue;
+                }
+                if let Some(table) = section(tables, &name) { table.insert("enter".into(), list(&enter)); }
+            }
+            let inside = owners(keys.values());
+            for (action, mut keys) in keys {
+                if !settle(&format!("key_tables.{name}.{action}"), &mut keys, &inside, notes) { continue; }
+                if let Some(table) = section(tables, &name) { table.insert(action, list(&keys)); }
+            }
+        }
+        self.value["keybinds"] = Value::Table(self.keys.iter().map(|(action, keys)| (action.clone(), list(keys))).collect());
+        self.value["key_tables"] = tables;
         diagnostics.finish(self.value.try_into().expect("every file was checked when it was added"))
     }
 }
@@ -226,7 +276,8 @@ mod tests {
             search = 'ctrl+shift+alt+t'\n[key_tables.panes]\nenter = 'ctrl+shift+p'\npane_left = 'h'\n");
         let keys = &cfg.keybinds;
         assert_eq!(keys.select_tab[..3], ["alt+1", "", "alt+3"], "tab 3 keeps its number");
-        assert!(keys.hints.is_empty() && keys.rename_tab.is_empty() && keys.swap_pane.is_empty());
+        assert!(keys.hints.is_empty() && keys.rename_tab.is_empty());
+        assert!(cfg.key_tables.keys().eq(["panes"]), "the built-in table had the same prefix");
         assert!(notes.len() == 3 && notes.iter().any(|note| note.starts_with("hints has no key left")), "{notes:?}");
         // Also across files, and only the one key of several.
         let (cfg, _) = files.load("[keybinds]\ncopy = ['f7', 'f8']\n", "[keybinds]\npaste = 'f8'\n");
@@ -244,14 +295,14 @@ mod tests {
         let table = "[key_tables.panes]\nenter = 'ctrl+shift+p'\npane_left = 'h'\n";
         // A prefix of the system stays ahead of any preset.
         let (cfg, notes) = files.load(table, "[keybinds]\npreset = 'vim'\n");
-        assert!(cfg.keybinds.swap_pane.is_empty() && cfg.key_tables["panes"].enter == ["ctrl+shift+p"]);
-        assert!(notes.len() == 1 && notes[0].starts_with("swap_pane has no key left"), "{notes:?}");
+        assert!(cfg.key_tables.len() == 1 && cfg.key_tables["panes"].enter == ["ctrl+shift+p"]);
+        assert!(notes.len() == 1 && notes[0].starts_with("key_tables.bcon has no key left"), "{notes:?}");
         // The user can take it for an action, or move it.
         let (cfg, notes) = files.load(table, "[keybinds]\npaste = 'shift+ctrl+p'\n");
         assert!(cfg.keybinds.paste == ["shift+ctrl+p"] && cfg.key_tables.is_empty());
         assert!(notes.iter().any(|note| note.starts_with("key_tables.panes has no key left")), "{notes:?}");
         let (cfg, notes) = files.load(table, "[key_tables.panes]\nenter = ['ctrl+b', 'f5']\n");
-        assert_eq!((cfg.keybinds.swap_pane, cfg.key_tables["panes"].enter.len()), (vec!["ctrl+shift+p".to_string()], 2));
+        assert_eq!((&cfg.key_tables["bcon"].enter[0][..], cfg.key_tables["panes"].enter.len()), ("ctrl+shift+p", 2));
         assert!(notes.is_empty(), "{notes:?}");
         let (cfg, _) = files.load("[key_tables.panes]\nenter = ['ctrl+b', 'f5']\npane_left = 'h'\n", "[keybinds]\npaste = 'f5'\n");
         assert_eq!(cfg.key_tables["panes"].enter, ["ctrl+b"]);
@@ -262,6 +313,36 @@ mod tests {
         // A file with an error changes nothing.
         let (cfg, found) = files.try_load(table, "[keybinds]\npreset = 'vim'\npaste = 5\n");
         assert!(found.errors.len() == 1 && cfg.keybinds.ime_toggle == ["ctrl+shift+j"], "{found:?}");
+    }
+
+    #[test]
+    fn the_built_in_key_table_can_be_changed_and_turned_off() {
+        let files = files();
+        for name in ["default", "vim", "emacs"] {
+            let (cfg, notes) = files.load("", &format!("[keybinds]\npreset = '{name}'\n"));
+            assert!(cfg.key_tables["bcon"].enter == ["ctrl+shift+p"] && notes.is_empty(), "{name}: {notes:?}");
+        }
+        // One line changes the prefix, or moves a key inside the table.
+        let (cfg, notes) = files.load("", "[key_tables.bcon]\nenter = 'ctrl+b'\ncopy_mode = 'd'\n");
+        let table = &cfg.key_tables["bcon"];
+        let keys = table.keybinds().unwrap();
+        assert!(table.once && table.enter == ["ctrl+b"] && keys.copy_mode == ["d"] && keys.split_down.is_empty());
+        assert_eq!(keys.split_right, ["r"]);
+        assert!(notes.len() == 1 && notes[0].starts_with("key_tables.bcon.split_down has no key left"), "{notes:?}");
+        // Two lines of one file still conflict.
+        let (_, found) = files.try_load("", "[key_tables.bcon]\ncopy_mode = 'd'\nhints = 'd'\n");
+        assert_eq!(found.warnings.len(), 1, "{found:?}");
+        // Without it, the files start from an empty table.
+        for off in ["[key_tables.bcon]\nenter = []\n", "[keybinds]\npreset = 'none'\n"] {
+            let (cfg, notes) = files.load("", off);
+            assert!(cfg.key_tables.is_empty() && notes.is_empty(), "{off}: {notes:?}");
+        }
+        let own = "[keybinds]\npreset = 'none'\n[key_tables.bcon]\nenter = 'f5'\nzoom_pane = 'z'\n";
+        let (cfg, _) = files.load("", own);
+        assert!(cfg.key_tables["bcon"].actions().eq(["zoom_pane"]) && !cfg.key_tables["bcon"].once);
+        // A later preset brings it back below the lines of the lower file.
+        let (cfg, _) = files.load(own, "[keybinds]\npreset = 'vim'\n");
+        assert!(cfg.key_tables["bcon"].enter == ["f5"] && cfg.key_tables["bcon"].actions().count() > 9);
     }
 
     #[test]
@@ -313,10 +394,11 @@ mod tests {
         let files = files();
         let text = include_str!("../../tests/data/config-1.12-vim.toml");
         let (cfg, notes) = files.load("", text);
-        assert!(notes.is_empty(), "{notes:?}");
+        // Its line for swap_pane keeps the prefix of the key table.
+        assert!(notes.len() == 1 && notes[0].starts_with("key_tables.bcon has no key left"), "{notes:?}");
         let (new, _) = files.load("", "[keybinds]\npreset = 'vim'\n");
         let (old, new) = (cfg.keybinds.entries(), new.keybinds.entries());
         let changed: Vec<_> = new.iter().filter(|(action, keys)| old[*action] != **keys).map(|(action, _)| action.as_str()).collect();
-        assert_eq!(changed, ["next_prompt", "previous_prompt"], "written out as unbound");
+        assert_eq!(changed, ["next_prompt", "previous_prompt", "swap_pane"]);
     }
 }

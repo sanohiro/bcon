@@ -1047,6 +1047,37 @@ impl KeyTable {
             })
         }).collect()
     }
+
+    /// Accept the keys of the table while the modifiers of the prefix are
+    /// still held, so that a quick hand need not wait.
+    fn forget_held_prefix(&self, key: &mut input::evdev::RawKeyEvent) {
+        let held = self.enter.bindings.iter()
+            .any(|enter| (enter.ctrl, enter.shift, enter.alt) == (key.mods_ctrl, key.mods_shift, key.mods_alt));
+        if !held || key.matches_binding(&self.enter) || self.keys.matches(key)
+            || input::evdev::check_vt_switch(key).is_some() { return; }
+        let plain = input::evdev::RawKeyEvent { mods_ctrl: false, mods_shift: false, mods_alt: false, ..key.clone() };
+        if self.keys.matches(&plain) { *key = plain; }
+    }
+}
+
+#[test]
+fn a_key_table_accepts_keys_while_the_prefix_is_held() {
+    let tables = KeyTable::load(&config::Config::default());
+    let press = |keycode, (mods_ctrl, mods_shift, mods_alt)| {
+        let mut key = input::evdev::RawKeyEvent {
+            alternate: None, keypad: None, num_lock: false, mods_super: false, repeat_chord_changed: false,
+            keycode, action: input::KeyAction::Press, time_usec: 0, keysym: 0, xkb_state: 0, utf8: "".into(),
+            is_press: true, mods_ctrl, mods_shift, mods_alt,
+        };
+        tables[0].forget_held_prefix(&mut key);
+        (tables[0].keys.matches(&key), key.matches_binding(&tables[0].enter))
+    };
+    let held = (true, true, false);
+    assert_eq!(press(19, (false, false, false)), (true, false));
+    assert_eq!(press(19, held), (true, false), "r");
+    assert_eq!(press(25, held), (false, true), "the prefix again, not p");
+    assert_eq!(press(19, (true, false, false)), (false, false), "Ctrl+R");
+    assert_eq!(press(16, held), (false, false), "q is not in the table");
 }
 
 /// Arrange the help of a key table: on one line if it fits, otherwise in columns.
@@ -4146,10 +4177,14 @@ Install seatd/logind or run as root (or set BCON_BACKEND=vt when root). Error: {
             }
             end_key_mode!();
             // Keep undelivered events across a focus change and preserve dispatch order.
-            while let Some(event) = pending_input.pop_front() {
+            while let Some(mut event) = pending_input.pop_front() {
                 end_key_mode!();
                 let table = key_mode.map(|(index, _)| &key_tables[index]);
-                let bindings = table.map_or(&bindings, |table| &table.keys);
+                if let (Some(table), input::evdev::InputEvent::Key(raw)) = (table, &mut event) {
+                    if raw.is_press { table.forget_held_prefix(raw); }
+                }
+                let shortcuts = &bindings;
+                let bindings = table.map_or(shortcuts, |table| &table.keys);
                 if let input::evdev::InputEvent::Mouse(input::MouseEvent::Hold(resting)) = event {
                     // A touch stops the motion where it is. Lifting without
                     // another scroll lets the clipped row settle.
@@ -4216,7 +4251,8 @@ Install seatd/logind or run as root (or set BCON_BACKEND=vt when root). Error: {
                                     evdev_kb.cancel_repeat();
                                     continue;
                                 }
-                                swap_direction = bindings.swap_choice(k);
+                                // A preset may have its own direction keys outside the table.
+                                swap_direction = bindings.swap_choice(k).or_else(|| shortcuts.swap_choice(k));
                             }
                         }
                     }

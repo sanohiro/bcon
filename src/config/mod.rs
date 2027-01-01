@@ -688,6 +688,28 @@ pub struct KeyTable {
 }
 
 impl KeyTable {
+    /// Panes and tabs behind one prefix. Every preset but "none" has it.
+    fn builtin() -> Self {
+        toml::from_str(r#"
+            enter = "ctrl+shift+p"
+            once = true
+            split_right = "r"
+            split_down = "d"
+            pane_left = "left"
+            pane_right = "right"
+            pane_up = "up"
+            pane_down = "down"
+            swap_pane = "s"
+            zoom_pane = "z"
+            equalize_splits = "e"
+            close_pane = "x"
+            new_tab = "c"
+            next_tab = "n"
+            prev_tab = "p"
+            rename_tab = ","
+        "#).expect("the built-in key table is valid")
+    }
+
     /// The keys of this table alone, without any default.
     pub fn keybinds(&self) -> Result<KeybindConfig> {
         let mut keys = layer::unbound();
@@ -759,7 +781,7 @@ impl Default for Config {
             display: DisplayOutputConfig::default(),
             notifications: NotificationConfig::default(),
             security: SecurityConfig::default(),
-            key_tables: BTreeMap::new(),
+            key_tables: BTreeMap::from([("bcon".into(), KeyTable::builtin())]),
         }
     }
 }
@@ -1003,7 +1025,7 @@ impl KeybindConfig {
             pane_right: keys(&["ctrl+shift+right"]),
             pane_up: keys(&["ctrl+shift+up"]),
             pane_down: keys(&["ctrl+shift+down"]),
-            swap_pane: keys(&["ctrl+shift+p"]),
+            swap_pane: keys(&[]),
             swap_left: Vec::new(),
             swap_right: Vec::new(),
             swap_up: Vec::new(),
@@ -1459,10 +1481,10 @@ preset = "{key_preset}"  # "default", "vim", "emacs" or "none"
 # ime_toggle = []
 
 # Keys behind a prefix. See "Key tables" in docs/configuration.md.
-# [key_tables.panes]
+# Ctrl+Shift+P opens the table for panes and tabs and lists its keys.
+# [key_tables.bcon]
 # enter = "ctrl+b"
-# pane_left = "h"
-# pane_right = "l"
+# copy_mode = "["
 
 {font_section}
 # =============================================================================
@@ -2779,15 +2801,14 @@ resolution = "auto"
         use xkbcommon::xkb::keysyms;
         for preset in [KeybindConfig::default_preset(), KeybindConfig::vim_preset(),
                        KeybindConfig::emacs_preset()] {
-            assert_eq!(preset.swap_pane, ["ctrl+shift+p"]);
-            assert!([&preset.swap_left, &preset.swap_right, &preset.swap_up, &preset.swap_down]
+            assert!([&preset.swap_pane, &preset.swap_left, &preset.swap_right, &preset.swap_up, &preset.swap_down]
                 .iter().all(|keys| keys.is_empty()));
             let table = toml::Value::try_from(preset).unwrap();
             for (action, keys) in table.as_table().unwrap() {
                 for key in keys.as_array().unwrap() {
                     let binding = ParsedKeybind::parse(key.as_str().unwrap());
-                    assert_eq!(binding.matches(true, true, false, 25, keysyms::KEY_P),
-                               action == "swap_pane", "Ctrl+Shift+P conflict with {action}");
+                    assert!(!binding.matches(true, true, false, 25, keysyms::KEY_P),
+                            "{action} took the prefix of the key table");
                     assert_eq!(binding.matches(true, true, true, 25, keysyms::KEY_P),
                                action == "display_next", "Ctrl+Alt+Shift+P conflict with {action}");
                     assert!(!binding.matches(true, true, false, 45, keysyms::KEY_X),

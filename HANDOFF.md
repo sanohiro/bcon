@@ -34,8 +34,8 @@ wait for its release.
 - Done: key tables (`[key_tables.NAME]`, `KeyTable` in `src/main.rs`) and
   `keybinds.preset = "none"`, requested in issue #156. While a table is active
   its `Bindings` replace the normal ones in the event loop. Decisions and
-  checks are in [the notes](research/keytables.ja.md). Entering a table during
-  IME composition was not tried on a machine.
+  checks are in [the notes](research/keytables.ja.md). A table opened during IME
+  composition keeps the composed text (checked on the VM).
 - The survey has no open item left. Working through it item by item added
   several features that are off or unbound by default. The user rejected that
   approach on January 1, 2027: select features strictly and enable them by
@@ -55,10 +55,12 @@ review of all settings and approved these changes:
 - Touchpad settings live in `[touchpad]`. `copy_url` opens the labels, the
   numbered list is gone. `appearance.scale` still works but is undocumented.
 - The help bar of a key table keeps the order of the file and wraps.
-- Not decided: a key table by default (an option is `Ctrl+Shift+P` as its
-  prefix), and turning `terminal.ime` on when Fcitx5 is installed.
+- The user tried the result on the VM on January 1, 2027, kept
+  `hide_when_typing` on and approved a key table by default: `bcon` on
+  `Ctrl+Shift+P` (`KeyTable::builtin`). Swapping panes moved to `S` in it.
+- Not decided: turning `terminal.ime` on when Fcitx5 is installed.
 - Not run: the QEMU cases. `url-copy` in `tests/automation/qemu/run.py` was
-  rewritten for the labels.
+  rewritten for the labels, and the swap case for the key table.
 
 ## How text looks (done)
 

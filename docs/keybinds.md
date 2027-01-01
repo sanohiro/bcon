@@ -33,17 +33,36 @@ start a different configured shortcut.
 | Split Down | `Ctrl+Shift+D` | `Ctrl+Shift+\` | `Ctrl+Shift+D` | Split pane vertically |
 | Close Pane | `Ctrl+Shift+W` | same | `Alt+Shift+W` | Close active pane |
 | Pane Navigate | `Ctrl+Shift+Arrow` | `Ctrl+Shift+H/J/K/L` | `Ctrl+Shift+Arrow` | Move focus between panes |
-| Swap Panes | `Ctrl+Shift+P` then `Arrow` | `Ctrl+Shift+P` then `H/J/K/L` or `Arrow` | same | Exchange positions with a neighbor and keep focus on the moved pane |
+| Panes and tabs | `Ctrl+Shift+P` | same | same | Show the [single keys for panes and tabs](#panes-and-tabs-with-single-keys) |
+| Swap Panes | `Ctrl+Shift+P`, `S`, then `Arrow` | `Ctrl+Shift+P`, `S`, then `H/J/K/L` or `Arrow` | same | Exchange positions with a neighbor and keep focus on the moved pane |
 | Pane Resize | `Ctrl+Shift+Alt+Arrow` | `Ctrl+Shift+Alt+H/J/K/L` | `Ctrl+Shift+Alt+Arrow` | Resize active pane |
 | Zoom Pane | `Ctrl+Shift+Z` | same | same | Toggle pane zoom |
 | New Tab | `Ctrl+Shift+T` | same | same | Open new tab |
-| Close Tab | `Ctrl+Shift+Q` | same | same | Close the active tab and return to the most recently used open tab. Press it twice to close several panes |
+| Close Tab | `Ctrl+Shift+Q` | same | same | Close the active tab and return to the most recently used open tab. Press it twice to close several panes. In the only tab, it closes just the active pane |
 | Next Tab | `Ctrl+PageDown` | same | same | Switch to next tab. Hold to stop at the last tab, press again to wrap |
 | Prev Tab | `Ctrl+PageUp` | same | same | Switch to previous tab. Hold to stop at the first tab, press again to wrap |
 | Select Tab 1-9 | `Alt+1` to `Alt+9` | same | | Switch to the tab with that number. Emacs uses these keys for numeric arguments. If there is no such tab, the application receives the key. In `[keybinds]`, the first entry of `select_tab` selects tab 1, the second tab 2 and so on |
 | Name Tab | `Ctrl+Shift+Alt+T` | same | same | Type a name and press `Enter`. `Ctrl+U` clears the line, an empty name restores the title, `Esc` cancels |
 
-Choose a column with `preset` in `[keybinds]`, and a key for [any other action](configuration.md#actions-without-a-default-key) there too. To operate bcon with single keys after a prefix, as in tmux, add a [key table](configuration.md#key-tables).
+Choose a column with `preset` in `[keybinds]`, and a key for [any other action](configuration.md#actions-without-a-default-key) there too. 
+
+## Panes and tabs with single keys
+
+`Ctrl+Shift+P` lists these keys at the bottom of the screen. Press one of them, or `Esc` to cancel. It does not matter whether `Ctrl+Shift` is still held.
+
+| Key | Action |
+|-----|--------|
+| `R` / `D` | Split to the right / down |
+| `Arrow` | Move to another pane |
+| `S`, then `Arrow` | [Swap panes](#swap-panes) |
+| `Z` | Zoom the pane |
+| `E` | Give the panes equal sizes |
+| `X` | Close the pane |
+| `C` | New tab |
+| `N` / `P` | Next / previous tab |
+| `,` | Name the tab |
+
+Press `Ctrl+Shift+P` twice to send it to the application. [Key tables](configuration.md#key-tables) explains how to change the prefix, add keys or turn the table off.
 
 ## Jump from a notification
 
@@ -80,11 +99,9 @@ whole, and OSC 8 links by their target. Change the key with `hints` in
 
 ## Swap panes
 
-Press `Ctrl+Shift+P` and choose a neighbor with an arrow within four
-seconds. Hold or release `Ctrl+Shift` between the two keys. Press `Esc`
-to cancel. The pane navigation keys also choose a direction, so the Vim
+Press `Ctrl+Shift+P`, then `S`, and choose a neighbor with an arrow within
+four seconds. You may keep `Ctrl+Shift` held. Press `Esc` to cancel. The pane navigation keys also choose a direction, so the Vim
 preset accepts `H/J/K/L`. Focus follows the moved pane and the split ratios stay fixed.
-With a single pane or while zoomed, the prefix goes to the application.
 The defaults also leave `Alt+Shift+Arrow` available to applications in splits.
 
 Focus and swap commands choose a pane sharing the requested edge. When
@@ -93,8 +110,7 @@ focused pane, including even splits that differ by one pixel due to rounding.
 Resize commands leave the split ratio unchanged while zoomed. At the outer edge
 of the layout the command leaves the panes and focus in place.
 
-Set `swap_pane` under `[keybinds]` to change the prefix or use `[]` to
-disable it. Optional direct shortcuts `swap_left`, `swap_right`, `swap_up`
+Set `swap_pane` under `[keybinds]` to start with one key. Optional direct shortcuts `swap_left`, `swap_right`, `swap_up`
 and `swap_down` are unbound by default. Remove any explicit bindings
 such as `alt+shift+left` from older settings to release those keys.
 

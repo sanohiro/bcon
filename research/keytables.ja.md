@@ -8,7 +8,7 @@
 
 | 論点 | 決定 | 参考にした実装 |
 | --- | --- | --- |
-| 設定 | `[key_tables.名前]` に `enter` と `[keybinds]` と同じ操作名を書く。既定のテーブルはない。 | Ghostty、WezTerm、kitty |
+| 設定 | `[key_tables.名前]` に `enter` と `[keybinds]` と同じ操作名を書く。2027-01-01 に試用のうえ、ペインとタブ用のテーブル `bcon`（`Ctrl+Shift+P`）を標準で入れると決めた。 | Ghostty、WezTerm、kitty |
 | 継続 | 時間制限なしで続く。`once = true` なら 1 回で抜ける。 | kitty、Ghostty |
 | 通常時の割り当て | 何も書かなければ変わらない。`keybinds.preset = "none"` で一括して外す。表示の 3 操作と VT 切替は残る。 | kitty `clear_all_shortcuts`、Ghostty `keybind = clear` |
 | 一覧 | 画面の下に、ファイルに書いた順で全部のキーを出す。1 行に入らなければ段組みにする。 | |

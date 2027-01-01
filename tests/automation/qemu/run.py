@@ -626,16 +626,16 @@ class Guest:
                 # Only the swap toast has a second line of text.
                 return im.crop((716, 722, 1004, 742)).convert("L").getextrema()[1] > 130
 
-            self.keys("ctrl+shift+p")
+            self.keys("ctrl+shift+p s")
             self.expect("swap-prompt", prompt)
             self.key("esc")
             self.expect("swap-cancel", lambda im: not prompt(im) and marker(im, False))
-            self.keys("ctrl+shift+p")
+            self.keys("ctrl+shift+p s")
             self.key("left")
             self.expect("swap-left", lambda im: marker(im, True) and not marker(im, False))
             # Keep both modifiers pressed between the prefix and direction.
             for code, down in [("ctrl", True), ("shift", True), ("p", True), ("p", False),
-                               ("right", True), ("right", False), ("shift", False), ("ctrl", False)]:
+                               ("s", True), ("s", False), ("right", True), ("right", False), ("shift", False), ("ctrl", False)]:
                 key = {"type": "qcode", "data": code}
                 self.qmp("input-send-event", events=[
                     {"type": "key", "data": {"key": key, "down": down}}

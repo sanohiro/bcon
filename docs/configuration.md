@@ -29,7 +29,7 @@ The user and system files are separate, so you can create them in either order. 
 | `default` (optional) | Standard shortcuts (Ctrl+Shift+C to copy, Ctrl+Shift+V to paste) |
 | `vim` | Scroll with Ctrl+Shift+U/D |
 | `emacs` | Scroll with Alt+Shift+V/N |
-| `none` | No shortcuts except the three [monitor keys](keybinds.md#monitor-shortcuts). Add your own, for example in a [key table](#key-tables) |
+| `none` | No shortcuts and key tables, except for the three [monitor keys](keybinds.md#monitor-shortcuts). Add your own, for example in a [key table](#key-tables) |
 | `japanese` / `jp` | Enable Japanese input (requires [Fcitx5 setup](installation.md#japanese-input)). Combine it with any of the others |
 
 The file stores the choice of shortcuts as one line. Change it there at any time and list only the shortcuts that differ:
@@ -79,7 +79,7 @@ Existing files keep working. `bcon --check-config` lists the settings that have 
 | `copy_url` in `[keybinds]` | `hints`. Its [labels](keybinds.md#copy-with-labels) include links |
 | `scale` in `[appearance]` | `size` in `[font]` |
 
-`--init-config` of 1.x wrote every shortcut into the file, so later changes to the defaults do not reach it. To follow them, replace the lines under `[keybinds]` that you never changed with one line, for example `preset = "default"`. Emacs users should write `preset = "emacs"`, which also leaves `Alt` with digits to applications.
+`--init-config` of 1.x wrote every shortcut into the file, so later changes to the defaults do not reach it. To follow them, replace the lines under `[keybinds]` that you never changed with one line, for example `preset = "default"`. `Ctrl+Shift+P` used to swap panes. It now opens the [keys for panes and tabs](keybinds.md#panes-and-tabs-with-single-keys), with swapping on `S`. Files that still contain the line for `swap_pane` keep the old behavior. Emacs users should write `preset = "emacs"`, which also leaves `Alt` with digits to applications.
 
 These defaults changed. Each line restores the behavior of 1.x:
 
@@ -98,6 +98,7 @@ command_finish = false
 previous_prompt = []
 next_prompt = []
 select_tab = []
+swap_pane = "ctrl+shift+p"   # Replaces the keys for panes and tabs
 ```
 
 ## Copy recent or historical command output
@@ -157,14 +158,22 @@ No preset binds these actions. They are mainly building blocks for [key tables](
 | `equalize_splits = "ctrl+alt+e"` | Give the panes that share a row or a column the same size. Does nothing while zoomed or when a pane would become smaller than one cell. |
 | `clear_history = "ctrl+alt+k"` | Erase the scrollback of the focused pane. The screen stays. Does nothing while a full-screen application runs. |
 | `history_file = "ctrl+alt+f"` | Save the scrollback and the screen of the focused pane as plain text in `/tmp`, readable only by you, and insert the path. Type `less ` or `vim `, press the key, then Enter. In Vim it also works after `:e `. |
-| `swap_left`, `swap_right`, `swap_up`, `swap_down` | Swap panes without the arrow that `swap_pane` waits for. |
+| `swap_pane`, `swap_left`, `swap_right`, `swap_up`, `swap_down` | [Swap panes](keybinds.md#swap-panes). The last four do so without the arrow that `swap_pane` waits for. |
 | `detach_pane = "ctrl+alt+t"` | Move the focused pane of a split into a new tab immediately to the right. The running process and scrollback follow the pane. |
 | `join_tab_right = "ctrl+alt+h"` | Move the sole pane of the current tab to the right of the focused pane in the tab immediately to the left. |
 | `join_tab_down = ["ctrl+alt+j"]` | Join the same way, placing the pane below the destination. Both joins require room for the split. In service mode all involved panes must have the same known login UID. |
 
 ## Key tables
 
-A key table groups actions behind a prefix, so that single keys work without taking them away from applications. Nothing is reserved until you add a table.
+A key table groups actions behind a prefix, so that single keys work without taking them away from applications. bcon comes with the table `bcon`, which opens with `Ctrl+Shift+P` and holds [keys for panes and tabs](keybinds.md#panes-and-tabs-with-single-keys). List only what you want to change:
+
+```toml
+[key_tables.bcon]
+enter = "ctrl+b"             # Another prefix. [] turns the table off
+copy_mode = "["              # One more key
+```
+
+Add tables of your own in the same way:
 
 ```toml
 [key_tables.panes]           # Any name; shown while the table is active
@@ -186,7 +195,7 @@ select_tab = ["1", "2", "3"]
 
 - A table accepts every action of `[keybinds]` except `display_next`, `display_restore` and `display_safe`, which always work.
 - While a table is active, its keys replace those in `[keybinds]` and no key reaches the application. There is no time limit. A bar at the bottom lists the keys in the order of the file.
-- `Esc` leaves the table. The prefix leaves it too and goes to the application, so press it twice to send it. The prefix of another table switches to that one. Search, copy mode, labels and the notification panel also end the table.
+- `Esc` leaves the table. The prefix leaves it too and goes to the application, so press it twice to send it. The prefix of another table switches to that one. You may keep the modifiers of the prefix held for the next key. Search, copy mode, labels and the notification panel also end the table.
 - With `once = true` any other key also leaves the table.
 
 To keep only a prefix for bcon, as in tmux or screen, start without shortcuts and add the few you still want:
