@@ -141,7 +141,7 @@ Kitty Keyboard Protocol のフラグ 4 を要求したアプリには、CSI u �
 main = "JetBrains Mono"             # リガチャフォント推奨 (推奨フォント参照)
 cjk = "Noto Sans CJK JP"           # またはフルパス: "/usr/share/fonts/.../X.ttf"
 emoji = "Noto Color Emoji"
-symbols = "Hack Nerd Font Mono"
+symbols = "Hack Nerd Font"
 size = 16.0                          # フォントサイズ (px, デフォルト: 16.0)
 render_mode = "grayscale"           # 既定値。サブピクセル描画には "lcd" を指定
 
@@ -298,13 +298,15 @@ sudo fc-cache -fv
 
 ```toml
 [font]
-symbols = "Hack Nerd Font Mono"    # フォント名で指定 (推奨)
-# symbols = "/usr/local/share/fonts/HackNerdFontMono-Regular.ttf"  # パスでも可
+symbols = "Hack Nerd Font"    # フォント名で指定 (推奨)
+# symbols = "/usr/local/share/fonts/HackNerdFont-Regular.ttf"  # パスでも可
 ```
 
 `symbols` フォントは Powerline グリフ (U+E000-U+F8FF) や Nerd Font アイコンのフォールバックとして使用されます。指定しない場合、bcon は fontconfig 経由でインストール済みの Nerd Font を自動検出します。
 
-注: Powerline 矢印グリフ (E0B0-E0B7) はフォントに関係なくプログラムでピクセルパーフェクトに描画されます。
+直後が空白のアイコンは本来の大きさで、それ以外は 1 セルに収めて表示します。`Mono` 版も使えます。縮小されたアイコンは、空きがあれば bcon が拡大します。
+
+注: Powerline の区切り (E0B0-E0BF) とコミットグラフ用の記号 (F5D0-F60D) はフォントに関係なくプログラムでピクセルパーフェクトに描画されます。
 
 ## 推奨フォント
 

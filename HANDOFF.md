@@ -1,6 +1,31 @@
 # Agent Handoff
 
-## Active task: input speed and feel
+## Active task: how text looks
+
+Requested by the user on January 1, 2027: study how other terminals render
+text, adopt what looks better and repeat until nothing is left. Text should
+look sharp and smooth to a person. A tiny slowdown is acceptable if the result
+is clearly better. Covers English, Japanese, European languages, CJK, Cyrillic,
+Nerd Font icons, box drawing, emoji and ligatures. The
+[results](research/text-quality-2x.ja.md) list the comparison, the adopted
+changes and the rejected ones. All judgments used screenshots, not a panel.
+
+- Ligature pieces: `pieces_join` in `src/font/shaper.rs`. Joined glyphs have
+  their own atlas entries, stretched to the rounded cell (`GlyphKey::joined`).
+- Underline gaps: `clear_spans` and `keep_line` in `src/main.rs`.
+- Icons of Mono Nerd Fonts: `widen_icon` in `src/font/lcd_atlas.rs`.
+- Generated symbols: `src/drawing/blocks.rs` and `src/drawing/branch.rs`.
+- On January 1, 860 unit and two CLI tests passed on ARM64 (root and user) and
+  emulated x86-64. The ignored GPU tests match `0893bc5` on Parallels. The
+  Nerd Font ones need `BCON_TEST_NERD_FONT`, and the private-use one also
+  `BCON_TEST_TEXT_FONT` set to Fira Code. Emoji, variable font and vkms cases
+  lacked their fonts or devices on both revisions.
+- CPU per frame is unchanged for ordinary text and about 28% higher when
+  every row is underlined.
+- Open question for the user: a default font size that follows the display
+  resolution, as in kmscon. bcon always starts at 16 px.
+
+## Input speed and feel
 
 Decided by the user on December 31. Claude Code on the Mac is working on it.
 The [input survey](research/input-2x.ja.md#実装した結果) has the results.

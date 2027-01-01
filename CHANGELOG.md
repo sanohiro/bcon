@@ -14,8 +14,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - High-resolution wheels move the history by pixels.
 - `mouse.wheel_natural_scroll` reverses the wheel of mice.
 - Kitty graphics accept Zstandard compressed pixels (`o=s`) and the planar filter (`o=p`), which upcoming versions of kitty's tools use. They decode faster than PNG.
+- Octants, separated blocks, diagonals and the other block symbols from Symbols for Legacy Computing (U+1CC21-1CEAF, U+1FB68-1FBEF) are drawn without a font, as in kitty and Ghostty. So are kitty's branch symbols for commit graphs (U+F5D0-F60D).
 
 ### Changed
+
+- Underlines leave a gap around descenders such as g and y, so double and curly underlines no longer cross the letters. Japanese, Chinese and Korean text keeps a continuous line.
+- Icons from the Mono variants of Nerd Fonts use the blank cell after them and appear at the usual size. Automatic detection prefers the other variants.
+- The shades ░▒▓ are evenly spaced. On black, ░ was much too bright.
+- Rounded Powerline separators have sharper edges.
 
 - `mouse.natural_scroll` applies to touchpads only, as documented. If you relied on it for a mouse, also set `mouse.wheel_natural_scroll = true`.
 - A short, quick three-finger flick switches tabs. Moving back before lifting cancels the switch.
@@ -29,6 +35,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- Arrows and other ligatures that a font draws in pieces, such as `->` and `=>` in Fira Code, no longer show a gap between the cells.
+- Quadrants, shades and rounded Powerline separators keep their shape below a block cursor.
 - Leaving a console within a fraction of a second after returning to it no longer hands over the display too early, which could stop the program on the other console from starting.
 - The last line of a program that exits right after writing it is no longer lost now and then.
 - Programs that fall behind stop soon after a held key is released instead of working through the queued repeats.

@@ -141,7 +141,7 @@ Use the Fcitx5 shortcut (usually `Ctrl+Space`) to switch between Japanese and La
 main = "JetBrains Mono"             # Ligature font recommended (see Recommended Fonts)
 cjk = "Noto Sans CJK JP"           # or full path: "/usr/share/fonts/.../X.ttf"
 emoji = "Noto Color Emoji"
-symbols = "Hack Nerd Font Mono"
+symbols = "Hack Nerd Font"
 size = 16.0                          # Font size in px (default: 16.0)
 render_mode = "grayscale"           # Default. Use "lcd" for subpixel rendering.
 
@@ -299,13 +299,15 @@ Configure in `config.toml` — font name or file path both work:
 
 ```toml
 [font]
-symbols = "Hack Nerd Font Mono"    # by name (recommended)
-# symbols = "/usr/local/share/fonts/HackNerdFontMono-Regular.ttf"  # by path
+symbols = "Hack Nerd Font"    # by name (recommended)
+# symbols = "/usr/local/share/fonts/HackNerdFont-Regular.ttf"  # by path
 ```
 
 The `symbols` font is used as fallback for Powerline glyphs (U+E000-U+F8FF) and Nerd Font icons. If not specified, bcon auto-detects installed Nerd Fonts via fontconfig.
 
-Note: Powerline arrow glyphs (E0B0-E0B7) are drawn programmatically for pixel-perfect rendering regardless of font.
+Icons followed by a blank cell are drawn at their full size and the others fit one cell. The `Mono` variants work too. bcon enlarges their shrunk icons when there is room.
+
+Note: Powerline separators (E0B0-E0BF) and branch symbols for commit graphs (F5D0-F60D) are drawn programmatically for pixel-perfect rendering regardless of font.
 
 ## Recommended Fonts
 
