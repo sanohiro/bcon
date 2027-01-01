@@ -72,6 +72,12 @@ Files from 1.x keep working. See [Upgrading from 1.x](docs/configuration.md#upgr
 - The last line of a program that exits right after writing it is no longer lost now and then.
 - Programs that fall behind stop soon after a held key is released instead of working through the queued repeats.
 - Scrolling history with two fingers no longer jerks back and forth while the program sends synchronized updates.
+- Sixel images move with the text when a program inserts or deletes lines.
+- Translucent shapes and images over a video no longer let too much of the video through.
+- Emoji fonts with bitmaps in several sizes use a sharper one, and fonts whose first palette is not at the start of the color table show the right colors.
+- On displays with a variable refresh rate, drivers that cannot turn it on while running keep the separate layer for images and video.
+- Kitty graphics: `q` in a later chunk silences the replies.
+- An unknown `--backend` value is reported in the log.
 
 ## [1.12.1] - 2026-12-30
 

@@ -54,6 +54,14 @@ the [results](research/robustness-2x.ja.md). No setting or key was added.
 - `src/terminal/random_tests.rs` runs random programs, resizes and user
   actions. `BCON_RANDOM_SECS` and `BCON_RANDOM_SEED` extend it.
 
+## External source review (done)
+
+On January 2, 2027 the user asked to check 171 findings of a source review by
+Gemini. 15 were real and are fixed. The others, with the evidence for the
+important ones, are in the [notes](research/audit-2x.ja.md). Do not work
+through that list again. Not checked on hardware: a driver that refuses VRR
+without a modeset, and GPUs whose first overlay plane is below the primary one.
+
 ## Motion, previews and memory (done)
 
 On January 1, 2027 the user asked to try four ideas from mpv, Monado,
