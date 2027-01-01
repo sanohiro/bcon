@@ -76,7 +76,7 @@ https://github.com/user-attachments/assets/ebff498c-25b7-4662-8750-8d6e35661963
 - **Ligatures**: Font ligature support (requires a ligature font — see [Recommended Fonts](docs/configuration.md#recommended-fonts))
 - **Emoji**: Color emoji rendering (Noto Color Emoji, COLRv1)
 - **Powerline**: Pixel-perfect Powerline/Nerd Font glyphs
-- **HiDPI Scaling**: Configurable display scale (1.0x - 2.0x)
+- **HiDPI Scaling**: Font size follows the display resolution, or set your own size
 - **HDR Detection**: Automatic HDR capability detection from EDID
 
 ### Graphics

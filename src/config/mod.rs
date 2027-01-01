@@ -13,7 +13,10 @@ use log::{info, warn};
 use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
 
-use crate::constants::{LCD_DEFAULT_CONTRAST, LCD_DEFAULT_GAMMA};
+use crate::constants::{
+    DEFAULT_FONT_SIZE, LCD_DEFAULT_CONTRAST, LCD_DEFAULT_GAMMA, MAX_DISPLAY_SCALE, MAX_FONT_SIZE,
+    MIN_DISPLAY_SCALE, MIN_FONT_SIZE,
+};
 
 #[cfg(target_os = "linux")]
 use notify::{Event, RecommendedWatcher, RecursiveMode, Watcher};
@@ -64,8 +67,9 @@ pub struct FontConfig {
     pub cjk: String,
     /// Emoji font: family name or file path (searches system fonts if empty)
     pub emoji: String,
-    /// Font size
-    pub size: f32,
+    /// Font size in pixels. Follows the display resolution when unset.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub size: Option<f32>,
     /// Rendering mode: "grayscale" (default) or "lcd" for subpixel rendering.
     pub render_mode: String,
     /// LCD filter: "none" | "default" | "light" | "legacy" | "custom"
@@ -126,8 +130,9 @@ pub struct AppearanceConfig {
     /// Cursor opacity (0.0-1.0)
     pub cursor_opacity: f32,
     /// Display scale factor (1.0, 1.25, 1.5, 1.75, 2.0)
-    /// Used for HiDPI displays. Font size is multiplied by this value.
-    pub scale: f32,
+    /// Font size is multiplied by this value.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub scale: Option<f32>,
 }
 
 /// Color scheme settings (ANSI 16 colors)
@@ -593,7 +598,7 @@ impl Default for FontConfig {
             symbols: String::new(),
             cjk: String::new(),
             emoji: String::new(),
-            size: 16.0,
+            size: None,
             render_mode: "grayscale".to_string(),
             lcd_filter: "default".to_string(), // Balanced five-tap filter
             lcd_weights: None,
@@ -626,7 +631,7 @@ impl Default for AppearanceConfig {
             cursor: "ffffff".to_string(),
             selection: "4d7aa8".to_string(),
             cursor_opacity: 0.5,
-            scale: 1.0,
+            scale: None,
         }
     }
 }
@@ -1160,6 +1165,24 @@ pub fn parse_init_config_arg(arg: &str) -> (WriteTarget, Vec<String>) {
 }
 
 impl Config {
+    /// Font size in pixels for a display mode of the given size.
+    ///
+    /// Without a configured size or scale, text grows with the shorter side
+    /// beyond 1440 pixels: 24 on 4K, 32 on 5K. Steps of two match the zoom keys.
+    pub fn font_size(&self, width: u32, height: u32) -> u32 {
+        if self.font.size.is_none() && self.appearance.scale.is_none() {
+            let size = (width.min(height) / 180 * 2) as f32;
+            return size.clamp(DEFAULT_FONT_SIZE, MAX_FONT_SIZE) as u32;
+        }
+        let scale = self.appearance.scale.unwrap_or(1.0).clamp(MIN_DISPLAY_SCALE, MAX_DISPLAY_SCALE);
+        let size = self.font.size.unwrap_or(DEFAULT_FONT_SIZE) * scale;
+        if size.is_finite() {
+            size.clamp(MIN_FONT_SIZE, MAX_FONT_SIZE) as u32
+        } else {
+            DEFAULT_FONT_SIZE as u32
+        }
+    }
+
     /// System-wide config path
     const SYSTEM_CONFIG_PATH: &'static str = "/etc/bcon/config.toml";
 
@@ -1446,7 +1469,7 @@ impl Config {
 #   3. Hack - clean and readable
 #   4. DejaVu Sans Mono - widely available
 #
-# size = 16.0
+# size = 16.0              # Default: 16 up to 1440p, larger above (24 on 4K)
 #
 # Install on Ubuntu/Debian:
 #   sudo apt install fonts-firacode fonts-noto-color-emoji fonts-noto-cjk
@@ -1481,7 +1504,7 @@ impl Config {
 # foreground = "ffffff"
 # cursor = "ffffff"
 # selection = "4d7aa8"
-# scale = 1.0               # Display scale (1.0, 1.25, 1.5, 1.75, 2.0 for HiDPI)
+# scale = 1.0               # Multiplies font.size (16 if unset). Turns off the automatic size
 
 # =============================================================================
 # Color Scheme (Optional - ANSI 16 colors)
@@ -2426,8 +2449,8 @@ resolution = "auto"
 
         // User layer wins for the overlapping key.
         assert!(
-            (cfg.font.size - 24.0).abs() < f32::EPSILON,
-            "user layer must win on font.size, got {}",
+            cfg.font.size == Some(24.0),
+            "user layer must win on font.size, got {:?}",
             cfg.font.size
         );
 
@@ -2453,8 +2476,8 @@ resolution = "auto"
         // Representative leaf fields should match Config::default() values.
         let default_font = FontConfig::default();
         assert!(
-            (cfg.font.size - default_font.size).abs() < f32::EPSILON,
-            "font.size must fall back to builtin default, got {}",
+            cfg.font.size == default_font.size,
+            "font.size must fall back to builtin default, got {:?}",
             cfg.font.size
         );
 
@@ -2472,7 +2495,7 @@ resolution = "auto"
         let user = dir.path().join("user.toml");
         std::fs::write(&system, "[font]\nsize = 20").unwrap();
         std::fs::write(&user, "[font]\nsize = false").unwrap();
-        assert_eq!(Config::load_layered_from_paths(&system, Some(&user)).font.size, 20.0);
+        assert_eq!(Config::load_layered_from_paths(&system, Some(&user)).font.size, Some(20.0));
     }
 
     #[test]
@@ -2494,7 +2517,7 @@ resolution = "auto"
             let enabled = text.replace("# size = 16.0", "size = 19.0")
                 .replace("# lcd_gamma =", "lcd_gamma =");
             let cfg: Config = toml::from_str(&enabled).unwrap();
-            assert_eq!(cfg.font.size, 19.0);
+            assert_eq!(cfg.font.size, Some(19.0));
             assert_eq!(cfg.font.lcd_gamma, 1.15);
             assert!(cfg.terminal.ime || presets.is_empty());
             // Every offered table must survive being uncommented.
@@ -2531,8 +2554,8 @@ resolution = "auto"
         assert!(!report.errors.is_empty());
         // System layer's font.size must win because the user layer was skipped.
         assert!(
-            (cfg.font.size - 20.0).abs() < f32::EPSILON,
-            "system layer must win when user layer is malformed, got {}",
+            cfg.font.size == Some(20.0),
+            "system layer must win when user layer is malformed, got {:?}",
             cfg.font.size
         );
     }
@@ -2571,8 +2594,8 @@ resolution = "auto"
         // BCON_CONFIG file's font.size = 99 must win even though no system or
         // user layer was set up; default for everything else stays builtin.
         assert!(
-            (cfg.font.size - 99.0).abs() < f32::EPSILON,
-            "BCON_CONFIG must bypass layers and override font.size, got {}",
+            cfg.font.size == Some(99.0),
+            "BCON_CONFIG must bypass layers and override font.size, got {:?}",
             cfg.font.size
         );
     }
@@ -2590,13 +2613,34 @@ resolution = "auto"
         let default = Config::default();
 
         // Spot-check representative leaf fields across multiple sections.
-        assert!((parsed.font.size - default.font.size).abs() < f32::EPSILON);
+        assert_eq!(parsed.font.size, None);
+        assert_eq!(parsed.appearance.scale, None);
         assert_eq!(
             parsed.terminal.scrollback_lines,
             default.terminal.scrollback_lines
         );
         assert_eq!(parsed.keybinds.copy, default.keybinds.copy);
         assert_eq!(parsed.display.resolution, None);
+    }
+
+    #[test]
+    fn font_size_follows_the_display_only_when_unset() {
+        let size = |text: &str, w, h| toml::from_str::<Config>(text).unwrap().font_size(w, h);
+        for (w, h, expected) in [
+            (640, 480, 16), (1920, 1080, 16), (2560, 1440, 16), (3440, 1440, 16), (2560, 1600, 16),
+            (2880, 1800, 20), (3840, 2160, 24), (2160, 3840, 24), (5120, 2160, 24), (5120, 2880, 32),
+            (7680, 4320, 48), (20000, 20000, 72),
+        ] {
+            assert_eq!(size("", w, h), expected, "{w}x{h}");
+            assert_eq!(size(&Config::default_template(), w, h), expected, "template at {w}x{h}");
+            assert_eq!(size("[font]\nsize = 16", w, h), 16);
+            assert_eq!(size("[font]\nsize = 18.5", w, h), 18);
+            assert_eq!(size("[appearance]\nscale = 1.0", w, h), 16);
+            assert_eq!(size("[appearance]\nscale = 1.5", w, h), 24);
+            assert_eq!(size("[font]\nsize = 20\n[appearance]\nscale = 2.0", w, h), 40);
+            assert_eq!(size("[font]\nsize = nan", w, h), 16);
+            assert_eq!(size("[font]\nsize = 500", w, h), 72);
+        }
     }
 
     #[test]
@@ -2607,7 +2651,7 @@ resolution = "auto"
         }
         let config: Config = toml::from_str("[font]\nrender_mode = \"lcd\"").unwrap();
         assert_eq!(config.font.render_mode, "lcd");
-        assert_eq!(config.font.size, 16.0);
+        assert_eq!(config.font.size, None);
         assert_eq!(config.display.resolution, None);
     }
 

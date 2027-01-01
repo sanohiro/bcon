@@ -57,6 +57,9 @@ pub const ALPHA_THRESHOLD: f32 = 0.01;
 /// Alpha threshold for outline rendering
 pub const ALPHA_THRESHOLD_OUTLINE: f32 = 0.02;
 
+/// Font size on displays up to 1440p when none is configured (pixels)
+pub const DEFAULT_FONT_SIZE: f32 = 16.0;
+
 /// Minimum font size (pixels)
 pub const MIN_FONT_SIZE: f32 = 8.0;
 

@@ -76,7 +76,7 @@ https://github.com/user-attachments/assets/ebff498c-25b7-4662-8750-8d6e35661963
 - **リガチャ**: フォントリガチャ対応 (リガチャフォントが必要 — [推奨フォント](docs/configuration.ja.md#推奨フォント)参照)
 - **絵文字**: カラー絵文字レンダリング (Noto Color Emoji, COLRv1)
 - **Powerline**: ピクセル精度の Powerline/Nerd Font グリフ
-- **HiDPI スケーリング**: 設定可能な表示倍率 (1.0x - 2.0x)
+- **HiDPI スケーリング**: 解像度に合わせて文字サイズを自動で選択。固定サイズの指定も可能
 - **HDR 検出**: EDID から HDR 対応を自動検出
 
 ### グラフィックス

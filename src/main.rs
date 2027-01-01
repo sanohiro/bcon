@@ -213,7 +213,7 @@ fn has_user_session() -> bool {
 use constants::{
     rgb, ALPHA_THRESHOLD,
     BELL_FLASH_DURATION_MS, CURSOR_BLINK_INTERVAL_MS, ECHO_GRACE_MS,
-    LINE_THICKNESS_SCALE, MAX_DISPLAY_SCALE, MAX_FONT_SIZE, MIN_DISPLAY_SCALE, MIN_FONT_SIZE,
+    LINE_THICKNESS_SCALE, MAX_FONT_SIZE, MIN_FONT_SIZE,
     PROGRESS_DEFAULT, PROGRESS_ERROR, PROGRESS_SUCCESS, PROGRESS_WARNING,
     UI_CANDIDATE_BG, UI_CANDIDATE_SEL, UI_COPY_MODE_BG, UI_CORNER_RADIUS, UI_DIVIDER_COLOR,
     UI_HEADER_BG, UI_HIGHLIGHT_RADIUS, UI_PANEL_BG, UI_PROGRESS_BG, UI_SHADOW_COLOR,
@@ -2030,23 +2030,7 @@ Install seatd/logind or run as root (or set BCON_BACKEND=vt when root). Error: {
     };
 
     startup.mark("font_data");
-    // Apply display scale factor to font size
-    let scale_factor = cfg
-        .appearance
-        .scale
-        .clamp(MIN_DISPLAY_SCALE, MAX_DISPLAY_SCALE);
-    let requested_size = cfg.font.size * scale_factor;
-    let font_size = if requested_size.is_finite() {
-        requested_size.clamp(MIN_FONT_SIZE, MAX_FONT_SIZE) as u32
-    } else {
-        config::Config::default().font.size as u32
-    };
-    if (scale_factor - 1.0).abs() > 0.01 {
-        info!(
-            "Display scale: {}x (font size: {}pt → {}px)",
-            scale_factor, cfg.font.size, font_size
-        );
-    }
+    let mut font_size = cfg.font_size(display_config.width, display_config.height);
 
     // LCD filter settings (from config)
     let lcd_filter = font::freetype::LcdFilterMode::from_str(&cfg.font.lcd_filter);
@@ -2094,9 +2078,6 @@ Install seatd/logind or run as root (or set BCON_BACKEND=vt when root). Error: {
         grid_cols, grid_rows, cell_w, cell_h
     );
 
-    // Base font size (for reset)
-    let base_font_size = font_size;
-
     startup.mark("main_font");
     // Prepare the desktop session bus before starting a non-root shell.
     let dbus_addr = input::ime::ensure_ime_environment();
@@ -2117,7 +2098,7 @@ Install seatd/logind or run as root (or set BCON_BACKEND=vt when root). Error: {
 
     // Shell startup can overlap driver setup once the final grid is known.
     // Keep privileged login behind display and input initialization.
-    let start_terminal = |grid_cols, grid_rows| {
+    let start_terminal = |grid_cols, grid_rows, cell_w: f32, cell_h: f32| {
         info!("Starting PTY...");
         terminal::Terminal::spawn(
             (grid_cols, grid_rows), (cell_w as u32, cell_h as u32),
@@ -2128,7 +2109,7 @@ Install seatd/logind or run as root (or set BCON_BACKEND=vt when root). Error: {
         .context("Failed to initialize terminal")
     };
     let early_terminal = if !is_root && initial_drm_master {
-        let term = start_terminal(grid_cols, grid_rows)?;
+        let term = start_terminal(grid_cols, grid_rows, cell_w, cell_h)?;
         startup.mark("pty");
         Some(term)
     } else {
@@ -2436,8 +2417,6 @@ Install seatd/logind or run as root (or set BCON_BACKEND=vt when root). Error: {
 
     screen_w = display_config.logical_width();
     screen_h = display_config.logical_height();
-    grid_cols = ((screen_w as f32 - margin_x * 2.0) / cell_w).max(1.0) as usize;
-    grid_rows = ((screen_h as f32 - margin_y * 2.0) / cell_h).max(1.0) as usize;
     if !pending_initial_modeset { startup.mark("modeset"); }
     // Phase 2: Text rendering initialization (FreeType + LCD subpixel)
     info!("Phase 2: fonts & shaders...");
@@ -2451,6 +2430,17 @@ Install seatd/logind or run as root (or set BCON_BACKEND=vt when root). Error: {
         gl, font_main, font_size, font_symbols, font_cjk,
         lcd_mode, lcd_filter, cfg.font.lcd_weights, cfg.font.lcd_subpixel_positioning, hinting_mode,
     ).context("Failed to create LCD glyph atlas")?;
+    // A rejected first mode can leave a display with another resolution.
+    let fallback_size = cfg.font_size(display_config.width, display_config.height);
+    if fallback_size != font_size {
+        font_size = fallback_size;
+        let (width, height) = glyph_atlas.resize(font_size as f32);
+        (cell_w, cell_h) = (width.max(1.0), height.max(1.0));
+    }
+    // Base font size (for reset)
+    let mut base_font_size = font_size;
+    grid_cols = ((screen_w as f32 - margin_x * 2.0) / cell_w).max(1.0) as usize;
+    grid_rows = ((screen_h as f32 - margin_y * 2.0) / cell_h).max(1.0) as usize;
 
     info!(
         "FreeType LCD atlas initialized: cell={}x{:.0}, subpixel_pos={}, hinting={:?}",
@@ -2544,12 +2534,12 @@ Install seatd/logind or run as root (or set BCON_BACKEND=vt when root). Error: {
     let init_term = match early_terminal {
         Some(mut term) => {
             if (grid_cols, grid_rows) != (term.grid.cols(), term.grid.rows()) {
-                term.resize(grid_cols, grid_rows);
+                term.resize_with_cells(grid_cols, grid_rows, cell_w as u32, cell_h as u32);
             }
             term
         }
         None => {
-            let term = start_terminal(grid_cols, grid_rows)?;
+            let term = start_terminal(grid_cols, grid_rows, cell_w, cell_h)?;
             startup.mark("pty");
             term
         }
@@ -3445,11 +3435,16 @@ Install seatd/logind or run as root (or set BCON_BACKEND=vt when root). Error: {
                     });
                 };
                 needs_redraw = true;
-                let Ok((new_cfg, warnings)) = config::Config::reload() else {
+                let Ok((mut new_cfg, warnings)) = config::Config::reload() else {
                     notify_reload("Config not applied", "Run bcon --check-config", 2);
                     warn!("Keeping previous configuration after reload failure");
                     continue 'main_loop;
                 };
+
+                // The font size takes effect at startup. A changed value must not
+                // appear at the next console switch, on top of the zoom.
+                new_cfg.font.size = cfg.font.size;
+                new_cfg.appearance.scale = cfg.appearance.scale;
 
                 bindings = Bindings::new(&new_cfg.keybinds);
                 if let Some(kb) = &mut evdev_keyboard {
@@ -3732,6 +3727,16 @@ Install seatd/logind or run as root (or set BCON_BACKEND=vt when root). Error: {
                     curly_renderer.set_rotation(rot);
                     screen_w = display_config.logical_width();
                     screen_h = display_config.logical_height();
+                    let new_base = cfg.font_size(display_config.width, display_config.height);
+                    if new_base != base_font_size {
+                        // Keep the steps the user zoomed by.
+                        base_font_size = new_base;
+                        font_size_delta = font_size_delta.clamp(MIN_FONT_SIZE as i32 - base_font_size as i32, MAX_FONT_SIZE as i32 - base_font_size as i32);
+                        let (new_cell_w, new_cell_h) = glyph_atlas.resize((base_font_size as i32 + font_size_delta) as f32);
+                        cell_w = new_cell_w.max(1.0);
+                        cell_h = new_cell_h.max(1.0);
+                        emoji_atlas.resize(cell_h as u32);
+                    }
                     grid_cols = ((screen_w as f32 - margin_x * 2.0) / cell_w).max(1.0) as usize;
                     grid_rows = ((screen_h as f32 - margin_y * 2.0) / cell_h).max(1.0) as usize;
                     available_rect.width = screen_w as f32 - margin_x * 2.0;

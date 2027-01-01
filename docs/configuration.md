@@ -142,7 +142,7 @@ main = "JetBrains Mono"             # Ligature font recommended (see Recommended
 cjk = "Noto Sans CJK JP"           # or full path: "/usr/share/fonts/.../X.ttf"
 emoji = "Noto Color Emoji"
 symbols = "Hack Nerd Font"
-size = 16.0                          # Font size in px (default: 16.0)
+size = 16.0                          # Font size in px (default: chosen from the resolution)
 render_mode = "grayscale"           # Default. Use "lcd" for subpixel rendering.
 
 [keybinds]
@@ -341,17 +341,22 @@ as light as Thin.
 
 ## Font Size
 
-The default font size is `16.0` (px). For high-resolution displays, increase the size for readability:
+By default, bcon chooses the font size from the shorter side of the screen:
 
-| Resolution | Recommended size |
-|------------|-----------------|
-| 1080p (FHD) | 16.0 (default) |
-| 1440p (QHD) | 18.0 – 20.0 |
-| 2160p (4K) | 22.0 – 28.0 |
+| Resolution | Size |
+|------------|------|
+| Up to 1440p (FHD, QHD) | 16 px |
+| 2880×1800 | 20 px |
+| 2160p (4K) | 24 px |
+| 2880p (5K) | 32 px |
+
+The size changes with the monitor when you switch displays. To use one fixed size on every monitor, set it:
 
 ```toml
 [font]
-size = 24.0
+size = 20.0
 ```
+
+Setting `scale` in `[appearance]` also turns off the automatic size. It multiplies `size`, or 16 px if `size` is not set. Restart bcon after changing either setting.
 
 You can also adjust at runtime with `Ctrl+Plus` / `Ctrl+Minus` (`Ctrl+0` to reset).

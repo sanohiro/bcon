@@ -16,15 +16,18 @@ changes and the rejected ones. All judgments used screenshots, not a panel.
 - Dim text keeps two thirds of its contrast (`faint` in `src/main.rs`).
 - Icons of Mono Nerd Fonts: `widen_icon` in `src/font/lcd_atlas.rs`.
 - Generated symbols: `src/drawing/blocks.rs` and `src/drawing/branch.rs`.
-- On January 1, 860 unit and two CLI tests passed on ARM64 (root and user) and
+- On January 1, 861 unit and two CLI tests passed on ARM64 (root and user) and
   emulated x86-64. The ignored GPU tests match `0893bc5` on Parallels. The
   Nerd Font ones need `BCON_TEST_NERD_FONT`, and the private-use one also
   `BCON_TEST_TEXT_FONT` set to Fira Code. Emoji, variable font and vkms cases
   lacked their fonts or devices on both revisions.
 - CPU per frame is unchanged for ordinary text and about 28% higher when
   every row is underlined.
-- Open question for the user: a default font size that follows the display
-  resolution, as in kmscon. bcon always starts at 16 px.
+- The user approved a default font size that follows the resolution
+  (`Config::font_size`): 16 px up to 1440p, 24 on 4K, also after a display
+  switch. A configured `font.size` or `appearance.scale` turns it off.
+  Checked on Parallels: 291x71 cells at 4096x2160, 190x53 at 1080p, and
+  4K to 720p and back with and without zoom.
 
 ## Input speed and feel
 

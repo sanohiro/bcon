@@ -18,6 +18,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
+- Without a configured `font.size` or `appearance.scale`, text is larger on high-resolution displays: 24 px on 4K and 32 px on 5K. It stays at 16 px up to 1440p and follows the monitor when you switch displays. Set `font.size = 16` to keep the old size.
 - Underlines leave a gap around descenders such as g and y, so double and curly underlines no longer cross the letters. Japanese, Chinese and Korean text keeps a continuous line.
 - Icons from the Mono variants of Nerd Fonts use the blank cell after them and appear at the usual size. Automatic detection prefers the other variants.
 - Dim text is easier to read. It keeps two thirds of its contrast instead of half, similar to kitty and Alacritty.
