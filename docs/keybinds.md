@@ -44,7 +44,7 @@ start a different configured shortcut.
 | Select Tab 1-9 | `Alt+1` to `Alt+9` | same | | Switch to the tab with that number. Emacs uses these keys for numeric arguments. If there is no such tab, the application receives the key. In `[keybinds]`, the first entry of `select_tab` selects tab 1, the second tab 2 and so on |
 | Name Tab | `Ctrl+Shift+Alt+T` | same | same | Type a name and press `Enter`. `Ctrl+U` clears the line, an empty name restores the title, `Esc` cancels |
 
-Choose a column with `preset` in `[keybinds]`, and a key for [any other action](configuration.md#actions-without-a-default-key) there too. 
+Choose a column with `preset` in `[keybinds]`, and a key for [any other action](configuration.md#actions-without-a-default-key) there too.
 
 ## Panes and tabs with single keys
 
