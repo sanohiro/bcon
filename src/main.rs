@@ -1570,6 +1570,14 @@ fn apply_ime_events(term: &mut terminal::Terminal, state: &mut input::ime::PaneI
     (redraw || previous_offset != term.scroll_offset, wrote)
 }
 
+/// Where the glyphs of a pane may leave ink: the screen, or the half of each
+/// gap between panes that belongs to this one.
+fn ink_area(pane: pane::PaneRect, split: bool, screen_w: u32, screen_h: u32) -> pane::PaneRect {
+    if !split { return pane::PaneRect::new(0.0, 0.0, screen_w as f32, screen_h as f32); }
+    let pad = pane::layout::BORDER_PADDING;
+    pane::PaneRect::new(pane.x - pad, pane.y - pad, pane.width + 2.0 * pad, pane.height + 2.0 * pad)
+}
+
 /// In the cached frame only search highlights (tracked per pane) and the
 /// stacking of panes, which matters when an image overflows into a
 /// neighbor, depend on the focused pane. Re-render every pane only then.
@@ -4081,6 +4089,28 @@ Install seatd/logind or run as root (or set BCON_BACKEND=vt when root). Error: {
         }
 
         if let Some(ref mut evdev_kb) = evdev_keyboard {
+            // Resize the text and start the next turn, unless the size stays.
+            macro_rules! set_font_size {
+                ($delta:expr, $term:expr) => {{
+                    let delta = $delta.clamp(MIN_FONT_SIZE as i32 - base_font_size as i32, MAX_FONT_SIZE as i32 - base_font_size as i32);
+                    if delta != font_size_delta {
+                        pointer.cancel($term);
+                        evdev_kb.cancel_gesture();
+                        font_size_delta = delta;
+                        let (new_cell_w, new_cell_h) = glyph_atlas.resize((base_font_size as f32 + delta as f32).clamp(MIN_FONT_SIZE, MAX_FONT_SIZE));
+                        cell_w = new_cell_w.max(1.0);
+                        cell_h = new_cell_h.max(1.0);
+                        grid_cols = ((screen_w as f32 - margin_x * 2.0) / cell_w).max(1.0) as usize;
+                        grid_rows = ((screen_h as f32 - margin_y * 2.0) / cell_h).max(1.0) as usize;
+                        available_rect.height = screen_h as f32 - 2.0 * margin_y - if tab_bar_visible { cell_h + 6.0 } else { 0.0 };
+                        tab_mgr.relayout_all(available_rect);
+                        tab_mgr.resize_all_terminals_to_rects(cell_w, cell_h);
+                        emoji_atlas.resize(cell_h as u32);
+                        needs_redraw = true;
+                        continue 'main_loop;
+                    }
+                }};
+            }
             // libinput bypasses the original login tty. logind uses that tty's
             // atime for idle accounting, even though the shell reads a PTY.
             #[cfg(all(target_os = "linux", feature = "seatd"))]
@@ -5190,26 +5220,8 @@ Install seatd/logind or run as root (or set BCON_BACKEND=vt when root). Error: {
                         None
                     };
                     if let Some(new_delta) = font_size_change {
-                        let bounded_delta = new_delta.clamp(MIN_FONT_SIZE as i32 - base_font_size as i32, MAX_FONT_SIZE as i32 - base_font_size as i32);
-                        if font_size_delta == bounded_delta { continue; }
-                        pointer.cancel(term);
-                        evdev_kb.cancel_gesture();
-                        font_size_delta = bounded_delta;
-                        let new_size = (base_font_size as f32 + font_size_delta as f32)
-                            .clamp(MIN_FONT_SIZE, MAX_FONT_SIZE);
-                        let (new_cell_w, new_cell_h) = glyph_atlas.resize(new_size);
-                        cell_w = new_cell_w.max(1.0);
-                        cell_h = new_cell_h.max(1.0);
-                        grid_cols = ((screen_w as f32 - margin_x * 2.0) / cell_w).max(1.0) as usize;
-                        grid_rows = ((screen_h as f32 - margin_y * 2.0) / cell_h).max(1.0) as usize;
-                        // Resize all panes in all tabs
-                        let _ = term;
-                        available_rect.height = screen_h as f32 - 2.0 * margin_y - if tab_bar_visible { cell_h + 6.0 } else { 0.0 };
-                        tab_mgr.relayout_all(available_rect);
-                        tab_mgr.resize_all_terminals_to_rects(cell_w, cell_h);
-                        emoji_atlas.resize(cell_h as u32);
-                        needs_redraw = true;
-                        continue 'main_loop;
+                        set_font_size!(new_delta, term);
+                        continue;
                     }
 
                     if raw.matches_binding(&bindings.hints) {
@@ -5806,25 +5818,8 @@ Install seatd/logind or run as root (or set BCON_BACKEND=vt when root). Error: {
                                 } else {
                                     font_size_delta - 2
                                 };
-                                let bounded_delta = new_delta.clamp(MIN_FONT_SIZE as i32 - base_font_size as i32, MAX_FONT_SIZE as i32 - base_font_size as i32);
-                                if font_size_delta == bounded_delta { continue; }
-                                pointer.cancel(term);
-                                evdev_kb.cancel_gesture();
-                                font_size_delta = bounded_delta;
-                                let new_size = (base_font_size as f32 + font_size_delta as f32)
-                                    .clamp(MIN_FONT_SIZE, MAX_FONT_SIZE);
-                                let (new_cell_w, new_cell_h) = glyph_atlas.resize(new_size);
-                                cell_w = new_cell_w.max(1.0);
-                                cell_h = new_cell_h.max(1.0);
-                                grid_cols = ((screen_w as f32 - margin_x * 2.0) / cell_w).max(1.0) as usize;
-                                grid_rows = ((screen_h as f32 - margin_y * 2.0) / cell_h).max(1.0) as usize;
-                                let _ = term;
-                                available_rect.height = screen_h as f32 - 2.0 * margin_y - if tab_bar_visible { cell_h + 6.0 } else { 0.0 };
-                                tab_mgr.relayout_all(available_rect);
-                                tab_mgr.resize_all_terminals_to_rects(cell_w, cell_h);
-                                emoji_atlas.resize(cell_h as u32);
-                                needs_redraw = true;
-                                continue 'main_loop;
+                                set_font_size!(new_delta, term);
+                                continue;
                             }
                         }
                     }
@@ -6604,11 +6599,10 @@ Install seatd/logind or run as root (or set BCON_BACKEND=vt when root). Error: {
                 && term.selection.is_none() && term.search.is_none() && term.copy_mode.is_none()
                 && term.grid.image_placements.is_empty()
         }).and_then(|pane| {
-            let rect = if multi_pane { pane.rect } else {
-                pane::PaneRect::new(0.0, margin_y, screen_w as f32, screen_h as f32 - margin_y)
-            };
+            let rect = pane.rect;
+            let ink = ink_area(rect, multi_pane, screen_w, screen_h);
             let height = pane.terminal.grid.rows() as f32 * cell_h;
-            let area = (rect.x, rect.y, rect.width, height);
+            let area = (ink.x, rect.y, ink.width, height);
             let whole = [area.0, area.1, area.2, cell_h].iter().all(|v| v.fract() == 0.0);
             let position = pane.terminal.scroll_offset as i64 * cell_h as i64 - clipped as i64;
             (whole && height <= rect.height).then_some((position, (view_pane, area, cell_h)))
@@ -6755,22 +6749,17 @@ Install seatd/logind or run as root (or set BCON_BACKEND=vt when root). Error: {
         }
         let (fg_color, bg_color) = grid.display_colors();
         if let Some(fbo) = retained.as_deref().filter(|_| !full_clear || bg_color != canvas_bg) {
-            let mut rect = pane.rect;
             // LCD filtering and italic bearings can extend past the first
             // and last columns. Erase those fringes with the affected rows.
-            // A split pane must never clear its neighbour's pixels.
             // Accents and descenders do the same above and below the grid.
-            let (mut above, mut below) = (0.0, 0.0);
-            if !multi_pane {
-                above = rect.y;
-                below = screen_h as f32 - rect.y - grid.rows() as f32 * cell_h;
-                rect = pane::PaneRect::new(0.0, 0.0, screen_w as f32, screen_h as f32);
-            }
+            let rect = ink_area(pane.rect, multi_pane, screen_w, screen_h);
+            let above = pane.rect.y - rect.y;
+            let end = view_top + grid.rows() as f32 * cell_h;
+            let below = rect.y + rect.height - end;
             if let Some((top, height)) = exposed {
-                // A frame at a whole row may have left ink below the grid.
-                let end = view_top + grid.rows() as f32 * cell_h;
-                let rest = (rect.x, end, rect.width, rect.y + rect.height - end);
-                fbo.clear_regions(gl, [(rect.x, top, rect.width, height), rest], 0, bg_color);
+                // A frame at a whole row may have left ink outside the grid.
+                fbo.clear_regions(gl, [(rect.x, top, rect.width, height), (rect.x, rect.y, rect.width, above),
+                    (rect.x, end, rect.width, below)], 0, bg_color);
             } else if partial_render {
                 let mut rows = grid.dirty_row_indices().peekable();
                 let bands = std::iter::from_fn(|| {
@@ -7712,13 +7701,13 @@ Install seatd/logind or run as root (or set BCON_BACKEND=vt when root). Error: {
         let r = pane.rect;
         let h = if shift > 0.0 { r.height.min(grid.rows() as f32 * cell_h) } else { r.height };
         let clip = exposed.map_or((r.x, r.y, r.width, h), |(top, height)| (r.x, top, r.width, height));
-        // The narrowest grid can be wider than its pane.
-        let clipped = shift > 0.0 || r.width < terminal::grid::MIN_COLUMNS as f32 * cell_w;
-        let clip_view = || {
-            gpu::fbo::scissor_logical(gl, clip, display_config.rotation,
-                display_config.width, display_config.height);
-        };
-        if clipped { clip_view(); }
+        let clip_to = |clip| gpu::fbo::scissor_logical(gl, clip, display_config.rotation,
+            display_config.width, display_config.height);
+        // Text may reach out of the grid as far as a partial redraw erases.
+        let ink = ink_area(r, multi_pane, screen_w, screen_h);
+        let text_clip = if shift > 0.0 { (ink.x, clip.1, ink.width, clip.3) } else { (ink.x, ink.y, ink.width, ink.height) };
+        let clipped = shift > 0.0 || multi_pane;
+        if clipped { clip_to(text_clip); }
 
         // Text cursor and mouse cursor are drawn after FBO blit (outside FBO cache)
         // to avoid cursor trails in cached content
@@ -7749,13 +7738,12 @@ Install seatd/logind or run as root (or set BCON_BACKEND=vt when root). Error: {
                 + display_row as f32 * cell_h + offset;
             image_renderer.draw_uv(key, [x, y, draw_w, draw_h], uv, Some(placement.source_rect()));
         };
-        // Smooth scrolling and edit reuse already have an active scissor.
+        // Images stay inside the pane. Edit reuse already has a scissor.
         let flush_images = |renderer: &mut gpu::ImageRenderer| {
             if !renderer.retain_visible(clip) { return; }
-            let set_clip = !reuse_edit && !clipped;
-            if set_clip { clip_view(); }
+            if !reuse_edit { clip_to(clip); }
             renderer.flush(gl, screen_w, screen_h, &term.images);
-            if set_clip { unsafe { gl.disable(glow::SCISSOR_TEST); } }
+            if clipped { clip_to(text_clip); } else if !reuse_edit { unsafe { gl.disable(glow::SCISSOR_TEST); } }
         };
         image_renderer.begin();
         for placement in by_z.clone().filter(|p| p.z < 0) {
@@ -7791,7 +7779,7 @@ Install seatd/logind or run as root (or set BCON_BACKEND=vt when root). Error: {
             queue_placement(&mut image_renderer, placement);
         }
         flush_images(&mut image_renderer);
-        if !reuse_edit && clipped { unsafe { gl.disable(glow::SCISSOR_TEST); } }
+        if clipped { unsafe { gl.disable(glow::SCISSOR_TEST); } }
 
         } // end of per-pane rendering loop
 
@@ -8966,34 +8954,8 @@ Install seatd/logind or run as root (or set BCON_BACKEND=vt when root). Error: {
                                     glyph_atlas.upload_if_dirty(gl);
 
                                     // Clip glyph to cursor cell to avoid bleeding outside the block
-                                    unsafe {
-                                        gl.enable(glow::SCISSOR_TEST);
-                                        let sx = cursor_x.floor() as i32;
-                                        let sy = cursor_y.floor() as i32;
-                                        let sw = block_w.ceil() as i32;
-                                        let sh = cell_h.ceil() as i32;
-                                        match display_config.rotation {
-                                            90 => gl.scissor(
-                                                display_config.width as i32 - sy - sh,
-                                                display_config.height as i32 - sx - sw,
-                                                sh,
-                                                sw,
-                                            ),
-                                            180 => gl.scissor(
-                                                display_config.width as i32 - sx - sw,
-                                                sy,
-                                                sw,
-                                                sh,
-                                            ),
-                                            270 => gl.scissor(sy, sx, sh, sw),
-                                            _ => gl.scissor(
-                                                sx,
-                                                display_config.height as i32 - sy - sh,
-                                                sw,
-                                                sh,
-                                            ),
-                                        }
-                                    }
+                                    gpu::fbo::scissor_logical(gl, (cursor_x.floor(), cursor_y.floor(), block_w.ceil(), cell_h.ceil()),
+                                        display_config.rotation, display_config.width, display_config.height);
                                     text_renderer.flush(gl, &glyph_atlas, screen_w, screen_h);
                                     unsafe {
                                         gl.disable(glow::SCISSOR_TEST);

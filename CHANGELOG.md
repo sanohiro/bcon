@@ -83,6 +83,7 @@ Files from 1.x keep working. See [Upgrading from 1.x](docs/configuration.md#upgr
 - An unknown `--backend` value is reported in the log.
 - Kitty keyboard: programs that ask for every key learn whether Caps Lock and Num Lock are on. Menu, Pause, Print Screen, Scroll Lock and F13 to F35 are reported.
 - A list of single keys that was open when you switched to another console no longer takes the first key after you return.
+- In split panes, parts of glyphs that reach out of their cell, such as circled digits at the left edge and stacked accents on the first line, no longer stay on screen after the text is erased.
 
 ## [1.12.1] - 2026-12-30
 

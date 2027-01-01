@@ -693,37 +693,7 @@ impl LcdTextRendererInstanced {
         lcd_disable: f32,
         atlas: &LcdGlyphAtlas,
     ) {
-        let mut cursor_x = x;
-        for ch in text.chars() {
-            if crate::font::lcd_atlas::is_selector(ch) { continue; }
-            let x_frac = cursor_x.fract();
-            let x_frac = if x_frac < 0.0 { x_frac + 1.0 } else { x_frac };
-
-            if let Some(glyph) = atlas.get_glyph_phased(ch, x_frac) {
-                let phase_offset = atlas.phase_offset(x_frac);
-
-                // Fix underscore position: don't let it go too far below baseline
-                // Clamp bearing_y to at most ~6% of ascent below baseline (scales with font size)
-                if ch == '_' && glyph.bearing_y < 0.0 {
-                    let min_bearing = -(atlas.ascent * 0.06);
-                    let adjusted_bearing = glyph.bearing_y.max(min_bearing);
-                    self.push_glyph_info_with_adjusted_bearing(
-                        glyph,
-                        cursor_x + phase_offset,
-                        y,
-                        adjusted_bearing,
-                        fg,
-                        bg,
-                        lcd_disable,
-                    );
-                } else {
-                    self.push_glyph_info(glyph, cursor_x + phase_offset, y, fg, bg, lcd_disable);
-                }
-                cursor_x += glyph.advance;
-            } else {
-                cursor_x += atlas.cell_width;
-            }
-        }
+        self.push_text_with_bg_lcd_styled(text, x, y, fg, bg, lcd_disable, crate::font::lcd_atlas::FontStyle::Regular, atlas);
     }
 
     /// Add text string with specific style (bold/italic/bold_italic)
