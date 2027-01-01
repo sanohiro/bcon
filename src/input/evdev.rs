@@ -208,12 +208,20 @@ impl RawKeyEvent {
             Some('\\') => Some(43),
             Some('-') => Some(12),
             Some('=' | '+') => Some(13),
-            Some(_) if self.keysym == u32::from(b'+') => Some(13),
+            Some(';') => Some(39),
+            Some('\'') => Some(40),
+            Some('`') => Some(41),
+            Some(',') => Some(51),
+            Some('.') => Some(52),
+            Some('/') => Some(53),
             _ => None,
         };
-        let moved = matches!(self.keycode, 12 | 13 | 26 | 27 | 43)
-            && matches!(label, Some('[' | ']' | '\\' | '-' | '=' | '@' | '^'));
-        named.into_iter().chain((!moved && named != Some(self.keycode)).then_some(self.keycode))
+        let moved = matches!(self.keycode, 12 | 13 | 26 | 27 | 39..=41 | 43 | 51..=53)
+            && matches!(label, Some('[' | ']' | '\\' | '-' | '=' | '@' | '^' | ';' | '\'' | '`' | ',' | '.' | '/'));
+        // Plus may share its key with other punctuation, as with ; on JIS.
+        let plus = (named != Some(13) && label.is_some() && self.keysym == u32::from(b'+')).then_some(13);
+        named.into_iter().chain(plus)
+            .chain((!moved && ![named, plus].contains(&Some(self.keycode))).then_some(self.keycode))
     }
 
     /// Lowercase Latin letter of this key. Other scripts use the US position.
@@ -580,12 +588,12 @@ fn configure_pointer(device: &mut LibinputDevice, mouse_config: &MouseConfig, pa
     // Tap-to-click
     if touchpad {
         let name = device_name(device);
-        if let Err(e) = device.config_tap_set_enabled(mouse_config.tap_to_click) {
+        if let Err(e) = device.config_tap_set_enabled(pad.tap_to_click) {
             warn!("Failed to set tap-to-click on '{}': {:?}", name, e);
         } else {
             info!(
                 "Touchpad '{}': tap_to_click={}",
-                name, mouse_config.tap_to_click
+                name, pad.tap_to_click
             );
         }
     }
@@ -593,7 +601,7 @@ fn configure_pointer(device: &mut LibinputDevice, mouse_config: &MouseConfig, pa
     // Natural scrolling
     if device.config_scroll_has_natural_scroll() {
         let name = device_name(device);
-        let natural = if touchpad { mouse_config.natural_scroll } else { mouse_config.wheel_natural_scroll };
+        let natural = if touchpad { pad.natural_scroll } else { mouse_config.wheel_natural_scroll };
         if let Err(e) = device.config_scroll_set_natural_scroll_enabled(natural) {
             warn!("Failed to set natural scroll on '{}': {:?}", name, e);
         } else if natural {
@@ -604,9 +612,9 @@ fn configure_pointer(device: &mut LibinputDevice, mouse_config: &MouseConfig, pa
     // Disable-while-typing
     if device.config_dwt_is_available() {
         let name = device_name(device);
-        if let Err(e) = device.config_dwt_set_enabled(mouse_config.disable_while_typing) {
+        if let Err(e) = device.config_dwt_set_enabled(pad.disable_while_typing) {
             warn!("Failed to set dwt on '{}': {:?}", name, e);
-        } else if mouse_config.disable_while_typing {
+        } else if pad.disable_while_typing {
             info!("Touchpad '{}': disable_while_typing=true", name);
         }
     }
@@ -3046,6 +3054,18 @@ mod binding_layout_tests {
             ("de position of ] kept", hit("de", c, 27, &k("ctrl+]")), true),
             ("de position of backslash kept", hit("de", cs, 43, &vim.split_down), true),
             ("gb backslash key", hit("gb", cs, 86, &vim.split_down), true),
+            ("us ctrl+shift+'", hit("us", cs, 40, &k("ctrl+shift+'")), true),
+            ("us `", hit("us", c, 41, &k("ctrl+`")), true),
+            ("jp ;", hit("jp", c, 39, &k("ctrl+;")), true),
+            ("jp ; is not plus", hit("jp", c, 39, &base.font_increase), false),
+            ("jp shift+;", hit("jp", cs, 39, &k("ctrl+shift+;")), true),
+            ("jp /", hit("jp", c, 53, &k("ctrl+/")), true),
+            ("jp position of ' kept", hit("jp", c, 40, &k("ctrl+'")), true),
+            ("de - is not /", hit("de", c, 53, &k("ctrl+/")), false),
+            ("de .", hit("de", c, 52, &k("ctrl+.")), true),
+            ("fr ,", hit("fr", c, 50, &k("ctrl+,")), true),
+            ("fr ; is not ,", hit("fr", c, 51, &k("ctrl+,")), false),
+            ("fr ;", hit("fr", c, 51, &k("ctrl+;")), true),
         ];
         let bad: Vec<_> = cases.iter().filter(|(_, got, want)| got != want).map(|c| c.0).collect();
         assert!(bad.is_empty(), "{bad:#?}");

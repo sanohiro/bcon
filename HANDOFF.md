@@ -18,8 +18,8 @@ wait for its release.
   `Ctrl+Shift+Alt+T` names one (`SearchState::naming`, `Tab::name`).
 - Done: `Ctrl+Shift+O` labels paths, links, hashes and numbers
   (`src/hints.rs`, `Terminal::visible_targets`).
-- Done: `notifications.command_finish` reports long commands (OSC 133), off by
-  default as in kitty and Ghostty (`Terminal::notify_command`).
+- Done: `notifications.command_finish` reports long commands that finish out of
+  sight (OSC 133, `Terminal::notify_command`), on by default.
 - Done: `appearance.scrollbar` (on) and `appearance.inactive_pane_opacity` (off),
   both drawn over the finished frame, and the unbound actions `equalize_splits`
   and `clear_history`.
@@ -32,15 +32,33 @@ wait for its release.
   by `click_events` or arrow keys. Checked with bash. Fish and zsh were not
   available on the VM.
 - Done: key tables (`[key_tables.NAME]`, `KeyTable` in `src/main.rs`) and
-  `keybinds.clear_defaults`, requested in issue #156. While a table is active
+  `keybinds.preset = "none"`, requested in issue #156. While a table is active
   its `Bindings` replace the normal ones in the event loop. Decisions and
   checks are in [the notes](research/keytables.ja.md). Entering a table during
   IME composition was not tried on a machine.
 - The survey has no open item left. Working through it item by item added
   several features that are off or unbound by default. The user rejected that
   approach on January 1, 2027: select features strictly and enable them by
-  default, as written in CLAUDE.md. Leave the features already added as they
-  are.
+  default, as written in CLAUDE.md.
+
+## Settings for 2.0 (done)
+
+The next release is planned as 2.0. On January 1, 2027 the user asked for a
+review of all settings and approved these changes:
+
+- On by default: `command_finish`, `confirm_close_tab`, `inherit_cwd` (also
+  while the shell runs a program), `hide_when_typing` and the prompt keys
+  `Ctrl+Shift+PageUp/PageDown`.
+- `src/config/layer.rs` merges the files: `keybinds.preset`, names from 1.x
+  (notes in `--check-config`), and a key belongs to the last file that assigns
+  it. Presets count as built-in, and key table prefixes follow the same rule.
+- Touchpad settings live in `[touchpad]`. `copy_url` opens the labels, the
+  numbered list is gone. `appearance.scale` still works but is undocumented.
+- The help bar of a key table keeps the order of the file and wraps.
+- Not decided: a key table by default (an option is `Ctrl+Shift+P` as its
+  prefix), and turning `terminal.ime` on when Fcitx5 is installed.
+- Not run: the QEMU cases. `url-copy` in `tests/automation/qemu/run.py` was
+  rewritten for the labels.
 
 ## How text looks (done)
 

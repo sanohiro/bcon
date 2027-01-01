@@ -892,19 +892,21 @@ class Guest:
             expected = "(a(b)c)%日本語"
         elif name == "url-copy":
             self.words(name, "Label")
+            # copy_url is the 1.x name of hints. The newest line has the first label.
+            marks = lambda im: has_color(im, (255, 204, 51), 500)
             self.key("ctrl", "shift", "g")
-            self.expect("url-menu", lambda im: has_color(im, (15, 20, 31), 3000))
+            self.expect("url-labels", marks)
             self.key("esc")
             self.words("url-cancel", "Label")
-            self.keys("ctrl+shift+g left 1 ctrl+shift+v")
-            self.expect("url-first-copy", lambda im: not has_color(im, (15, 20, 31), 3000))
+            self.keys("ctrl+shift+g a ctrl+shift+v")
+            self.expect("url-first-copy", lambda im: not marks(im))
             self.key("ctrl", "shift", "g")
-            self.expect("url-reopen", lambda im: has_color(im, (15, 20, 31), 3000))
+            self.expect("url-reopen", marks)
             for down in (True, False):
                 self.pointer(450, 400, "wheel-down", down)
-            self.expect("url-last", lambda im: im.getpixel((400, 30)) == (15, 20, 31) and im.getpixel((400, 70)) != (15, 20, 31))
-            self.keys("right 1 ctrl+shift+v")
-            expected = "https://example.org/targethttps://example.org/10"
+            # There are ten different links, also after the first paste.
+            self.keys("q ctrl+shift+v")
+            expected = "https://example.org/10https://example.org/target"
         elif name in ("link", "eza-link", "clipboard"):
             self.expect(name, lambda im: not has_color(im, (53, 184, 104), 1000)
                         and im.crop((0, 0, 180, 30)).convert("L").getextrema()[1] > 120)

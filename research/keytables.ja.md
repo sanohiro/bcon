@@ -10,7 +10,9 @@
 | --- | --- | --- |
 | 設定 | `[key_tables.名前]` に `enter` と `[keybinds]` と同じ操作名を書く。既定のテーブルはない。 | Ghostty、WezTerm、kitty |
 | 継続 | 時間制限なしで続く。`once = true` なら 1 回で抜ける。 | kitty、Ghostty |
-| 通常時の割り当て | 何も書かなければ変わらない。`keybinds.clear_defaults = true` で一括して外す。表示の 3 操作と VT 切替は残る。 | kitty `clear_all_shortcuts`、Ghostty `keybind = clear` |
+| 通常時の割り当て | 何も書かなければ変わらない。`keybinds.preset = "none"` で一括して外す。表示の 3 操作と VT 切替は残る。 | kitty `clear_all_shortcuts`、Ghostty `keybind = clear` |
+| 一覧 | 画面の下に、ファイルに書いた順で全部のキーを出す。1 行に入らなければ段組みにする。 | |
+| 別のテーブル | テーブルの中で別のプレフィックスを押すと切り替わる。 | |
 | 未割り当てキー | アプリに渡さず無視する。`once` では抜ける。 | kitty `--on-unknown ignore`、tmux |
 | プレフィックスの送信 | 2 回押すと抜けて、アプリに届く。 | tmux、screen の設定例 |
 | 検索、コピーモード、ラベル、通知パネル | 入った時点でテーブルを抜ける。 | |

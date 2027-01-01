@@ -6,7 +6,9 @@
 #![allow(dead_code)]
 
 mod diagnostics;
+mod layer;
 use diagnostics::Diagnostics;
+use layer::Layers;
 
 use anyhow::Result;
 use log::{info, warn};
@@ -207,8 +209,6 @@ pub struct TerminalConfig {
     /// Enable fcitx5 IME (Japanese input)
     /// When true, bcon will auto-start D-Bus session and fcitx5 if needed
     pub ime: bool,
-    /// Accepted for older config files. It has no effect.
-    pub ime_disabled_apps: Vec<String>,
 }
 
 /// Keyboard input settings
@@ -275,6 +275,14 @@ pub enum TapButtonMap { LeftRightMiddle, LeftMiddleRight }
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
 pub struct TouchpadConfig {
+    /// Tap to click (default: true)
+    pub tap_to_click: bool,
+    /// Content follows the fingers (default: false)
+    pub natural_scroll: bool,
+    /// Keep scrolling history after a flick (default: true)
+    pub kinetic_scroll: bool,
+    /// Ignore the touchpad while typing (default: true)
+    pub disable_while_typing: bool,
     /// Pointer acceleration from -1.0 (slowest) to 1.0 (fastest)
     #[serde(skip_serializing_if = "Option::is_none")]
     pub accel_speed: Option<f64>,
@@ -306,6 +314,10 @@ pub struct TouchpadConfig {
 impl Default for TouchpadConfig {
     fn default() -> Self {
         Self {
+            tap_to_click: true,
+            natural_scroll: false,
+            kinetic_scroll: true,
+            disable_while_typing: true,
             accel_speed: None,
             accel_profile: None,
             left_handed: None,
@@ -329,16 +341,10 @@ pub struct MouseConfig {
     /// Values > 1.0 make the cursor faster, < 1.0 slower.
     /// Recommended: 1.5–2.0 for 4K displays.
     pub speed: f64,
-    /// Enable tap-to-click on touchpads (default: true)
-    pub tap_to_click: bool,
-    /// Enable natural (reverse) scrolling on touchpads (default: false)
-    pub natural_scroll: bool,
-    /// Reverse the wheel of mice and other pointing devices (default: false)
+    /// Reverse the wheel of mice and other pointing devices (default: false).
+    /// `natural_scroll` meant the touchpad in 1.x.
     pub wheel_natural_scroll: bool,
-    /// Keep scrolling history after a flick on a touchpad (default: true)
-    pub kinetic_scroll: bool,
-    /// Disable touchpad while typing (default: true)
-    pub disable_while_typing: bool,
+    /// Hide the pointer while typing (default: true)
     pub hide_when_typing: bool,
     /// Hide a stationary pointer after this many milliseconds. Zero disables it.
     pub hide_after_ms: u32,
@@ -374,12 +380,8 @@ impl Default for MouseConfig {
     fn default() -> Self {
         Self {
             speed: 1.0,
-            tap_to_click: true,
-            natural_scroll: false,
             wheel_natural_scroll: false,
-            kinetic_scroll: true,
-            disable_while_typing: true,
-            hide_when_typing: false,
+            hide_when_typing: true,
             hide_after_ms: 0,
             word_delimiters: String::new(),
             select_quoted: false,
@@ -489,9 +491,6 @@ pub struct KeybindConfig {
     /// Copy the last completed OSC 133 output. Unbound by default.
     #[serde(deserialize_with = "deserialize_keybind")]
     pub copy_last_output: Vec<String>,
-    /// Show a numbered list of visible URLs for copying.
-    #[serde(deserialize_with = "deserialize_keybind")]
-    pub copy_url: Vec<String>,
     #[serde(deserialize_with = "deserialize_keybind")]
     pub copy_path: Vec<String>,
     /// Label the paths, links, hashes and numbers on screen for copying
@@ -534,10 +533,11 @@ pub struct KeybindConfig {
     /// Scroll down (default: "shift+pagedown")
     #[serde(deserialize_with = "deserialize_keybind")]
     pub scroll_down: Vec<String>,
-    /// Scroll to OSC 133 prompts. Unbound so applications keep their keys.
-    #[serde(default, deserialize_with = "deserialize_keybind")]
+    /// Scroll to OSC 133 prompts and marks (default: "ctrl+shift+pageup" and
+    /// "ctrl+shift+pagedown")
+    #[serde(deserialize_with = "deserialize_keybind")]
     pub previous_prompt: Vec<String>,
-    #[serde(default, deserialize_with = "deserialize_keybind")]
+    #[serde(deserialize_with = "deserialize_keybind")]
     pub next_prompt: Vec<String>,
 
     // === Text selection (scrollback) ===
@@ -690,28 +690,18 @@ pub struct KeyTable {
 impl KeyTable {
     /// The keys of this table alone, without any default.
     pub fn keybinds(&self) -> Result<KeybindConfig> {
-        let mut keys: toml::Table = KeybindConfig::default().entries().into_keys()
-            .map(|action| (action, toml::Value::Array(Vec::new()))).collect();
+        let mut keys = layer::unbound();
         for (action, value) in &self.actions {
             // The display keys work without a table, to recover from a dark screen.
-            anyhow::ensure!(keys.contains_key(action) && !action.starts_with("display_"), "unknown action {action:?}");
+            anyhow::ensure!(keys.contains_key(action) && !layer::recovers_display(action), "unknown action {action:?}");
             keys.insert(action.clone(), value.clone());
         }
         Ok(toml::Value::Table(keys).try_into()?)
     }
-}
 
-/// `keybinds.clear_defaults` unbinds every action that its file does not
-/// set, except the keys that recover the display.
-fn clear_keybinds(layer: &mut toml::Value) {
-    let Some(keys) = layer.get_mut("keybinds").and_then(toml::Value::as_table_mut) else { return };
-    let Some(&toml::Value::Boolean(clear)) = keys.get("clear_defaults") else { return };
-    keys.remove("clear_defaults");
-    if !clear { return; }
-    for action in KeybindConfig::default().entries().into_keys() {
-        if !action.starts_with("display_") {
-            keys.entry(action).or_insert(toml::Value::Array(Vec::new()));
-        }
+    /// The actions in the order of the file
+    pub fn actions(&self) -> impl Iterator<Item = &str> {
+        self.actions.keys().map(String::as_str)
     }
 }
 
@@ -916,15 +906,13 @@ impl Default for TerminalConfig {
         Self {
             scrollback_lines: 10000,
             smooth_scroll: true,
-            inherit_cwd: false,
+            inherit_cwd: true,
             scroll_on_input: true,
             confirm_multiline_paste: false,
-            confirm_close_tab: false,
+            confirm_close_tab: true,
             bell: "visual".to_string(),
             term_env: "xterm-256color".to_string(),
             ime: false,
-            // Empty by default - uncomment in config for CJK/IME users
-            ime_disabled_apps: vec![],
         }
     }
 }
@@ -935,25 +923,16 @@ impl Default for TerminalConfig {
 pub struct NotificationConfig {
     /// Enable notification system (OSC 9/99/777). Default: true
     pub enabled: bool,
-    /// When to report that a long command finished (OSC 133). Default: never
-    pub command_finish: CommandFinish,
+    /// Report long commands that finish in a pane without keyboard focus or
+    /// while another console is shown (OSC 133). Default: true
+    pub command_finish: bool,
     /// Seconds a command must run to be reported. Default: 5
     pub command_finish_after: u64,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum CommandFinish {
-    #[default]
-    Never,
-    /// Only for panes without keyboard focus or while another console is shown
-    Unfocused,
-    Always,
-}
-
 impl Default for NotificationConfig {
     fn default() -> Self {
-        Self { enabled: true, command_finish: CommandFinish::Never, command_finish_after: 5 }
+        Self { enabled: true, command_finish: true, command_finish_after: 5 }
     }
 }
 
@@ -984,106 +963,62 @@ impl Default for KeybindConfig {
 }
 
 impl KeybindConfig {
-    /// Default pane/tab keybinds (shared across all presets)
-    fn default_pane_keybinds() -> PaneTabKeybinds {
-        PaneTabKeybinds {
-            split_right: vec!["ctrl+shift+enter".to_string()],
-            split_down: vec!["ctrl+shift+d".to_string()],
-            close_pane: vec!["ctrl+shift+w".to_string()],
-            pane_left: vec!["ctrl+shift+left".to_string()],
-            pane_right: vec!["ctrl+shift+right".to_string()],
-            pane_up: vec!["ctrl+shift+up".to_string()],
-            pane_down: vec!["ctrl+shift+down".to_string()],
-            swap_pane: vec!["ctrl+shift+p".to_string()],
+    /// Default preset (standard terminal keybindings)
+    pub fn default_preset() -> Self {
+        let keys = |keys: &[&str]| keys.iter().map(ToString::to_string).collect::<Vec<_>>();
+        Self {
+            copy: keys(&["ctrl+shift+c"]),
+            copy_last_output: Vec::new(),
+            copy_path: Vec::new(),
+            hints: keys(&["ctrl+shift+o"]),
+            paste: keys(&["ctrl+shift+v"]),
+            paste_single_line: Vec::new(),
+            display_next: keys(&["ctrl+alt+shift+p"]),
+            display_restore: keys(&["ctrl+alt+shift+r"]),
+            display_safe: keys(&["ctrl+alt+shift+s"]),
+            screenshot: keys(&["ctrl+shift+s", "printscreen"]),
+            search: keys(&["ctrl+shift+f"]),
+            copy_mode: keys(&["ctrl+shift+space"]),
+            font_increase: keys(&["ctrl+=", "ctrl+shift+="]),
+            font_decrease: keys(&["ctrl+minus", "ctrl+shift+minus"]),
+            font_reset: keys(&["ctrl+0"]),
+            previous_prompt: keys(&["ctrl+shift+pageup"]),
+            next_prompt: keys(&["ctrl+shift+pagedown"]),
+            scroll_up: keys(&["shift+pageup"]),
+            scroll_down: keys(&["shift+pagedown"]),
+            select_left: keys(&["shift+left"]),
+            select_right: keys(&["shift+right"]),
+            select_up: keys(&["shift+up"]),
+            select_down: keys(&["shift+down"]),
+            select_home: keys(&["shift+home"]),
+            select_end: keys(&["shift+end"]),
+            ime_toggle: keys(&["ctrl+shift+j"]),
+            reset_terminal: keys(&["ctrl+shift+escape"]),
+            notification_panel: keys(&["ctrl+shift+n"]),
+            notification_mute: keys(&["ctrl+shift+m"]),
+            split_right: keys(&["ctrl+shift+enter"]),
+            split_down: keys(&["ctrl+shift+d"]),
+            close_pane: keys(&["ctrl+shift+w"]),
+            pane_left: keys(&["ctrl+shift+left"]),
+            pane_right: keys(&["ctrl+shift+right"]),
+            pane_up: keys(&["ctrl+shift+up"]),
+            pane_down: keys(&["ctrl+shift+down"]),
+            swap_pane: keys(&["ctrl+shift+p"]),
             swap_left: Vec::new(),
             swap_right: Vec::new(),
             swap_up: Vec::new(),
             swap_down: Vec::new(),
-            resize_left: vec!["ctrl+shift+alt+left".to_string()],
-            resize_right: vec!["ctrl+shift+alt+right".to_string()],
-            resize_up: vec!["ctrl+shift+alt+up".to_string()],
-            resize_down: vec!["ctrl+shift+alt+down".to_string()],
-            zoom_pane: vec!["ctrl+shift+z".to_string()],
-            new_tab: vec!["ctrl+shift+t".to_string()],
-            close_tab: vec!["ctrl+shift+q".to_string()],
-            next_tab: vec!["ctrl+pagedown".to_string()],
-            prev_tab: vec!["ctrl+pageup".to_string()],
-        }
-    }
-
-    /// Vim preset pane navigation (hjkl)
-    fn vim_pane_keybinds() -> PaneTabKeybinds {
-        let mut kb = Self::default_pane_keybinds();
-        kb.pane_left = vec!["ctrl+shift+h".to_string(), "ctrl+shift+left".to_string()];
-        kb.pane_right = vec!["ctrl+shift+l".to_string(), "ctrl+shift+right".to_string()];
-        kb.pane_up = vec!["ctrl+shift+k".to_string(), "ctrl+shift+up".to_string()];
-        kb.pane_down = vec!["ctrl+shift+j".to_string(), "ctrl+shift+down".to_string()];
-        kb.resize_left = vec!["ctrl+shift+alt+h".to_string(), "ctrl+shift+alt+left".to_string()];
-        kb.resize_right = vec!["ctrl+shift+alt+l".to_string(), "ctrl+shift+alt+right".to_string()];
-        kb.resize_up = vec!["ctrl+shift+alt+k".to_string(), "ctrl+shift+alt+up".to_string()];
-        kb.resize_down = vec!["ctrl+shift+alt+j".to_string(), "ctrl+shift+alt+down".to_string()];
-        // Vim preset uses Ctrl+Shift+D for scroll down, so use Ctrl+Shift+Backslash for split down
-        kb.split_down = vec!["ctrl+shift+\\".to_string()];
-        kb
-    }
-
-    /// Default preset (standard terminal keybindings)
-    pub fn default_preset() -> Self {
-        let pane = Self::default_pane_keybinds();
-        Self {
-            copy: vec!["ctrl+shift+c".to_string()],
-            copy_last_output: Vec::new(),
-            copy_url: Vec::new(),
-            copy_path: Vec::new(),
-            hints: vec!["ctrl+shift+o".to_string()],
-            paste: vec!["ctrl+shift+v".to_string()],
-            paste_single_line: Vec::new(),
-            display_next: vec!["ctrl+alt+shift+p".into()],
-            display_restore: vec!["ctrl+alt+shift+r".into()],
-            display_safe: vec!["ctrl+alt+shift+s".into()],
-            screenshot: vec!["ctrl+shift+s".to_string(), "printscreen".to_string()],
-            search: vec!["ctrl+shift+f".to_string()],
-            copy_mode: vec!["ctrl+shift+space".to_string()],
-            font_increase: vec!["ctrl+=".to_string(), "ctrl+shift+=".to_string()],
-            font_decrease: vec!["ctrl+minus".to_string(), "ctrl+shift+minus".to_string()],
-            font_reset: vec!["ctrl+0".to_string()],
-            previous_prompt: Vec::new(),
-            next_prompt: Vec::new(),
-            scroll_up: vec!["shift+pageup".to_string()],
-            scroll_down: vec!["shift+pagedown".to_string()],
-            select_left: vec!["shift+left".to_string()],
-            select_right: vec!["shift+right".to_string()],
-            select_up: vec!["shift+up".to_string()],
-            select_down: vec!["shift+down".to_string()],
-            select_home: vec!["shift+home".to_string()],
-            select_end: vec!["shift+end".to_string()],
-            ime_toggle: vec!["ctrl+shift+j".to_string()],
-            reset_terminal: vec!["ctrl+shift+escape".to_string()],
-            notification_panel: vec!["ctrl+shift+n".to_string()],
-            notification_mute: vec!["ctrl+shift+m".to_string()],
-            split_right: pane.split_right,
-            split_down: pane.split_down,
-            close_pane: pane.close_pane,
-            pane_left: pane.pane_left,
-            pane_right: pane.pane_right,
-            pane_up: pane.pane_up,
-            pane_down: pane.pane_down,
-            swap_pane: pane.swap_pane,
-            swap_left: pane.swap_left,
-            swap_right: pane.swap_right,
-            swap_up: pane.swap_up,
-            swap_down: pane.swap_down,
-            resize_left: pane.resize_left,
-            resize_right: pane.resize_right,
-            resize_up: pane.resize_up,
-            resize_down: pane.resize_down,
-            zoom_pane: pane.zoom_pane,
-            new_tab: pane.new_tab,
-            close_tab: pane.close_tab,
-            next_tab: pane.next_tab,
-            prev_tab: pane.prev_tab,
+            resize_left: keys(&["ctrl+shift+alt+left"]),
+            resize_right: keys(&["ctrl+shift+alt+right"]),
+            resize_up: keys(&["ctrl+shift+alt+up"]),
+            resize_down: keys(&["ctrl+shift+alt+down"]),
+            zoom_pane: keys(&["ctrl+shift+z"]),
+            new_tab: keys(&["ctrl+shift+t"]),
+            close_tab: keys(&["ctrl+shift+q"]),
+            next_tab: keys(&["ctrl+pagedown"]),
+            prev_tab: keys(&["ctrl+pageup"]),
             select_tab: (1..10).map(|n| format!("alt+{n}")).collect(),
-            rename_tab: vec!["ctrl+shift+alt+t".to_string()],
+            rename_tab: keys(&["ctrl+shift+alt+t"]),
             toggle_last_tab: Vec::new(),
             toggle_last_pane: Vec::new(),
             move_tab_left: Vec::new(),
@@ -1100,172 +1035,44 @@ impl KeybindConfig {
 
     /// Emacs preset (Emacs-like scroll)
     pub fn emacs_preset() -> Self {
-        let mut pane = Self::default_pane_keybinds();
-        // Default close_pane (ctrl+shift+w) conflicts with Emacs copy
-        pane.close_pane = vec!["alt+shift+w".to_string()];
+        let keys = |key: &str| vec![key.to_string()];
         Self {
-            copy: vec!["ctrl+shift+w".to_string()],
-            copy_last_output: Vec::new(),
-            copy_url: Vec::new(),
-            copy_path: Vec::new(),
-            hints: vec!["ctrl+shift+o".to_string()],
-            paste: vec!["ctrl+shift+y".to_string()],
-            paste_single_line: Vec::new(),
-            display_next: vec!["ctrl+alt+shift+p".into()],
-            display_restore: vec!["ctrl+alt+shift+r".into()],
-            display_safe: vec!["ctrl+alt+shift+s".into()],
-            screenshot: vec!["printscreen".to_string()],
-            search: vec!["ctrl+shift+s".to_string()],
-            copy_mode: vec!["ctrl+shift+m".to_string()],
-            font_increase: vec!["ctrl+=".to_string(), "ctrl+shift+=".to_string()],
-            font_decrease: vec!["ctrl+minus".to_string(), "ctrl+shift+minus".to_string()],
-            font_reset: vec!["ctrl+0".to_string()],
-            previous_prompt: Vec::new(),
-            next_prompt: Vec::new(),
-            scroll_up: vec!["alt+shift+v".to_string()],
-            scroll_down: vec!["alt+shift+n".to_string()],
-            select_left: vec!["shift+left".to_string()],
-            select_right: vec!["shift+right".to_string()],
-            select_up: vec!["shift+up".to_string()],
-            select_down: vec!["shift+down".to_string()],
-            select_home: vec!["shift+home".to_string()],
-            select_end: vec!["shift+end".to_string()],
-            ime_toggle: vec!["ctrl+shift+j".to_string()],
-            reset_terminal: vec!["ctrl+shift+escape".to_string()],
-            notification_panel: vec!["ctrl+shift+n".to_string()],
-            notification_mute: vec!["alt+shift+m".to_string()],
-            split_right: pane.split_right,
-            split_down: pane.split_down,
-            close_pane: pane.close_pane,
-            pane_left: pane.pane_left,
-            pane_right: pane.pane_right,
-            pane_up: pane.pane_up,
-            pane_down: pane.pane_down,
-            swap_pane: pane.swap_pane,
-            swap_left: pane.swap_left,
-            swap_right: pane.swap_right,
-            swap_up: pane.swap_up,
-            swap_down: pane.swap_down,
-            resize_left: pane.resize_left,
-            resize_right: pane.resize_right,
-            resize_up: pane.resize_up,
-            resize_down: pane.resize_down,
-            zoom_pane: pane.zoom_pane,
-            new_tab: pane.new_tab,
-            close_tab: pane.close_tab,
-            next_tab: pane.next_tab,
-            prev_tab: pane.prev_tab,
+            copy: keys("ctrl+shift+w"),
+            paste: keys("ctrl+shift+y"),
+            screenshot: keys("printscreen"),
+            search: keys("ctrl+shift+s"),
+            copy_mode: keys("ctrl+shift+m"),
+            scroll_up: keys("alt+shift+v"),
+            scroll_down: keys("alt+shift+n"),
+            notification_mute: keys("alt+shift+m"),
+            // The default, Ctrl+Shift+W, copies here
+            close_pane: keys("alt+shift+w"),
+            // Emacs takes Alt+digit as a numeric argument
             select_tab: Vec::new(),
-            rename_tab: vec!["ctrl+shift+alt+t".to_string()],
-            toggle_last_tab: Vec::new(),
-            toggle_last_pane: Vec::new(),
-            move_tab_left: Vec::new(),
-            move_tab_right: Vec::new(),
-            toggle_split_orientation: Vec::new(),
-            equalize_splits: Vec::new(),
-            clear_history: Vec::new(),
-            history_file: Vec::new(),
-            detach_pane: Vec::new(),
-            join_tab_right: Vec::new(),
-            join_tab_down: Vec::new(),
+            ..Self::default_preset()
         }
     }
 
     /// Vim preset (Vim-like scroll + hjkl pane navigation)
     pub fn vim_preset() -> Self {
-        let pane = Self::vim_pane_keybinds();
+        let keys = |keys: &[&str]| keys.iter().map(ToString::to_string).collect::<Vec<_>>();
         Self {
-            copy: vec!["ctrl+shift+c".to_string()],
-            copy_last_output: Vec::new(),
-            copy_url: Vec::new(),
-            copy_path: Vec::new(),
-            hints: vec!["ctrl+shift+o".to_string()],
-            paste: vec!["ctrl+shift+v".to_string()],
-            paste_single_line: Vec::new(),
-            display_next: vec!["ctrl+alt+shift+p".into()],
-            display_restore: vec!["ctrl+alt+shift+r".into()],
-            display_safe: vec!["ctrl+alt+shift+s".into()],
-            screenshot: vec!["ctrl+shift+s".to_string(), "printscreen".to_string()],
-            search: vec!["ctrl+shift+f".to_string()],
-            copy_mode: vec!["ctrl+shift+space".to_string()],
-            font_increase: vec!["ctrl+=".to_string(), "ctrl+shift+=".to_string()],
-            font_decrease: vec!["ctrl+minus".to_string(), "ctrl+shift+minus".to_string()],
-            font_reset: vec!["ctrl+0".to_string()],
-            previous_prompt: Vec::new(),
-            next_prompt: Vec::new(),
-            scroll_up: vec!["ctrl+shift+u".to_string()],
-            scroll_down: vec!["ctrl+shift+d".to_string()],
-            select_left: vec!["shift+left".to_string()],
-            select_right: vec!["shift+right".to_string()],
-            select_up: vec!["shift+up".to_string()],
-            select_down: vec!["shift+down".to_string()],
-            select_home: vec!["shift+home".to_string()],
-            select_end: vec!["shift+end".to_string()],
-            ime_toggle: vec!["ctrl+shift+i".to_string()],
-            reset_terminal: vec!["ctrl+shift+escape".to_string()],
-            notification_panel: vec!["ctrl+shift+n".to_string()],
-            notification_mute: vec!["ctrl+shift+m".to_string()],
-            split_right: pane.split_right,
-            split_down: pane.split_down,
-            close_pane: pane.close_pane,
-            pane_left: pane.pane_left,
-            pane_right: pane.pane_right,
-            pane_up: pane.pane_up,
-            pane_down: pane.pane_down,
-            swap_pane: pane.swap_pane,
-            swap_left: pane.swap_left,
-            swap_right: pane.swap_right,
-            swap_up: pane.swap_up,
-            swap_down: pane.swap_down,
-            resize_left: pane.resize_left,
-            resize_right: pane.resize_right,
-            resize_up: pane.resize_up,
-            resize_down: pane.resize_down,
-            zoom_pane: pane.zoom_pane,
-            new_tab: pane.new_tab,
-            close_tab: pane.close_tab,
-            next_tab: pane.next_tab,
-            prev_tab: pane.prev_tab,
-            select_tab: (1..10).map(|n| format!("alt+{n}")).collect(),
-            rename_tab: vec!["ctrl+shift+alt+t".to_string()],
-            toggle_last_tab: Vec::new(),
-            toggle_last_pane: Vec::new(),
-            move_tab_left: Vec::new(),
-            move_tab_right: Vec::new(),
-            toggle_split_orientation: Vec::new(),
-            equalize_splits: Vec::new(),
-            clear_history: Vec::new(),
-            history_file: Vec::new(),
-            detach_pane: Vec::new(),
-            join_tab_right: Vec::new(),
-            join_tab_down: Vec::new(),
+            scroll_up: keys(&["ctrl+shift+u"]),
+            scroll_down: keys(&["ctrl+shift+d"]),
+            // Ctrl+Shift+D scrolls and Ctrl+Shift+J moves between panes
+            split_down: keys(&["ctrl+shift+\\"]),
+            ime_toggle: keys(&["ctrl+shift+i"]),
+            pane_left: keys(&["ctrl+shift+h", "ctrl+shift+left"]),
+            pane_right: keys(&["ctrl+shift+l", "ctrl+shift+right"]),
+            pane_up: keys(&["ctrl+shift+k", "ctrl+shift+up"]),
+            pane_down: keys(&["ctrl+shift+j", "ctrl+shift+down"]),
+            resize_left: keys(&["ctrl+shift+alt+h", "ctrl+shift+alt+left"]),
+            resize_right: keys(&["ctrl+shift+alt+l", "ctrl+shift+alt+right"]),
+            resize_up: keys(&["ctrl+shift+alt+k", "ctrl+shift+alt+up"]),
+            resize_down: keys(&["ctrl+shift+alt+j", "ctrl+shift+alt+down"]),
+            ..Self::default_preset()
         }
     }
-}
-
-/// Internal helper for pane/tab keybind defaults
-struct PaneTabKeybinds {
-    split_right: Vec<String>,
-    split_down: Vec<String>,
-    close_pane: Vec<String>,
-    pane_left: Vec<String>,
-    pane_right: Vec<String>,
-    pane_up: Vec<String>,
-    pane_down: Vec<String>,
-    swap_pane: Vec<String>,
-    swap_left: Vec<String>,
-    swap_right: Vec<String>,
-    swap_up: Vec<String>,
-    swap_down: Vec<String>,
-    resize_left: Vec<String>,
-    resize_right: Vec<String>,
-    resize_up: Vec<String>,
-    resize_down: Vec<String>,
-    zoom_pane: Vec<String>,
-    new_tab: Vec<String>,
-    close_tab: Vec<String>,
-    next_tab: Vec<String>,
-    prev_tab: Vec<String>,
 }
 
 /// Merge `overlay` into `base` as a TOML value tree.
@@ -1315,9 +1122,7 @@ fn parse_layer(path: &std::path::Path) -> Result<toml::Value> {
     anyhow::ensure!(meta.is_file(), "expected a regular configuration file or /dev/null");
     let mut content = String::new();
     file.read_to_string(&mut content)?;
-    let mut layer = toml::from_str(&content)?;
-    clear_keybinds(&mut layer);
-    Ok(layer)
+    Ok(toml::from_str(&content)?)
 }
 
 /// Where `Config::write_config_with_preset` should write the generated file.
@@ -1349,6 +1154,9 @@ fn expand_tilde(s: &str) -> std::path::PathBuf {
     std::path::PathBuf::from(s)
 }
 
+/// Preset names accepted by `--init-config`
+pub const INIT_PRESETS: &[&str] = &["default", "vim", "emacs", "none", "japanese", "jp"];
+
 /// Parse the value of `--init-config[=ARG]` into a `(target, presets)` pair.
 ///
 /// `arg` is the raw text after `=` (or the empty string for the bare
@@ -1356,13 +1164,10 @@ fn expand_tilde(s: &str) -> std::path::PathBuf {
 /// as a destination target if and only if it is exactly `"system"`,
 /// exactly `"user"`, or starts with `/` (absolute path) or `~/` (home
 /// expansion). All remaining tokens are treated as preset names
-/// (`default`, `vim`, `emacs`, `japanese`/`jp`). When the first token is
+/// (`default`, `vim`, `emacs`, `none`, `japanese`/`jp`). When the first token is
 /// not a target token, the destination defaults to `User` so that the
 /// legacy form `--init-config=vim,jp` keeps writing to
 /// `~/.config/bcon/config.toml`.
-/// Preset names accepted by `--init-config`
-pub const INIT_PRESETS: &[&str] = &["default", "vim", "emacs", "japanese", "jp"];
-
 pub fn parse_init_config_arg(arg: &str) -> (WriteTarget, Vec<String>) {
     let tokens: Vec<&str> = arg
         .split(',')
@@ -1468,14 +1273,11 @@ impl Config {
         let mut diagnostics = Diagnostics::default();
         if let Some(p) = std::env::var_os("BCON_CONFIG") {
             let path = PathBuf::from(p);
-            match parse_layer(&path).and_then(|value| {
-                let cfg = value.clone().try_into::<Config>()?;
-                diagnostics.check_fields(&path, &value, &cfg);
-                Ok(cfg)
-            }) {
-                Ok(cfg) => {
+            let mut layers = Layers::new();
+            match Self::apply_layer(&mut layers, &path, &mut diagnostics) {
+                Ok(()) => {
                     info!("BCON_CONFIG override (bypassing layered merge): {}", path.display());
-                    return diagnostics.finish(cfg);
+                    return layers.finish(diagnostics);
                 }
                 Err(e) => {
                     diagnostics.errors.push(format!("BCON_CONFIG {}: {e:#}", path.display()));
@@ -1499,6 +1301,16 @@ impl Config {
         Self::load_layers(system, user, Diagnostics::default()).0
     }
 
+    /// Read a file and merge it over `layers`, which an error leaves as they are.
+    fn apply_layer(layers: &mut Layers, path: &std::path::Path, diagnostics: &mut Diagnostics) -> Result<()> {
+        let mut layer = parse_layer(path)?;
+        let mut merged = layers.clone();
+        merged.add(&mut layer, &mut diagnostics.notes)?;
+        diagnostics.check_fields(path, &layer, &merged.config()?);
+        *layers = merged;
+        Ok(())
+    }
+
     // Keep valid lower layers on startup, but never grant additional access
     // because a configured layer failed. Reject a failed reload as a whole.
     fn load_layers(
@@ -1506,24 +1318,14 @@ impl Config {
         user: Option<&std::path::Path>,
         mut diagnostics: Diagnostics,
     ) -> (Self, Diagnostics) {
-        let mut result = Self::default();
-        let mut merged = toml::Value::try_from(&result)
-            .expect("Config::default must serialize cleanly");
+        let mut layers = Layers::new();
         for path in Some(system).into_iter().chain(user) {
             if matches!(path.try_exists(), Ok(false)) { continue; }
-            let layer = parse_layer(path).and_then(|value| {
-                let mut candidate = merged.clone();
-                merge_value(&mut candidate, value.clone());
-                let config = candidate.clone().try_into::<Config>()?;
-                diagnostics.check_fields(path, &value, &config);
-                Ok((candidate, config))
-            });
-            match layer {
-                Ok((value, config)) => { merged = value; result = config; }
-                Err(e) => diagnostics.errors.push(format!("{}: {e:#}", path.display())),
+            if let Err(e) = Self::apply_layer(&mut layers, path, &mut diagnostics) {
+                diagnostics.errors.push(format!("{}: {e:#}", path.display()));
             }
         }
-        diagnostics.finish(result)
+        layers.finish(diagnostics)
     }
 
     /// Serialize `Config::default()` to a TOML string suitable for installation
@@ -1578,25 +1380,8 @@ impl Config {
             }
         };
 
-        let mut keybinds = KeybindConfig::default_preset();
-        let mut include_japanese = false;
-
-        for p in presets {
-            match *p {
-                "japanese" | "jp" => {
-                    include_japanese = true;
-                }
-                "emacs" => {
-                    keybinds = KeybindConfig::emacs_preset();
-                }
-                "vim" => {
-                    keybinds = KeybindConfig::vim_preset();
-                }
-                _ => {
-                    // "default" or unknown - use default keybinds
-                }
-            }
-        }
+        let include_japanese = presets.iter().any(|preset| matches!(*preset, "japanese" | "jp"));
+        let key_preset = presets.iter().rfind(|preset| layer::KEY_PRESETS.contains(preset)).unwrap_or(&"default");
 
         let preset_name = if presets.is_empty() {
             "default".to_string()
@@ -1609,9 +1394,6 @@ impl Config {
             WriteTarget::User => "~/.config/bcon/config.toml".to_string(),
             WriteTarget::Path(p) => p.display().to_string(),
         };
-
-        // Serialize only keybinds (font settings use system defaults)
-        let keybinds_toml = toml::to_string_pretty(&keybinds)?;
 
         // Build font section with auto-detected font names via fontconfig
         // Detected fonts are active, undetected ones are commented out with hints
@@ -1669,8 +1451,19 @@ impl Config {
 # You can specify fonts by family name (e.g. "FiraCode") or file path.
 
 [keybinds]
-# Hold display shortcuts for two seconds. Set a binding to [] to disable it.
-{keybinds_toml}
+preset = "{key_preset}"  # "default", "vim", "emacs" or "none"
+# List the shortcuts with: bcon --list-keybinds
+# Add only those you want to change. A key you set here leaves the action
+# that had it, and [] disables an action.
+# copy = ["ctrl+shift+c", "ctrl+insert"]
+# ime_toggle = []
+
+# Keys behind a prefix. See "Key tables" in docs/configuration.md.
+# [key_tables.panes]
+# enter = "ctrl+b"
+# pane_left = "h"
+# pane_right = "l"
+
 {font_section}
 # =============================================================================
 # Font Configuration (Optional)
@@ -1723,7 +1516,8 @@ impl Config {
 # foreground = "ffffff"
 # cursor = "ffffff"
 # selection = "4d7aa8"
-# scale = 1.0               # Multiplies font.size (16 if unset). Turns off the automatic size
+# scrollbar = true          # Show the position while viewing history
+# inactive_pane_opacity = 1.0 # Below 1.0, fade the panes without keyboard focus
 
 # =============================================================================
 # Color Scheme (Optional - ANSI 16 colors)
@@ -1777,8 +1571,8 @@ impl Config {
 {terminal_section}
 # scrollback_lines = 10000
 # smooth_scroll = true      # Animate half-page scrolling through history
-# inherit_cwd = false
-# confirm_close_tab = false
+# inherit_cwd = true        # New panes and tabs start in the directory of the shell (without root)
+# confirm_close_tab = true  # Ask before closing a tab with several panes
 
 # =============================================================================
 # Keyboard Settings (Optional)
@@ -1797,11 +1591,8 @@ impl Config {
 # [mouse]
 # speed = 1.0                # Cursor speed multiplier (default: 1.0)
 #                            # Recommended: 1.5-2.0 for 4K displays
-# tap_to_click = true        # Enable tap-to-click on touchpads
-# natural_scroll = false     # Reverse two-finger scrolling on touchpads
 # wheel_natural_scroll = false # Reverse the mouse wheel
-# kinetic_scroll = true      # Coast through history after a touchpad flick
-# disable_while_typing = true # Disable touchpad while typing
+# hide_when_typing = true    # Hide the pointer until it moves again
 # hide_after_ms = 0          # Hide an idle pointer after N ms, 0 disables
 # The rest applies to mice, trackpoints and trackballs. Unset options keep the device default.
 # accel_speed = 0.0          # Pointer acceleration, -1.0 (slowest) to 1.0 (fastest)
@@ -1814,7 +1605,11 @@ impl Config {
 # scroll_button_lock = false # Press once to start scrolling and again to stop
 
 # [touchpad]
-# Unset options keep the device default.
+# tap_to_click = true        # Tap to click
+# natural_scroll = false     # Reverse two-finger scrolling
+# kinetic_scroll = true      # Coast through history after a flick
+# disable_while_typing = true # Ignore the touchpad while typing
+# Unset options below keep the device default.
 # accel_speed = 0.0          # Pointer acceleration, -1.0 (slowest) to 1.0 (fastest)
 # accel_profile = "adaptive" # "flat" moves the same distance at any speed
 # left_handed = false        # Swap the left and right buttons
@@ -1826,6 +1621,14 @@ impl Config {
 # scroll_factor = 1.0        # Scrolling distance, 2.0 doubles it
 # scroll_method = "two_finger" # Or "edge" or "none"
 # disabled_on_external_mouse = false # Ignore the touchpad while a mouse is connected
+
+# =============================================================================
+# Notifications (Optional)
+# =============================================================================
+# [notifications]
+# enabled = true            # Notifications from applications (OSC 9/99/777)
+# command_finish = true     # Report long commands that finish out of sight (needs OSC 133)
+# command_finish_after = 5  # Only commands that ran for at least this many seconds
 
 # =============================================================================
 # Display Settings (Optional)
@@ -1994,10 +1797,9 @@ enum KeyTarget {
 }
 
 impl ParsedKeybind {
-    /// Whether both stand for the same keys, however they are spelled.
-    pub fn same_keys(&self, other: &Self) -> bool {
-        self.target().is_some() && self.target() == other.target()
-            && (self.ctrl, self.shift, self.alt) == (other.ctrl, other.shift, other.alt)
+    /// The keys it stands for, however they are spelled
+    fn chord(&self) -> Option<(bool, bool, bool, KeyTarget)> {
+        Some((self.ctrl, self.shift, self.alt, self.target()?))
     }
 
     pub fn parse(s: &str) -> Self {
@@ -2080,6 +1882,12 @@ impl ParsedKeybind {
             "bracketleft" | "[" => Code(26),
             "bracketright" | "]" => Code(27),
             "backslash" | "\\" => Code(43),
+            "semicolon" | ";" => Code(39),
+            "apostrophe" | "'" => Code(40),
+            "grave" | "`" => Code(41),
+            "comma" | "," => Code(51),
+            "period" | "." => Code(52),
+            "slash" | "/" => Code(53),
             // Special keys (evdev keycode)
             "space" => Code(57),
             "plus" | "=" => Code(13),
@@ -2552,6 +2360,7 @@ mod tests {
             ("]", 27),
             ("backslash", 43),
             ("\\", 43),
+            (";", 39), ("'", 40), ("`", 41), (",", 51), (".", 52), ("/", 53),
         ];
 
         for (name, keycode) in cases {
@@ -2874,7 +2683,7 @@ resolution = "auto"
 
     #[test]
     fn pointing_device_examples_parse_and_bad_values_are_reported() {
-        // Uncomment every example of the two tables in the template.
+        // Uncomment every example of these tables in the template.
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("config.toml");
         Config::write_config_with_preset(&WriteTarget::Path(path.clone()), &[], true).unwrap();

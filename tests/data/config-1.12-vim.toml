@@ -1,0 +1,276 @@
+# bcon configuration file
+# Config path: ~/.config/bcon/config.toml
+# Keybind preset: vim
+#
+# Detected fonts are listed below. Edit their values in the font section.
+# You can specify fonts by family name (e.g. "FiraCode") or file path.
+
+[keybinds]
+# Hold display shortcuts for two seconds. Set a binding to [] to disable it.
+copy = ["ctrl+shift+c"]
+copy_last_output = []
+copy_url = []
+copy_path = []
+paste = ["ctrl+shift+v"]
+paste_single_line = []
+screenshot = [
+    "ctrl+shift+s",
+    "printscreen",
+]
+display_next = ["ctrl+alt+shift+p"]
+display_restore = ["ctrl+alt+shift+r"]
+display_safe = ["ctrl+alt+shift+s"]
+search = ["ctrl+shift+f"]
+copy_mode = ["ctrl+shift+space"]
+font_increase = [
+    "ctrl+=",
+    "ctrl+shift+=",
+]
+font_decrease = [
+    "ctrl+minus",
+    "ctrl+shift+minus",
+]
+font_reset = ["ctrl+0"]
+scroll_up = ["ctrl+shift+u"]
+scroll_down = ["ctrl+shift+d"]
+previous_prompt = []
+next_prompt = []
+select_left = ["shift+left"]
+select_right = ["shift+right"]
+select_up = ["shift+up"]
+select_down = ["shift+down"]
+select_home = ["shift+home"]
+select_end = ["shift+end"]
+ime_toggle = ["ctrl+shift+i"]
+reset_terminal = ["ctrl+shift+escape"]
+notification_panel = ["ctrl+shift+n"]
+notification_mute = ["ctrl+shift+m"]
+split_right = ["ctrl+shift+enter"]
+split_down = ['ctrl+shift+\']
+close_pane = ["ctrl+shift+w"]
+pane_left = [
+    "ctrl+shift+h",
+    "ctrl+shift+left",
+]
+pane_right = [
+    "ctrl+shift+l",
+    "ctrl+shift+right",
+]
+pane_up = [
+    "ctrl+shift+k",
+    "ctrl+shift+up",
+]
+pane_down = [
+    "ctrl+shift+j",
+    "ctrl+shift+down",
+]
+swap_pane = ["ctrl+shift+p"]
+swap_left = []
+swap_right = []
+swap_up = []
+swap_down = []
+resize_left = [
+    "ctrl+shift+alt+h",
+    "ctrl+shift+alt+left",
+]
+resize_right = [
+    "ctrl+shift+alt+l",
+    "ctrl+shift+alt+right",
+]
+resize_up = [
+    "ctrl+shift+alt+k",
+    "ctrl+shift+alt+up",
+]
+resize_down = [
+    "ctrl+shift+alt+j",
+    "ctrl+shift+alt+down",
+]
+zoom_pane = ["ctrl+shift+z"]
+new_tab = ["ctrl+shift+t"]
+close_tab = ["ctrl+shift+q"]
+next_tab = ["ctrl+pagedown"]
+prev_tab = ["ctrl+pageup"]
+toggle_last_tab = []
+toggle_last_pane = []
+move_tab_left = []
+move_tab_right = []
+toggle_split_orientation = []
+detach_pane = []
+join_tab_right = []
+join_tab_down = []
+
+[font]
+main = "DejaVu Sans Mono"
+symbols = "Hack Nerd Font Mono"
+cjk = "Noto Sans CJK JP"
+emoji = "Noto Color Emoji"
+
+# =============================================================================
+# Font Configuration (Optional)
+# =============================================================================
+# By default, bcon automatically finds fonts via fontconfig.
+# Edit the font names above or uncomment missing entries there.
+#
+# You can specify fonts by family name OR file path:
+#   main = "FiraCode"                    # by name (resolved via fontconfig)
+#   main = "/usr/share/fonts/.../X.ttf"  # by path (direct)
+#
+# Recommended monospace fonts:
+#   1. FiraCode - ligature support, great for coding
+#   2. JetBrains Mono - designed for developers
+#   3. Hack - clean and readable
+#   4. DejaVu Sans Mono - widely available
+#
+# size = 16.0
+#
+# Install on Ubuntu/Debian:
+#   sudo apt install fonts-firacode fonts-noto-color-emoji fonts-noto-cjk
+
+# =============================================================================
+# Text rendering
+# =============================================================================
+# Grayscale avoids colored edges on scaled or rotated displays.
+# These are the built-in defaults - only uncomment if you need to change them.
+#
+# render_mode = "grayscale"     # Use "lcd" for LCD subpixel rendering
+# lcd_filter = "default"        # Balanced five-tap filter, or "light" for a sharper three-tap filter
+# lcd_subpixel = "rgb"          # Adjust to match your panel
+# lcd_gamma = 1.15              # Thinner/tighter appearance (1.0-1.25)
+# lcd_stem_darkening = 0.0      # Disabled recommended (for sharpness)
+# lcd_contrast = 1.15           # Contrast boost
+# lcd_fringe_reduction = 0.1    # Light fringe reduction
+# lcd_subpixel_positioning = true  # 1/3px precision (highest quality)
+# lcd_hinting = "light"         # Natural curves (recommended)
+#
+# Troubleshooting:
+#   Color fringe in LCD mode -> Check lcd_subpixel or use grayscale
+#   Blurry text          -> lcd_gamma = 1.2
+#   Text too thick       -> lcd_gamma = 1.15
+#   Vertical monitor in LCD mode -> lcd_subpixel = "vrgb" or "vbgr"
+
+# =============================================================================
+# Appearance (Optional)
+# =============================================================================
+# [appearance]
+# background = "000000"
+# foreground = "ffffff"
+# cursor = "ffffff"
+# selection = "4d7aa8"
+# scale = 1.0               # Display scale (1.0, 1.25, 1.5, 1.75, 2.0 for HiDPI)
+
+# =============================================================================
+# Color Scheme (Optional - ANSI 16 colors)
+# =============================================================================
+# Default: One Dark inspired (modern, muted colors)
+#
+# [colors]
+# black = "282c34"
+# red = "e06c75"
+# green = "98c379"
+# yellow = "e5c07b"
+# blue = "61afef"
+# magenta = "c678dd"
+# cyan = "56b6c2"
+# white = "abb2bf"
+# bright_black = "5c6370"
+# bright_red = "e06c75"
+# bright_green = "98c379"
+# bright_yellow = "e5c07b"
+# bright_blue = "61afef"
+# bright_magenta = "c678dd"
+# bright_cyan = "56b6c2"
+# bright_white = "ffffff"
+#
+# Popular color schemes:
+#
+# --- Dracula ---
+# black = "21222c", red = "ff5555", green = "50fa7b", yellow = "f1fa8c"
+# blue = "bd93f9", magenta = "ff79c6", cyan = "8be9fd", white = "f8f8f2"
+# bright_black = "6272a4", bright_red = "ff6e6e", bright_green = "69ff94"
+# bright_yellow = "ffffa5", bright_blue = "d6acff", bright_magenta = "ff92df"
+# bright_cyan = "a4ffff", bright_white = "ffffff"
+#
+# --- Nord ---
+# black = "3b4252", red = "bf616a", green = "a3be8c", yellow = "ebcb8b"
+# blue = "81a1c1", magenta = "b48ead", cyan = "88c0d0", white = "e5e9f0"
+# bright_black = "4c566a", bright_red = "bf616a", bright_green = "a3be8c"
+# bright_yellow = "ebcb8b", bright_blue = "81a1c1", bright_magenta = "b48ead"
+# bright_cyan = "8fbcbb", bright_white = "eceff4"
+#
+# --- Gruvbox Dark ---
+# black = "282828", red = "cc241d", green = "98971a", yellow = "d79921"
+# blue = "458588", magenta = "b16286", cyan = "689d6a", white = "a89984"
+# bright_black = "928374", bright_red = "fb4934", bright_green = "b8bb26"
+# bright_yellow = "fabd2f", bright_blue = "83a598", bright_magenta = "d3869b"
+# bright_cyan = "8ec07c", bright_white = "ebdbb2"
+
+# =============================================================================
+# Terminal Settings (Optional)
+# =============================================================================
+# [terminal]
+# scrollback_lines = 10000
+# smooth_scroll = true      # Animate half-page scrolling through history
+# inherit_cwd = false
+# confirm_close_tab = false
+
+# =============================================================================
+# Keyboard Settings (Optional)
+# =============================================================================
+# [keyboard]
+# repeat_delay = 400        # Key repeat delay in milliseconds
+# repeat_rate = 30          # Key repeat interval in ms, 0 disables repeat
+# xkb_layout = "us"         # XKB keyboard layout (e.g., "us", "jp", "de")
+# xkb_variant = ""          # XKB layout variant (e.g., "dvorak", "nodeadkeys")
+# xkb_options = ""          # XKB options (e.g., "ctrl:nocaps", "compose:ralt")
+
+# =============================================================================
+# Mouse Settings (Optional)
+# =============================================================================
+# [mouse]
+# speed = 1.0                # Cursor speed multiplier (default: 1.0)
+#                            # Recommended: 1.5-2.0 for 4K displays
+# tap_to_click = true        # Enable tap-to-click on touchpads
+# natural_scroll = false     # Reverse two-finger scrolling on touchpads
+# wheel_natural_scroll = false # Reverse the mouse wheel
+# kinetic_scroll = true      # Coast through history after a touchpad flick
+# disable_while_typing = true # Disable touchpad while typing
+# hide_after_ms = 0          # Hide an idle pointer after N ms, 0 disables
+
+# =============================================================================
+# Display Settings (Optional)
+# =============================================================================
+# [drm]
+# device = "auto"           # "auto" (default) or explicit path: "/dev/dri/card1"
+#                            # Optimus laptops: set to Intel iGPU device
+#                            #   ls -l /dev/dri/card* to find available devices
+#                            #   udevadm info -a /dev/dri/card1 | grep -i vendor
+
+# [display]
+# prefer_external = true    # Prefer external monitors (HDMI/DP) over internal (eDP)
+# auto_switch = true        # Auto-switch to external monitor on hotplug connect
+# Manual launches default to "current". The bcon@.service login console defaults to "auto".
+# resolution = "auto"       # Use the preferred mode if it has more pixels than the current mode.
+#                           # Or "current", "preferred", "1920x1080", "1920x1080@60".
+#                           # Use physical dimensions before rotation. Restart to apply.
+# rotation = 0              # Display rotation in clockwise degrees: 0, 90, 180, 270
+#                           # For tablets / portrait monitors whose panel ships
+#                           # in a different physical orientation than expected.
+#                           # 0 = no rotation (default). Applied via GL projection
+#                           # transform (no hardware dependency).
+#                           # Caveat: LCD subpixel rendering assumes the panel's
+#                           # physical subpixel layout, so when rotation is 90/270
+#                           # switch font.render_mode to "grayscale" or set
+#                           # font.lcd_subpixel = "vrgb"/"vbgr" to match.
+#                           # Changing this at runtime requires a restart.
+#
+# primary = "HDMI-A-1"  # Optional. Or use a monitor ID from bcon --list-modes.
+# Set primary inside [display]. Put these optional tables after its settings.
+# [display.outputs."HDMI-A-1"]
+# resolution = "1920x1080@60"
+# rotation = 90
+# Connector priority (when prefer_external = true):
+#   HDMI > DisplayPort > DVI > VGA > eDP (internal)
+#
+# Use case: Laptop with external monitor
+#   - Connect external: F12 keeps the new output, Esc or 15s reverts.
+#   - Disconnect: recover on another display even with auto_switch = false.

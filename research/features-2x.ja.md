@@ -16,7 +16,7 @@
 | 候補 | 他の実装 | 今の bcon |
 | --- | --- | --- |
 | 入力機器の設定 | niri、Sway: `accel_profile`、`click_method`、`drag`、`drag_lock`、`tap_button_map`、`left_handed`、`middle_emulation`、`scroll_method`、`scroll_button`、`scroll_factor` | 2027-01-01 に対応。`[mouse]` と新しい `[touchpad]` で設定する。トラックポイントだけの設定、三本指ドラッグ（タブ切り替えと重なる）、タッチパッドの完全な無効化は見送った |
-| キーテーブル | Ghostty、WezTerm、kitty、tmux、Zellij | 2027-01-01 に対応。`[key_tables.名前]` と `keybinds.clear_defaults`。[要望 #156 の仕様と確認結果](keytables.ja.md) |
+| キーテーブル | Ghostty、WezTerm、kitty、tmux、Zellij | 2027-01-01 に対応。`[key_tables.名前]` と `keybinds.preset = "none"`。[要望 #156 の仕様と確認結果](keytables.ja.md) |
 | 起動時の NumLock | niri、Sway | 2027-01-01 に対応。`keyboard.numlock` |
 | プロンプト内をクリックしてカーソルを動かす | kitty、Ghostty `cursor-click-to-move` | 2027-01-01 に対応。`mouse.click_to_move`。`click_events` を宣言するシェルには位置を送り、ほかは矢印キーに直す |
 
@@ -37,7 +37,7 @@ Wayland のターミナルは入力機器の設定をコンポジターに任せ
 | --- | --- | --- |
 | 番号でタブを選ぶ | kitty、Ghostty、WezTerm、tmux、Zellij、Alacritty | 2027-01-01 に対応。`Alt+1`〜`Alt+9`（Ghostty、GNOME Terminal と同じ）。該当するタブがなければアプリに渡す |
 | タブの名前を付ける | kitty、Ghostty、tmux、Zellij | 2027-01-01 に対応。`Ctrl+Shift+Alt+T`（kitty と同じ）。入力欄は検索バーと共用なので日本語入力も使える |
-| 長いコマンドの終了を知らせる | kitty、Ghostty、foot | 2027-01-01 に対応。`notifications.command_finish`。既定は kitty、Ghostty と同じく無効 |
+| 長いコマンドの終了を知らせる | kitty、Ghostty、foot | 2027-01-01 に対応。`notifications.command_finish`。見ていないペイン、タブ、コンソールの分だけを既定で知らせる |
 | 選んでいないペインを暗くする | kitty、Ghostty、WezTerm、tmux | 2027-01-01 に対応。`appearance.inactive_pane_opacity`。既定は kitty と同じく無効 |
 | 分割をまとめて均等にする | Ghostty、tmux、Zellij | 2027-01-01 に対応。`equalize_splits`。既定のキーはなし |
 | 履歴を消すキー | kitty、Ghostty、WezTerm、Alacritty、Rio | 2027-01-01 に対応。`clear_history`。画面は残す。既定のキーはなし |

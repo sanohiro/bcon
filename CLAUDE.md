@@ -95,7 +95,6 @@ samples where the exact text matters for rendering or input tests.
 ### Input
 - Full keyboard support via evdev + xkbcommon
 - Japanese input via fcitx5 D-Bus integration
-- Automatic IME disable for vim/emacs/etc.
 - Configurable key repeat delay/rate
 
 ### Split Panes & Tabs
@@ -118,6 +117,7 @@ samples where the exact text matters for rendering or input tests.
 - `BCON_CONFIG` env var bypasses the merge for single-file debugging
 - Configurable keybinds (multiple keys per action)
 - Preset support: `default`, `vim`, `emacs`, `japanese`/`jp`
+- `keybinds.preset` selects a preset (or `none`). `src/config/layer.rs` applies it, accepts names from 1.x and frees keys that a file assigns to another action
 - `--init-config=[user|system|<path>,]preset[,preset...]` chooses the target explicitly; legacy `--init-config=vim,jp` still writes to `~/.config/bcon/config.toml`
 
 ## File Structure
@@ -126,7 +126,9 @@ samples where the exact text matters for rendering or input tests.
 src/
 ├── main.rs               # Entry point, event loop
 ├── config/
-│   └── mod.rs            # Configuration, keybinds, presets
+│   ├── mod.rs            # Configuration, keybinds, presets
+│   ├── layer.rs          # Key presets, names from 1.x, key precedence
+│   └── diagnostics.rs    # --check-config, --list-keybinds
 ├── drm/
 │   ├── mod.rs
 │   ├── device.rs         # DRM device handling

@@ -2961,6 +2961,11 @@ impl Grid {
         })
     }
 
+    /// Whether the history holds a prompt or mark that `prompt_offset` could reach
+    pub fn has_prompt_history(&self) -> bool {
+        self.alternate_screen.is_none() && self.scrollback.iter().any(|row| row.prompt || row.bookmark)
+    }
+
     pub fn prompt_offset(&self, offset: usize, previous: bool) -> usize {
         if self.alternate_screen.is_some() { return 0; }
         let len = self.scrollback.len();

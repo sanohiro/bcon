@@ -29,7 +29,18 @@
 | `default`（省略可） | 標準のキー操作（コピーは Ctrl+Shift+C、貼り付けは Ctrl+Shift+V） |
 | `vim` | Ctrl+Shift+U/D でスクロール |
 | `emacs` | Alt+Shift+V/N でスクロール |
-| `japanese` / `jp` | 日本語入力を有効にする（[Fcitx5 の設定](installation.ja.md#japanese-input)が必要） |
+| `none` | [モニター用の 3 つ](keybinds.ja.md#モニター操作)以外、何も割り当てない。[キーテーブル](#キーテーブル)などに自分で書く |
+| `japanese` / `jp` | 日本語入力を有効にする（[Fcitx5 の設定](installation.ja.md#japanese-input)が必要）。ほかのプリセットと組み合わせられる |
+
+キーの選択は設定ファイルの 1 行に入ります。いつでも書き換えられ、変えたいキーだけを続けて書けます。
+
+```toml
+[keybinds]
+preset = "vim"               # "default"、"vim"、"emacs"、"none"
+search = "f9"
+```
+
+自分で割り当てたキーは、そのキーを使っていた操作から自動で外れます。元の操作を `[]` にする必要はありません。これで最後のキーを失った操作があれば、`bcon --check-config` に表示されます。
 
 ## 別の設定を試す
 
@@ -52,19 +63,48 @@ BCON_CONFIG="$HOME/test.toml" bcon --check-config
 
 どちらのコマンドも端末画面を開かず、実行したユーザーの設定を読み込みます。システム設定だけを調べる場合は `BCON_CONFIG=/etc/bcon/config.toml` を指定してください。一覧には既定値から引き継いだキーも表示されます。`[]` は割り当てなしを表します。
 
-TOML の構文や型の誤り、存在しない設定項目、未対応のキー名、画面の回転角や解像度の書式に誤りがあると、終了コードは 0 以外になります。モニターがその解像度に対応するかは確認しません。キーの重複や仮想端末切り替え（`Ctrl+Alt+F1`〜`F12`、Shift 併用時も含む）との競合は標準エラーに警告を出し、設定は読み込みます。操作モードによって同じキーを使い分けられるためです。
+TOML の構文や型の誤り、存在しない設定項目、未対応のキー名、画面の回転角や解像度の書式に誤りがあると、終了コードは 0 以外になります。モニターがその解像度に対応するかは確認しません。同じファイルで同じキーを 2 回使った場合や、仮想端末切り替え（`Ctrl+Alt+F1`〜`F12`、Shift 併用時も含む）との競合は標準エラーに警告を出し、設定は読み込みます。操作モードによって同じキーを使い分けられるためです。
 
 起動時、再読み込み時、上記の両コマンドで、bcon 内の割り当てを照合します。キーの別名や修飾キーの順序が違っても同じ操作として判定します。Vim・Emacs プリセットは bcon 用です。Emacs、Vim、tmux などの設定ファイルは読みません。
 
 監視中の設定ファイルを保存すると、画面に反映結果が短く表示されます。エラー時は直前の設定を維持します。原因は同じ設定で `bcon --check-config` を実行すると確認できます。再読み込みに成功するとキーの変更はすぐに反映されます。画面プロファイルの変更には再起動が必要です。
 
+## 1.x からの移行
+
+1.x の設定ファイルはそのまま使えます。名前が変わった設定は `bcon --check-config` に表示されます。
+
+| 1.x | 2.0 |
+|---|---|
+| `[mouse]` の `tap_to_click`、`natural_scroll`、`disable_while_typing` | `[touchpad]` の同じ名前 |
+| `[keybinds]` の `copy_url` | `hints`。[ラベル](keybinds.ja.md#ラベルでコピーする)はリンクにも付きます |
+| `[appearance]` の `scale` | `[font]` の `size` |
+
+1.x の `--init-config` はすべてのキーをファイルに書き出していたので、既定のキーが変わっても反映されません。反映させるには、`[keybinds]` のうち自分で変えていない行を消し、`preset = "default"` のように 1 行にまとめてください。Emacs 用のファイルでは `preset = "emacs"` と書くと、`Alt+数字` もアプリに届くようになります。
+
+次の既定値が変わりました。1.x と同じ動作に戻すには、必要な行を書きます。
+
+```toml
+[terminal]
+inherit_cwd = false          # 分割と新しいタブをホームディレクトリで開く
+confirm_close_tab = false    # 複数ペインのタブを確認せずに閉じる
+
+[mouse]
+hide_when_typing = false
+
+[notifications]
+command_finish = false
+
+[keybinds]
+previous_prompt = []
+next_prompt = []
+select_tab = []
+```
+
 ## 直前または履歴のコマンド出力をコピーする
 
-使う場合は `[keybinds]` に `copy_last_output = "ctrl+shift+alt+o"` などを追加します。全プリセットで既定は未割り当てです。`bcon --check-config` で割り当ての重複を確認できます。
+使う場合は `[keybinds]` に `copy_last_output = "ctrl+shift+alt+o"` などを追加します。どのプリセットにも割り当てはありません。`bcon --check-config` で割り当ての重複を確認できます。
 
-`[keybinds]` で `copy_url = "ctrl+shift+g"` のように指定すると、現在のペインで見えている URL の一覧を開けます。既定では未割り当てです。数字の 1〜9 でコピー、左右キーまたはホイールでページ切り替え、Esc でキャンセルします。OSC 8 のリンクは表示名よりリンク先を優先します。外部アプリは起動しません。 通常のテキストでは HTTP、HTTPS、FTP、FTPS、SFTP、file の大文字・小文字を区別せず、コピー時は元の表記を保ちます。
-
-`[mouse]` の `word_delimiters` に追加の区切り文字を指定できます。既定では空白で区切り、パスはまとめて選択できます。`select_quoted = true` で、一重または二重引用符に囲まれた部分をダブルクリックすると、引用符を除く中身を選択します。画面内で折り返した行にも対応します。`hide_when_typing = true` は文字入力時にマウスポインターを隠します。Shift 付きの文字も対象です。矢印、Ctrl・Alt・Super 付きの操作やドラッグ中は表示を維持し、移動、クリック、スクロールで再表示します。
+`[mouse]` の `word_delimiters` に追加の区切り文字を指定できます。既定では空白で区切り、パスはまとめて選択できます。`select_quoted = true` で、一重または二重引用符に囲まれた部分をダブルクリックすると、引用符を除く中身を選択します。画面内で折り返した行にも対応します。文字を入力するとマウスポインターが隠れます。Shift 付きの文字も対象です。矢印、Ctrl・Alt・Super 付きの操作やドラッグ中は表示を維持し、移動、クリック、スクロールで再表示します。常に表示するには `hide_when_typing = false` を指定します。
 
 履歴行のクリックはアプリに送信しません。履歴と現在の画面が両方見えている場合、現在の行へのクリックはアプリ内の位置に補正します。履歴を表示している間、ホイールとトラックパッドのスクロールは履歴操作に使います。
 
@@ -80,7 +120,7 @@ TOML の構文や型の誤り、存在しない設定項目、未対応のキー
 printf '\033]1337;SetMark\007'
 ```
 
-行が履歴に入ったら、`previous_prompt` と `next_prompt` で目印と OSC 133 のプロンプトを移動できます。どちらも既定は未割り当てです。目印はコマンド出力のコピー範囲を変更しません。履歴から行が消えると目印も消えます。
+行が履歴に入ったら、`Ctrl+Shift+PageUp` と `Ctrl+Shift+PageDown`（`previous_prompt` と `next_prompt`）で目印と OSC 133 のプロンプトを移動できます。履歴にどちらもなければ、キーはアプリに届きます。目印はコマンド出力のコピー範囲を変更しません。履歴から行が消えると目印も消えます。
 
 ## 貼り付けとスクロールの設定
 
@@ -100,10 +140,13 @@ paste_on_middle_click = false
 - `scroll_on_input` の既定は `true` です。`false` にすると、履歴を読んでいる間に入力や貼り付けをしても末尾に戻りません。入力はアプリに届きます。 アプリは `CSI ? 1011 l` で入力時の追従を一時停止し、`CSI ? 1011 h` で設定に戻せます。出力時は既定で履歴位置を保ちます。`CSI ? 1010 l` で画面の編集時に末尾に戻り、`CSI ? 1010 h` で既定に戻ります。検索、コピーモード、選択中は出力に追従しません。
 - `paste_on_middle_click` の既定は `true` です。無効にしてもアプリへのマウスイベント通知は維持されます。
 
-次の操作は全プリセットで未割り当てです。`[keybinds]` の使いたい項目を設定し、`bcon --check-config` で重複を確認してください。
+## キーのない操作
+
+次の操作は、どのプリセットにも割り当てがありません。主に[キーテーブル](#キーテーブル)で使う部品です。`[keybinds]` でキーを付けることもできます。
 
 | 設定例 | 操作 |
 |---|---|
+| `copy_last_output = "ctrl+shift+alt+o"` | [直前のコマンドの出力をコピーします](#直前または履歴のコマンド出力をコピーする)。 |
 | `copy_path = "ctrl+shift+b"` | シェルの作業パスをコピーします。ローカルのパスを取得できない場合は OSC 7（file URL、kitty-shell-cwd URL または絶対パス）、OSC 9;9、OSC 1337 CurrentDir の報告値を使います。報告値はアプリが指定できるため、新規シェルの起動先には使いません。 |
 | `paste_single_line = "ctrl+shift+e"` | 連続する改行やタブを空白1つにまとめ、端の改行やタブ、制御文字を除いて送ります。 |
 | `toggle_last_tab = "ctrl+shift+a"` | 直前のタブと往復します。直前のタブが閉じていれば何もしません。 |
@@ -114,6 +157,7 @@ paste_on_middle_click = false
 | `equalize_splits = "ctrl+alt+e"` | 横または縦に並んだペインを同じ大きさにします。拡大中や、1 セルより小さくなるペインがある場合は変更しません。 |
 | `clear_history = "ctrl+alt+k"` | 選択中のペインのスクロール履歴を消します。画面の内容は残ります。全画面アプリの実行中は何もしません。 |
 | `history_file = "ctrl+alt+f"` | 選択中のペインの履歴と画面をテキストファイルとして `/tmp` に保存し、そのパスを入力します。本人だけが読めます。`less ` や `vim ` と打ってからキーを押し、Enter で開きます。Vim では `:e ` の後でも使えます。 |
+| `swap_left`、`swap_right`、`swap_up`、`swap_down` | `swap_pane` の後に矢印を待たず、すぐにペインを入れ替えます。 |
 | `detach_pane = "ctrl+alt+t"` | 分割中のペインを、実行中のプロセスとスクロール履歴を保ったまま右隣の新しいタブに移します。 |
 | `join_tab_right = "ctrl+alt+h"` | 現在のタブが単一ペインなら、左隣のタブで選択中のペインの右側に移します。 |
 | `join_tab_down = ["ctrl+alt+j"]` | 同じ条件で下側に移します。どちらの結合操作も分割できる広さが必要です。サービスモードでは双方の全ペインで同じログイン UID を確認できる場合に限ります。 |
@@ -130,6 +174,7 @@ pane_right = "l"
 resize_left = "shift+h"
 resize_right = "shift+l"
 equalize_splits = "e"
+zoom_pane = "z"
 
 [key_tables.tabs]
 enter = "ctrl+a"
@@ -140,11 +185,36 @@ select_tab = ["1", "2", "3"]
 ```
 
 - `[keybinds]` のすべての操作を使えます。ただし `display_next`、`display_restore`、`display_safe` は常に有効なので、テーブルには書けません。
-- 有効な間は `[keybinds]` の代わりにテーブルのキーを使い、アプリにはキーを渡しません。時間制限はありません。画面の下にキーの一覧が出ます。
-- `Esc` で抜けます。プレフィックスをもう一度押すと、抜けたうえでそのキーをアプリに送ります。検索、コピーモード、ラベル、通知パネルに入ったときも抜けます。
+- 有効な間は `[keybinds]` の代わりにテーブルのキーを使い、アプリにはキーを渡しません。時間制限はありません。画面の下に、ファイルに書いた順でキーの一覧が出ます。
+- `Esc` で抜けます。プレフィックスをもう一度押すと、抜けたうえでそのキーをアプリに送ります。別のテーブルのプレフィックスを押すと、そのテーブルに切り替わります。検索、コピーモード、ラベル、通知パネルに入ったときも抜けます。
 - `once = true` では、割り当てのないキーを押しても抜けます。
 
-`[keybinds]` に `clear_defaults = true` と書くと、同じファイルで指定していない操作の割り当てをすべて外します。表示の 3 操作は残ります。bcon のキーをプレフィックスだけに絞りたいときに使い、`paste` など残したいものは同じファイルに書いてください。
+tmux や screen のように bcon のキーをプレフィックスだけに絞るには、割り当てのない状態から始めて、残したいものだけを書きます。
+
+```toml
+[keybinds]
+preset = "none"
+copy = "ctrl+shift+c"
+paste = "ctrl+shift+v"
+
+[key_tables.bcon]
+enter = "ctrl+b"
+once = true
+split_right = "shift+5"      # % (US 配列)
+split_down = "shift+'"       # " (US 配列。日本語配列なら "shift+2")
+pane_left = "left"
+pane_right = "right"
+pane_up = "up"
+pane_down = "down"
+new_tab = "c"
+next_tab = "n"
+prev_tab = "p"
+select_tab = ["1", "2", "3", "4", "5", "6", "7", "8", "9"]
+rename_tab = ","
+zoom_pane = "z"
+close_pane = "x"
+copy_mode = "["
+```
 
 ## キーボード配列
 
@@ -177,21 +247,16 @@ size = 16.0                          # フォントサイズ (px, デフォル�
 render_mode = "grayscale"           # 既定値。サブピクセル描画には "lcd" を指定
 
 [keybinds]
-# OSC 133 のプロンプトと SetMark の目印を移動。既定では割り当てなし
-previous_prompt = "ctrl+shift+pageup"
-next_prompt = "ctrl+shift+pagedown"
-# copy_last_output = "ctrl+shift+alt+o"
-# copy_url = "ctrl+shift+g"
+preset = "default"                  # "default"、"vim"、"emacs"、"none"
+# プリセットから変えたいものだけを書く
 copy = ["ctrl+shift+c", "ctrl+insert"]
 paste = ["ctrl+shift+v", "shift+insert"]
-screenshot = ["printscreen", "ctrl+shift+s"]
-select_left = ["shift+left"]     # also select_right/up/down/home/end
 
 [terminal]
 scrollback_lines = 10000
 smooth_scroll = true         # 半画面スクロールを動きで見せる
-# inherit_cwd = true         # 一般ユーザーの直接起動で、分割・新規タブに前景のログインシェルの作業場所を引き継ぐ
-# confirm_close_tab = true   # 複数ペインを含むタブの閉鎖は4秒以内に再押下。Esc で取消
+inherit_cwd = true           # 分割と新しいタブをシェルと同じディレクトリで開く (サービスは対象外)
+confirm_close_tab = true     # 複数ペインのタブは、4 秒以内にもう一度押すと閉じる。Esc で取り消し
 # ime = true                 # 日本語入力を使う場合
 
 [keyboard]
@@ -204,12 +269,16 @@ xkb_options = "ctrl:nocaps"  # XKB オプション (Caps Lock を Ctrl に)
 [mouse]
 word_delimiters = ""
 select_quoted = false
-hide_when_typing = false
+hide_when_typing = true      # 次に動かすまでポインターを隠す
 hide_after_ms = 0           # ポインターを隠すまでの待ち時間（ミリ秒）。0 で無効。
 speed = 1.0                  # カーソル速度倍率 (デフォルト: 1.0、4K では 1.5〜2.0 推奨)
-natural_scroll = false       # タッチパッドの 2 本指スクロールの向きを逆にする
 wheel_natural_scroll = false # マウスホイールの向きを逆にする
+
+[touchpad]
+tap_to_click = true          # タップでクリック
+natural_scroll = false       # 2 本指スクロールの向きを逆にする
 kinetic_scroll = true        # はじいた後も履歴を動かし続ける
+disable_while_typing = true  # 入力中はタッチパッドを止める
 # 加速、左利き、スクロール量などは「マウスとタッチパッドの設定」を参照
 
 [display]
@@ -224,7 +293,7 @@ device = "auto"              # "auto" は各 GPU を probe して接続中のデ
 
 [notifications]
 enabled = true               # OSC 9/99/777 通知を有効化 (デフォルト: true)
-command_finish = "never"     # コマンドの終了を通知: "never"、"unfocused" (別のペイン、タブ、コンソールを見ているとき)、"always"
+command_finish = true        # 見ていないペイン、タブ、コンソールでのコマンドの終了を通知
 command_finish_after = 5     # この秒数以上かかったコマンドだけを通知
 
 [paths]
@@ -236,7 +305,7 @@ scrollbar = true             # 履歴を見ている間、右端に位置を表�
 inactive_pane_opacity = 1.0  # 1.0 未満なら、選んでいないペインを薄く表示 (0.1〜1.0)
 ```
 
-`command_finish` を使うには、シェルが OSC 133 でコマンドの開始と終了を伝える必要があります。fish 4 は標準で対応しています。ほかのシェルではシェル統合スクリプトを使ってください。
+`command_finish`、プロンプトの移動、入力中の行のクリックを使うには、シェルが OSC 133 でプロンプトやコマンドの位置を伝える必要があります。fish 4 は標準で対応しています。ほかのシェルではシェル統合スクリプトを使ってください。
 
 一般ユーザーで実行する場合は `paths.clipboard_file` に本人だけが読み書きできるファイルを指定できます。
 
@@ -364,6 +433,28 @@ symbols = "Hack Nerd Font"    # フォント名で指定 (推奨)
 main = "JetBrains Mono"    # または "Fira Code"
 ```
 
+## その他の設定
+
+| 設定 | 値 |
+|---|---|
+| `[appearance]` の `cursor_opacity` | ブロックカーソルの濃さ。`0.0` から `1.0`。既定は `0.5` |
+| `[terminal]` の `bell` | `"visual"`（既定）は画面の縁を光らせる。`"none"` は何もしない |
+| `[terminal]` の `term_env` | プログラムに渡す `TERM`。既定は `"xterm-256color"` |
+| `[keyboard]` の `xkb_model`、`xkb_variant` | XKB の名前。例: `xkb_variant = "dvorak"` |
+
+次の `[font]` の設定はサブピクセル描画を調整します。`render_mode = "lcd"` のときだけ効きます。
+
+| 設定 | 値 |
+|---|---|
+| `lcd_subpixel` | パネルの並び。`"rgb"`（既定）、`"bgr"`、`"vrgb"`、`"vbgr"`、`"auto"` |
+| `lcd_filter` | `"default"` はくっきりさと色にじみのバランスを取り、`"light"` はよりくっきり。ほかに `"legacy"`、`"none"`、`"custom"` |
+| `lcd_weights` | `"custom"` で使う 0〜255 の 5 つの重み。例: `[16, 64, 96, 64, 16]` |
+| `lcd_hinting` | `"light"`（既定）、`"normal"`、`"none"` |
+| `lcd_subpixel_positioning` | `true`（既定）にすると、文字を 1/3 ピクセル単位で配置 |
+| `lcd_gamma`、`lcd_contrast` | 既定はどちらも `1.15`。大きくすると、`lcd_gamma` は細く、`lcd_contrast` はくっきりする |
+| `lcd_stem_darkening` | 細い線を太くする。`0.0`（既定）から `0.15` 程度 |
+| `lcd_fringe_reduction` | 縁の色を抑える。既定は `0.1` |
+
 ## 太字と斜体
 
 bcon はメインの等幅フォントと同じファミリーの太字・斜体・太字斜体を初回使用時に検索します。
@@ -388,6 +479,7 @@ middle_emulation = true      # 左右の同時押しを中ボタンとして扱�
 scroll_factor = 1.5          # スクロール量の倍率。0.1 から 10.0
 
 [touchpad]
+natural_scroll = true
 accel_speed = 0.3
 scroll_factor = 0.7
 click_method = "clickfinger" # 2 本指で押すと右クリック、3 本指で中クリック
@@ -403,12 +495,15 @@ disabled_on_external_mouse = true
 | `scroll_method` | 両方 | `"none"`、`"two_finger"`、`"edge"`、`"on_button_down"`。使える方式は機器によります |
 | `scroll_button` | `[mouse]` | `"left"`、`"right"`、`"middle"`、`"side"`、`"extra"`。`"on_button_down"` のとき、押しながら動かすとスクロール |
 | `scroll_button_lock` | `[mouse]` | `true` にすると、一度押すとスクロールを始め、もう一度押すと終わる |
+| `wheel_natural_scroll` | `[mouse]` | `true` にすると、ホイールの向きを逆にする |
+| `tap_to_click`、`kinetic_scroll`、`disable_while_typing` | `[touchpad]` | `true` (既定)、`false` |
+| `natural_scroll` | `[touchpad]` | `true` にすると、2 本指スクロールの向きを逆にする |
 | `click_method` | `[touchpad]` | `"button_areas"`、`"clickfinger"` |
 | `tap_button_map` | `[touchpad]` | `"left_right_middle"`、`"left_middle_right"`。1、2、3 本指のタップの割り当て |
 | `tap_and_drag`、`drag_lock` | `[touchpad]` | `true`、`false` |
 | `disabled_on_external_mouse` | `[touchpad]` | `true` にすると、マウスの接続中はタッチパッドを無効にする。既定は `false` |
 
-`tap_to_click`、`natural_scroll`、`disable_while_typing` は `[mouse]` に書き、タッチパッドに適用されます。`[mouse]` の `speed` は、加速を計算したあとの移動量にすべての機器で掛かります。
+ポインターの速さは 2 通りの方法で変えられます。`accel_speed` は機器の種類ごとに libinput の加速の度合いを選ぶもので、ふつうはこちらで足ります。`[mouse]` の `speed` は、その後の移動量にすべての機器で掛かる倍率です。`accel_speed` の範囲より速く、または遅くしたいときに使います。
 
 ## フォントサイズ
 
@@ -428,6 +523,6 @@ disabled_on_external_mouse = true
 size = 20.0
 ```
 
-`[appearance]` の `scale` を指定した場合も自動では変わりません。`size` に `scale` を掛けた値になり、`size` がなければ 16 px に掛けます。どちらも、変更後は bcon の再起動が必要です。
+変更後は bcon の再起動が必要です。
 
 ランタイムでも `Ctrl+Plus` / `Ctrl+Minus` で変更可能です (`Ctrl+0` でリセット)。

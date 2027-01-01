@@ -768,16 +768,17 @@ impl Pty {
         fd_has_unread_bytes(self.master_fd())
     }
 
-    /// Pin the directory of a local foreground login shell. Never use a
-    /// path reported by the application (OSC 7 can describe another host).
-    pub fn shell_directory(&self) -> Option<std::fs::File> {
+    /// Pin the directory of the local login shell, also while it runs a
+    /// program if `busy`. Never use a path reported by the application
+    /// (OSC 7 can describe another host).
+    pub fn shell_directory(&self, busy: bool) -> Option<std::fs::File> {
         use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
         let uid = Uid::effective();
         if uid.is_root() || !self.is_alive() { return None; }
         let pid = self.child_pid.as_raw();
-        let foreground = || self.foreground_group() == Some(pid)
+        let usable = || (busy || self.foreground_group() == Some(pid))
             && Self::process_uids(pid) == Some((uid.as_raw(), uid.as_raw()));
-        if !foreground() { return None; }
+        if !usable() { return None; }
         let user = User::from_uid(uid).ok()??;
         let shell = std::fs::metadata(user_shell(std::env::var_os("SHELL"), Some(user.shell))).ok()?;
         let exe = std::fs::metadata(format!("/proc/{pid}/exe")).ok()?;
@@ -785,7 +786,7 @@ impl Pty {
         let dir = std::fs::OpenOptions::new().read(true)
             .custom_flags(libc::O_PATH | libc::O_DIRECTORY | libc::O_CLOEXEC)
             .open(format!("/proc/{pid}/cwd")).ok()?;
-        (dir.metadata().ok()?.nlink() > 0 && foreground() && self.is_alive()).then_some(dir)
+        (dir.metadata().ok()?.nlink() > 0 && usable() && self.is_alive()).then_some(dir)
     }
 
     /// Get the UID of the child process
@@ -1583,10 +1584,17 @@ mod tests {
         let exe = |pty: &Pty| std::fs::metadata(format!("/proc/{}/exe", pty.child_pid)).map(|m| m.ino()).unwrap();
         assert_eq!(exe(&first), exe(&split));
         let until = std::time::Instant::now() + std::time::Duration::from_secs(5);
-        while first.shell_directory().is_none() {
-            assert!(std::time::Instant::now() < until, "no directory for the first pane");
+        let wait = |text, done: &dyn Fn() -> bool| while !done() {
+            assert!(std::time::Instant::now() < until, "{text}");
             std::thread::sleep(std::time::Duration::from_millis(10));
-        }
+        };
+        wait("no directory for the first pane", &|| first.shell_directory(false).is_some());
+        // A running program hides the directory from copy_path, which then
+        // prefers a report, but a new pane still starts there.
+        first.write_all(b"cd / && sleep 30\n").unwrap();
+        wait("sleep did not start", &|| first.shell_directory(false).is_none());
+        let dir = first.shell_directory(true).unwrap();
+        assert_eq!(dir.metadata().unwrap().ino(), std::fs::metadata("/").unwrap().ino());
     }
 
     #[test]

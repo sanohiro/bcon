@@ -25,7 +25,8 @@ fn inspect_override_without_starting_a_terminal() {
         .any(|s| s.starts_with("search ") && s.ends_with("[]")));
     assert!(String::from_utf8(result.stderr)
         .unwrap()
-        .contains("copy and paste"));
+        .contains("Note: paste has no key left"));
+    assert!(list.lines().any(|s| s.starts_with("paste ") && s.ends_with("[]")));
     assert!(run("--check-config").status.success());
 
     for invalid in ["copy = [", "copy = 42", "copy = 'ctrl+g,l'", "coppy = []"] {
@@ -56,7 +57,7 @@ fn inspect_override_without_starting_a_terminal() {
     assert!(!result.status.success());
     let stderr = String::from_utf8(result.stderr).unwrap();
     assert!(stderr.contains("BCON_CONFIG"));
-    assert!(!stderr.contains("copy and paste"));
+    assert!(!stderr.contains("paste has no key"));
 }
 
 #[test]

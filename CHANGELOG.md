@@ -9,20 +9,22 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
-- History keeps moving after a two-finger flick, slows down and stops on a whole row. Touching the pad, clicking or typing stops it. Set `mouse.kinetic_scroll = false` to turn it off.
+- History keeps moving after a two-finger flick, slows down and stops on a whole row. Touching the pad, clicking or typing stops it. Set `touchpad.kinetic_scroll = false` to turn it off.
 - Half-page scrolling with the keyboard shows the way to the new position. Set `terminal.smooth_scroll = false` to jump at once.
 - High-resolution wheels move the history by pixels.
 - `mouse.wheel_natural_scroll` reverses the wheel of mice.
 - [Settings for pointing devices](docs/configuration.md#mouse-and-touchpad-settings): acceleration, left-handed use, scrolling distance, button scrolling and middle button emulation in `[mouse]`, and click, tap and drag behavior in the new `[touchpad]` section. They apply as soon as you save the file.
 - `keyboard.numlock` turns Num Lock on or off at startup.
-- [Key tables](docs/configuration.md#key-tables) put actions behind a prefix, for repeated or single use. `keybinds.clear_defaults = true` unbinds the default shortcuts.
+- [Key tables](docs/configuration.md#key-tables) put actions behind a prefix, for repeated or single use. Nothing is reserved until you add a table.
+- Shortcuts accept `;`, `'`, `` ` ``, `,`, `.` and `/`.
 - Click in the command line of a shell with OSC 133 marks to move its cursor there. Set `mouse.click_to_move = false` to disable it.
 - Copy mode selects whole lines with `V` and finds a character in the line with `f`, `F`, `t` and `T`, repeated by `;` and `,`.
 - A thin bar at the right edge shows the position while viewing scrollback. Set `appearance.scrollbar = false` to hide it.
 - `appearance.inactive_pane_opacity` fades the panes without keyboard focus.
 - The optional `history_file` binding saves the scrollback to a file and inserts its path, to open it in a pager or an editor.
 - Optional bindings `equalize_splits` and `clear_history` give panes equal sizes and erase the scrollback of a pane.
-- `notifications.command_finish = "unfocused"` reports commands that ran for five seconds or more in another pane or tab, with their result and time. The shell must support OSC 133.
+- A notification reports commands that ran for five seconds or more in another pane, tab or console, with their result and time. The shell must support OSC 133. Set `notifications.command_finish = false` to turn it off.
+- `keybinds.preset` selects the `default`, `vim` or `emacs` shortcuts, or `none`. A generated file contains this line instead of every shortcut, so it follows later changes to the defaults.
 - `Ctrl+Shift+O` [labels the paths, links, hashes and numbers](docs/keybinds.md#copy-with-labels) on screen. Type a label to copy the text, with `Shift` to paste it too.
 - `Alt+1` to `Alt+9` switch to a tab by its number, and `Ctrl+Shift+Alt+T` names the tab. The Emacs preset leaves `Alt` with digits to applications. Set `keybinds.select_tab = []` to turn the keys off.
 - Rectangular selection: drag with `Ctrl+Alt` held, or press `Ctrl+V` in copy mode.
@@ -31,14 +33,22 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
-- Without a configured `font.size` or `appearance.scale`, text is larger on high-resolution displays: 24 px on 4K and 32 px on 5K. It stays at 16 px up to 1440p and follows the monitor when you switch displays. Set `font.size = 16` to keep the old size.
+Files from 1.x keep working. See [Upgrading from 1.x](docs/configuration.md#upgrading-from-1x) for settings with a new name and for lines that restore the old defaults.
+
+- New panes and tabs start in the directory of the shell, also while it runs a program. This applies when a regular user starts bcon. Set `terminal.inherit_cwd = false` for the home directory.
+- Closing a tab with several panes asks first. Press the key again to close it. Set `terminal.confirm_close_tab = false` to close at once.
+- The pointer hides while you type, until it moves. Set `mouse.hide_when_typing = false` to keep it visible.
+- `Ctrl+Shift+PageUp` and `Ctrl+Shift+PageDown` go to the previous and next shell prompt or mark. Without any in the history, the application receives the keys.
+- A shortcut you configure takes its key away from the action that had it by default. Previously both stayed and the first one in an internal order won.
+- The labels of `Ctrl+Shift+O` replace the numbered list of `copy_url`. A key set for `copy_url` opens them.
+- `tap_to_click`, `natural_scroll` and `disable_while_typing` moved from `[mouse]` to `[touchpad]`. The old place still works.
+- Without a configured `font.size`, text is larger on high-resolution displays: 24 px on 4K and 32 px on 5K. It stays at 16 px up to 1440p and follows the monitor when you switch displays. Set `font.size = 16` to keep the old size.
 - Underlines leave a gap around descenders such as g and y, so double and curly underlines no longer cross the letters. Japanese, Chinese and Korean text keeps a continuous line.
 - Icons from the Mono variants of Nerd Fonts use the blank cell after them and appear at the usual size. Automatic detection prefers the other variants.
 - Dim text is easier to read. It keeps two thirds of its contrast instead of half, similar to kitty and Alacritty.
 - The shades ░▒▓ are evenly spaced. On black, ░ was much too bright.
 - Rounded Powerline separators have sharper edges.
-
-- `mouse.natural_scroll` applies to touchpads only, as documented. If you relied on it for a mouse, also set `mouse.wheel_natural_scroll = true`.
+- `natural_scroll` applies to touchpads only, as documented. If you relied on it for a mouse, also set `mouse.wheel_natural_scroll = true`.
 - A short, quick three-finger flick switches tabs. Moving back before lifting cancels the switch.
 - Double and triple clicks allow 400 ms between presses, up from 300 ms, and small movements across cell borders.
 - Text being composed and its candidates appear in the same frame.

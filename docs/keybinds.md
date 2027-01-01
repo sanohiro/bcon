@@ -25,6 +25,8 @@ start a different configured shortcut.
 | Reset Terminal | `Ctrl+Shift+Escape` | same | same | Reset the active terminal and its modes |
 | Scroll Up | `Shift+PageUp` | `Ctrl+Shift+U` | `Alt+Shift+V` | Scroll back |
 | Scroll Down | `Shift+PageDown` | `Ctrl+Shift+D` | `Alt+Shift+N` | Scroll forward |
+| Previous Prompt | `Ctrl+Shift+PageUp` | same | same | Scroll to the previous shell prompt or [mark](configuration.md#mark-a-line-in-scrollback). The shell must support OSC 133 |
+| Next Prompt | `Ctrl+Shift+PageDown` | same | same | Scroll to the next prompt or mark |
 | Notifications | `Ctrl+Shift+N` | same | same | Toggle notification panel |
 | Mute | `Ctrl+Shift+M` | same | `Alt+Shift+M` | Toggle notification mute |
 | Split Right | `Ctrl+Shift+Enter` | same | same | Split pane horizontally |
@@ -35,11 +37,13 @@ start a different configured shortcut.
 | Pane Resize | `Ctrl+Shift+Alt+Arrow` | `Ctrl+Shift+Alt+H/J/K/L` | `Ctrl+Shift+Alt+Arrow` | Resize active pane |
 | Zoom Pane | `Ctrl+Shift+Z` | same | same | Toggle pane zoom |
 | New Tab | `Ctrl+Shift+T` | same | same | Open new tab |
-| Close Tab | `Ctrl+Shift+Q` | same | same | Close the active tab and return to the most recently used open tab |
+| Close Tab | `Ctrl+Shift+Q` | same | same | Close the active tab and return to the most recently used open tab. Press it twice to close several panes |
 | Next Tab | `Ctrl+PageDown` | same | same | Switch to next tab. Hold to stop at the last tab, press again to wrap |
 | Prev Tab | `Ctrl+PageUp` | same | same | Switch to previous tab. Hold to stop at the first tab, press again to wrap |
-| Select Tab 1-9 | `Alt+1` to `Alt+9` | same | | Switch to the tab with that number. If there is no such tab, the application receives the key. In `[keybinds]`, the first entry of `select_tab` selects tab 1, the second tab 2 and so on |
+| Select Tab 1-9 | `Alt+1` to `Alt+9` | same | | Switch to the tab with that number. Emacs uses these keys for numeric arguments. If there is no such tab, the application receives the key. In `[keybinds]`, the first entry of `select_tab` selects tab 1, the second tab 2 and so on |
 | Name Tab | `Ctrl+Shift+Alt+T` | same | same | Type a name and press `Enter`. `Ctrl+U` clears the line, an empty name restores the title, `Esc` cancels |
+
+Choose a column with `preset` in `[keybinds]`, and a key for [any other action](configuration.md#actions-without-a-default-key) there too. To operate bcon with single keys after a prefix, as in tmux, add a [key table](configuration.md#key-tables).
 
 ## Jump from a notification
 
@@ -143,13 +147,13 @@ select_left = []
 - Applications tracking pointer motion receive hover events over their own pane without taking keyboard focus. A drag stays with its starting pane through release.
 - Drag a tab to a second underlined slot to move it there. Release outside the tab bar or press `Esc` to cancel the move. The tab you pressed stays focused.
 - Set `mouse.hide_after_ms = 2000` to hide the pointer after two seconds without pointer input. A drag keeps it visible. Movement, a click or scrolling reveals it. The default is zero (disabled).
-- With `mouse.hide_when_typing = true`, printable keys hide the pointer. Navigation and Ctrl, Alt or Super shortcuts leave it visible. Moving, clicking or scrolling reveals it.
+- Printable keys hide the pointer. Navigation and Ctrl, Alt or Super shortcuts leave it visible. Moving, clicking or scrolling reveals it. Set `mouse.hide_when_typing = false` to keep it visible.
 - On the primary screen, drag to the top or bottom edge of the text area and pause to scroll through history. Move away from the edge to stop. Releasing the button copies the entire selection, including text outside the viewport.
 - Click in the command line of a shell to move its cursor there. The shell must mark its prompts through OSC 133 A and B, or take clicks itself as Fish 4.1 does (`click_events`). Set `mouse.click_to_move = false` to disable it.
 - `Ctrl+Left click` copies a detected URL without trailing punctuation or unmatched closing brackets. Explicit OSC 8 links are copied verbatim.
 - Hold `Shift` and drag with the left button to select text. `Shift+Middle click` pastes. Both work even when the application uses the mouse. Set `mouse.paste_on_middle_click = false` to disable middle-click paste even with Shift.
 - Hold `Ctrl+Alt` and drag to select a rectangle, for example one column of a table. Each row is copied as a line of its own. Add `Shift` when the application uses the mouse.
-- Slide two fingers vertically to move through bcon's history pixel by pixel. After a flick the history keeps moving, slows down and stops on a whole row. Touch the pad, click or type to stop it. Flick again to add speed. If you rest your fingers before lifting them, the nearest row is aligned instead. Selection, search and copy mode keep whole-row steps. Set `mouse.kinetic_scroll = false` to stop when you lift your fingers.
+- Slide two fingers vertically to move through bcon's history pixel by pixel. After a flick the history keeps moving, slows down and stops on a whole row. Touch the pad, click or type to stop it. Flick again to add speed. If you rest your fingers before lifting them, the nearest row is aligned instead. Selection, search and copy mode keep whole-row steps. Set `touchpad.kinetic_scroll = false` to stop when you lift your fingers.
 - High-resolution wheels move the history by pixels as well and complete the row when they rest.
 - Half-page scrolling with the keyboard shows the way to the new position in 150 ms. Set `terminal.smooth_scroll = false` to jump at once.
 - Applications that capture the mouse still receive discrete wheel events. Tilt the wheel or slide two fingers sideways to scroll horizontally. When a touchpad reports both axes at once, bcon ignores sideways motion no larger than the vertical motion.
@@ -173,6 +177,8 @@ Multiple keys can be assigned to a single action in config:
 copy = ["ctrl+shift+c", "ctrl+insert"]
 paste = ["ctrl+shift+v", "shift+insert"]
 ```
+
+Punctuation such as `[`, `,` or `/` names the key that types it without `Shift` in your layout. Letters and digits name the key at that position on a US keyboard.
 
 ## Copy Mode Keys (Vim-like)
 

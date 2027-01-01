@@ -1493,7 +1493,7 @@ impl Terminal {
         let uid = self.logged_in_uid()?;
         if let Some(session) = self.pty.session() { return Some(PaneUser::Shared(session.clone())); }
         self.pty.disable_handoff();
-        Some(PaneUser::Local(uid, if inherit { self.pty.shell_directory() } else { None }))
+        Some(PaneUser::Local(uid, if inherit { self.pty.shell_directory(true) } else { None }))
     }
 
     pub fn session_poll(&self) -> Option<libc::pollfd> { self.pty.session_poll() }
@@ -3796,7 +3796,7 @@ impl Terminal {
 
     pub fn copy_path(&mut self) -> bool {
         use std::os::fd::AsRawFd;
-        let local = self.pty.shell_directory().and_then(|dir| {
+        let local = self.pty.shell_directory(false).and_then(|dir| {
             std::fs::read_link(format!("/proc/self/fd/{}", dir.as_raw_fd())).ok()?
                 .into_os_string().into_string().ok()
         });
@@ -4162,14 +4162,16 @@ impl Terminal {
             .find(|range| range.contains(&click_byte)).map(|range| line_text[range].to_owned())
     }
 
-    pub fn visible_urls(&self) -> Vec<String> {
+    /// The links among the targets, each once
+    #[cfg(test)]
+    fn visible_urls(&self) -> Vec<String> {
         let mut seen = std::collections::HashSet::new();
-        self.visible_targets(false).into_iter().map(|target| target.text)
-            .filter(|url| seen.insert(url.clone())).collect()
+        self.visible_targets().into_iter().map(|target| target.text)
+            .filter(|text| text.contains(":/") && seen.insert(text.clone())).collect()
     }
 
-    /// Links on screen in display order. `hints` adds paths, hashes and numbers.
-    pub fn visible_targets(&self, hints: bool) -> Vec<crate::hints::Target> {
+    /// Links, paths, hashes and numbers on screen in display order
+    pub fn visible_targets(&self) -> Vec<crate::hints::Target> {
         let mut found = Vec::new();
         let mut text = String::new();
         // Byte offset, line and columns of each visible cell in `text`
@@ -4217,9 +4219,7 @@ impl Terminal {
             if visible { right = text.len(); }
             if line + 1 < limit && self.grid.line_wrapped(line) { continue; }
             let mut links = std::mem::take(&mut targets);
-            let mut ranges = Self::url_ranges(&text);
-            if hints { ranges = crate::hints::ranges(&text, ranges); }
-            for range in ranges {
+            for range in crate::hints::ranges(&text, Self::url_ranges(&text)) {
                 if range.start < right && range.end > left {
                     links.push((range.clone(), &text[range]));
                 }
@@ -8139,7 +8139,7 @@ mod review_regression_tests {
     #[test]
     fn hints_follow_wraps_wide_characters_and_links() {
         let mut t = term(12, 6, "日本 src/a/long.rs\r\n\x1b]8;;https://x.y/z\x1b\\link\x1b]8;;\x1b\\ 54321\r\n/a/b".as_bytes());
-        let targets = t.visible_targets(true);
+        let targets = t.visible_targets();
         let found: Vec<_> = targets.iter().map(|t| (t.text.as_str(), t.spans.as_slice())).collect();
         assert_eq!(found, [
             ("src/a/long.rs", &[(0, 5, 12), (1, 0, 6)][..]),
@@ -8148,7 +8148,7 @@ mod review_regression_tests {
         assert_eq!(t.visible_urls(), ["https://x.y/z"]);
         // The part above the view has no cells to mark.
         t.resize(12, 3);
-        let first = &t.visible_targets(true)[0];
+        let first = &t.visible_targets()[0];
         assert_eq!((first.text.as_str(), first.spans.as_slice()), ("src/a/long.rs", &[(0, 0, 6)][..]));
     }
 

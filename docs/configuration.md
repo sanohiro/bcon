@@ -29,7 +29,18 @@ The user and system files are separate, so you can create them in either order. 
 | `default` (optional) | Standard shortcuts (Ctrl+Shift+C to copy, Ctrl+Shift+V to paste) |
 | `vim` | Scroll with Ctrl+Shift+U/D |
 | `emacs` | Scroll with Alt+Shift+V/N |
-| `japanese` / `jp` | Enable Japanese input (requires [Fcitx5 setup](installation.md#japanese-input)) |
+| `none` | No shortcuts except the three [monitor keys](keybinds.md#monitor-shortcuts). Add your own, for example in a [key table](#key-tables) |
+| `japanese` / `jp` | Enable Japanese input (requires [Fcitx5 setup](installation.md#japanese-input)). Combine it with any of the others |
+
+The file stores the choice of shortcuts as one line. Change it there at any time and list only the shortcuts that differ:
+
+```toml
+[keybinds]
+preset = "vim"               # "default", "vim", "emacs" or "none"
+search = "f9"
+```
+
+A key you set leaves the action that had it, so no second line is needed to free it. `bcon --check-config` names actions that lost their only key this way.
 
 ## Try a different configuration
 
@@ -54,17 +65,46 @@ Both commands read the settings for the current invocation without opening a con
 
 Invalid TOML, type errors, unknown fields, unsupported key names and invalid display rotation or resolution formats cause a nonzero exit. The check does not probe connected monitors. Duplicate shortcuts and conflicts with VT switching (`Ctrl+Alt+F1` through `F12`, including Shift) produce warnings on stderr and allow the configuration to load. Some shortcuts apply only in certain modes.
 
-bcon compares its own bindings at startup, on reload and in both commands. It recognizes aliases and modifier order. It does not read Emacs, Vim or tmux settings. The Vim and Emacs presets configure bcon itself.
+bcon compares its own bindings at startup, on reload and in both commands, and warns about a key that your file sets twice. It recognizes aliases and modifier order. It does not read Emacs, Vim or tmux settings. The Vim and Emacs presets configure bcon itself.
 
 When a watched file changes, a brief notice reports success, warnings or failure. On error bcon keeps the previous settings. Run `bcon --check-config` with the same configuration for details. Shortcuts update immediately on a successful reload. Display profile changes require a restart.
 
+## Upgrading from 1.x
+
+Existing files keep working. `bcon --check-config` lists the settings that have a new name:
+
+| 1.x | 2.0 |
+|---|---|
+| `tap_to_click`, `natural_scroll`, `disable_while_typing` in `[mouse]` | The same names in `[touchpad]` |
+| `copy_url` in `[keybinds]` | `hints`. Its [labels](keybinds.md#copy-with-labels) include links |
+| `scale` in `[appearance]` | `size` in `[font]` |
+
+`--init-config` of 1.x wrote every shortcut into the file, so later changes to the defaults do not reach it. To follow them, replace the lines under `[keybinds]` that you never changed with one line, for example `preset = "default"`. Emacs users should write `preset = "emacs"`, which also leaves `Alt` with digits to applications.
+
+These defaults changed. Each line restores the behavior of 1.x:
+
+```toml
+[terminal]
+inherit_cwd = false          # New panes and tabs start in the home directory
+confirm_close_tab = false    # Close a tab with several panes at once
+
+[mouse]
+hide_when_typing = false
+
+[notifications]
+command_finish = false
+
+[keybinds]
+previous_prompt = []
+next_prompt = []
+select_tab = []
+```
+
 ## Copy recent or historical command output
 
-Set `copy_last_output = "ctrl+shift+alt+o"` under `[keybinds]` to try it. All presets leave this action unbound. Check the chosen combination with `bcon --check-config`.
+Set `copy_last_output = "ctrl+shift+alt+o"` under `[keybinds]` to use it. No preset binds this action. Check the chosen combination with `bcon --check-config`.
 
-Set `copy_url = "ctrl+shift+g"` under `[keybinds]` to list visible links in the focused pane. This action is unbound by default. Press 1–9 to copy, Left, Right or the scroll wheel to change pages, or Esc to cancel. An OSC 8 target takes precedence over its displayed label. No external application is launched. Plain text links support HTTP, HTTPS, FTP, FTPS, SFTP and file schemes in any letter case. Copying preserves the original spelling.
-
-Under `[mouse]`, `word_delimiters` adds characters to the default whitespace boundaries used for double-click selection. Paths stay intact by default. With `select_quoted = true`, double-click inside matching single or double quotes to select the contents, including spaces and visible soft wraps. With `hide_when_typing = true`, pressing a printable key (including Shift) hides the pointer unless dragging or holding Ctrl, Alt or Super. Movement, clicks and scrolling restore it.
+Under `[mouse]`, `word_delimiters` adds characters to the default whitespace boundaries used for double-click selection. Paths stay intact by default. With `select_quoted = true`, double-click inside matching single or double quotes to select the contents, including spaces and visible soft wraps. Pressing a printable key (including Shift) hides the pointer unless dragging or holding Ctrl, Alt or Super. Movement, clicks and scrolling restore it. Set `hide_when_typing = false` to keep it visible.
 
 Clicks on scrollback stay local. When part of the live screen is visible, mouse reports on those rows use the application’s coordinates. Wheel and trackpad scrolling stay local until you return to the bottom.
 
@@ -80,7 +120,7 @@ Run this command on the primary screen to mark the current line. Use it before p
 printf '\033]1337;SetMark\007'
 ```
 
-Once the line enters scrollback, use `previous_prompt` and `next_prompt` to visit both marks and OSC 133 prompts. Both actions are unbound by default. Marks leave the command output copy range unchanged and expire with their rows.
+Once the line enters scrollback, `Ctrl+Shift+PageUp` and `Ctrl+Shift+PageDown` (`previous_prompt` and `next_prompt`) visit both marks and OSC 133 prompts. Without any in the history, the application receives the keys. Marks leave the command output copy range unchanged and expire with their rows.
 
 ## Paste and scroll behavior
 
@@ -100,10 +140,13 @@ paste_on_middle_click = false
 - `scroll_on_input` defaults to `true`. Disable it to read scrollback while typing or pasting. Input still reaches the application. Applications can suspend input following with `CSI ? 1011 l` and restore the configured behavior with `CSI ? 1011 h`. Output preserves the view by default. Use `CSI ? 1010 l` to follow screen edits and `CSI ? 1010 h` to restore the default. Search, copy mode and active selections suppress output following.
 - `paste_on_middle_click` defaults to `true`. Disabling it preserves mouse reporting to applications.
 
-These actions are unbound in every preset. Set the desired actions in `[keybinds]` and check for conflicts with `bcon --check-config`.
+## Actions without a default key
+
+No preset binds these actions. They are mainly building blocks for [key tables](#key-tables). You can also give them a key in `[keybinds]`.
 
 | Example | Action |
 |---|---|
+| `copy_last_output = "ctrl+shift+alt+o"` | [Copy the output of the last command](#copy-recent-or-historical-command-output). |
 | `copy_path = "ctrl+shift+b"` | Copy the shell working directory. When unavailable, use the OSC 7 (file URL, kitty-shell-cwd URL or literal absolute path), OSC 9;9 or OSC 1337 CurrentDir report. Applications supply these reports, so bcon never uses them to launch a shell. |
 | `paste_single_line = "ctrl+shift+e"` | Collapse consecutive line breaks and tabs to one space, dropping leading and trailing breaks or tabs and other control characters. |
 | `toggle_last_tab = "ctrl+shift+a"` | Switch back and forth between two tabs. Closing the previous tab clears the target. |
@@ -114,6 +157,7 @@ These actions are unbound in every preset. Set the desired actions in `[keybinds
 | `equalize_splits = "ctrl+alt+e"` | Give the panes that share a row or a column the same size. Does nothing while zoomed or when a pane would become smaller than one cell. |
 | `clear_history = "ctrl+alt+k"` | Erase the scrollback of the focused pane. The screen stays. Does nothing while a full-screen application runs. |
 | `history_file = "ctrl+alt+f"` | Save the scrollback and the screen of the focused pane as plain text in `/tmp`, readable only by you, and insert the path. Type `less ` or `vim `, press the key, then Enter. In Vim it also works after `:e `. |
+| `swap_left`, `swap_right`, `swap_up`, `swap_down` | Swap panes without the arrow that `swap_pane` waits for. |
 | `detach_pane = "ctrl+alt+t"` | Move the focused pane of a split into a new tab immediately to the right. The running process and scrollback follow the pane. |
 | `join_tab_right = "ctrl+alt+h"` | Move the sole pane of the current tab to the right of the focused pane in the tab immediately to the left. |
 | `join_tab_down = ["ctrl+alt+j"]` | Join the same way, placing the pane below the destination. Both joins require room for the split. In service mode all involved panes must have the same known login UID. |
@@ -130,6 +174,7 @@ pane_right = "l"
 resize_left = "shift+h"
 resize_right = "shift+l"
 equalize_splits = "e"
+zoom_pane = "z"
 
 [key_tables.tabs]
 enter = "ctrl+a"
@@ -140,11 +185,36 @@ select_tab = ["1", "2", "3"]
 ```
 
 - A table accepts every action of `[keybinds]` except `display_next`, `display_restore` and `display_safe`, which always work.
-- While a table is active, its keys replace those in `[keybinds]` and no key reaches the application. There is no time limit. A bar at the bottom lists the keys.
-- `Esc` leaves the table. The prefix leaves it too and goes to the application, so press it twice to send it. Search, copy mode, labels and the notification panel also end the table.
+- While a table is active, its keys replace those in `[keybinds]` and no key reaches the application. There is no time limit. A bar at the bottom lists the keys in the order of the file.
+- `Esc` leaves the table. The prefix leaves it too and goes to the application, so press it twice to send it. The prefix of another table switches to that one. Search, copy mode, labels and the notification panel also end the table.
 - With `once = true` any other key also leaves the table.
 
-`clear_defaults = true` in `[keybinds]` unbinds every action that the same file does not set, except the three display actions. Use it to keep only a prefix for bcon. Add the shortcuts you still want, such as `paste`.
+To keep only a prefix for bcon, as in tmux or screen, start without shortcuts and add the few you still want:
+
+```toml
+[keybinds]
+preset = "none"
+copy = "ctrl+shift+c"
+paste = "ctrl+shift+v"
+
+[key_tables.bcon]
+enter = "ctrl+b"
+once = true
+split_right = "shift+5"      # %
+split_down = "shift+'"       # "
+pane_left = "left"
+pane_right = "right"
+pane_up = "up"
+pane_down = "down"
+new_tab = "c"
+next_tab = "n"
+prev_tab = "p"
+select_tab = ["1", "2", "3", "4", "5", "6", "7", "8", "9"]
+rename_tab = ","
+zoom_pane = "z"
+close_pane = "x"
+copy_mode = "["
+```
 
 ## Keyboard layout
 
@@ -177,21 +247,16 @@ size = 16.0                          # Font size in px (default: chosen from the
 render_mode = "grayscale"           # Default. Use "lcd" for subpixel rendering.
 
 [keybinds]
-# Optional OSC 133 prompt and SetMark navigation, unbound by default
-previous_prompt = "ctrl+shift+pageup"
-next_prompt = "ctrl+shift+pagedown"
-# copy_last_output = "ctrl+shift+alt+o"
-# copy_url = "ctrl+shift+g"
+preset = "default"                  # "default", "vim", "emacs" or "none"
+# Add only what differs from the preset
 copy = ["ctrl+shift+c", "ctrl+insert"]
 paste = ["ctrl+shift+v", "shift+insert"]
-screenshot = ["printscreen", "ctrl+shift+s"]
-select_left = ["shift+left"]     # also select_right/up/down/home/end
 
 [terminal]
 scrollback_lines = 10000
 smooth_scroll = true         # Animate half-page scrolling through history
-# inherit_cwd = true         # Rootless splits and tabs follow the foreground login shell
-# confirm_close_tab = true   # Repeat within four seconds to close multiple panes, Esc cancels
+inherit_cwd = true           # New panes and tabs start in the directory of the shell (not in the service)
+confirm_close_tab = true     # Repeat the key within four seconds to close several panes, Esc cancels
 # ime = true                 # Enable Japanese input
 
 [keyboard]
@@ -204,13 +269,17 @@ xkb_options = "ctrl:nocaps"  # XKB options (Caps Lock as Ctrl)
 [mouse]
 word_delimiters = ""
 select_quoted = false
-hide_when_typing = false
+hide_when_typing = true      # Until the pointer moves again
 hide_after_ms = 0           # Idle pointer timeout in ms. Zero disables it.
 speed = 1.0                  # Cursor speed multiplier (default: 1.0)
                              # Auto-scaled by resolution (e.g. 2.0x on 4K)
-natural_scroll = false       # Reverse two-finger scrolling on touchpads
 wheel_natural_scroll = false # Reverse the wheel of mice
-kinetic_scroll = true        # Coast through history after a touchpad flick
+
+[touchpad]
+tap_to_click = true
+natural_scroll = false       # Reverse two-finger scrolling
+kinetic_scroll = true        # Coast through history after a flick
+disable_while_typing = true
 # See "Mouse and touchpad settings" for acceleration, left-handed use and scrolling
 
 [display]
@@ -225,7 +294,7 @@ device = "auto"              # "auto" probes each GPU and selects one with a con
 
 [notifications]
 enabled = true               # Enable OSC 9/99/777 notifications (default: true)
-command_finish = "never"     # Report finished commands: "never", "unfocused" (other panes, tabs and consoles) or "always"
+command_finish = true        # Report commands that finish in another pane, tab or console
 command_finish_after = 5     # Only commands that ran for at least this many seconds
 
 [paths]
@@ -237,7 +306,7 @@ scrollbar = true             # Show the position at the right edge while viewing
 inactive_pane_opacity = 1.0  # Below 1.0, fade the panes without keyboard focus (0.1 to 1.0)
 ```
 
-`command_finish` needs a shell that reports commands through OSC 133. Fish 4 does so by itself, other shells through their shell integration scripts.
+`command_finish`, the prompt keys and clicks in the command line need a shell that reports its prompts and commands through OSC 133. Fish 4 does so by itself, other shells through their shell integration scripts.
 
 Unprivileged sessions can set `paths.clipboard_file` to a private file owned by the user.
 
@@ -365,6 +434,28 @@ The default monospace font (DejaVu Sans Mono) does **not** support ligatures. To
 main = "JetBrains Mono"    # or "Fira Code"
 ```
 
+## Less common settings
+
+| Setting | Values |
+|---|---|
+| `cursor_opacity` in `[appearance]` | Strength of the block cursor, `0.0` to `1.0`. Default `0.5` |
+| `bell` in `[terminal]` | `"visual"` (default) flashes the edges of the screen, `"none"` ignores the bell |
+| `term_env` in `[terminal]` | `TERM` for programs. Default `"xterm-256color"` |
+| `xkb_model`, `xkb_variant` in `[keyboard]` | XKB names, for example `xkb_variant = "dvorak"` |
+
+These settings in `[font]` adjust subpixel rendering and need `render_mode = "lcd"`:
+
+| Setting | Values |
+|---|---|
+| `lcd_subpixel` | Order of the panel: `"rgb"` (default), `"bgr"`, `"vrgb"`, `"vbgr"` or `"auto"` |
+| `lcd_filter` | `"default"` balances sharpness and color fringes, `"light"` is sharper. Also `"legacy"`, `"none"` and `"custom"` |
+| `lcd_weights` | Five weights from 0 to 255 for `"custom"`, for example `[16, 64, 96, 64, 16]` |
+| `lcd_hinting` | `"light"` (default), `"normal"` or `"none"` |
+| `lcd_subpixel_positioning` | `true` (default) places glyphs in steps of a third of a pixel |
+| `lcd_gamma`, `lcd_contrast` | Both default to `1.15`. Higher values make text thinner or crisper |
+| `lcd_stem_darkening` | Thicker thin strokes, `0.0` (default) to about `0.15` |
+| `lcd_fringe_reduction` | Less color at the edges, `0.1` by default |
+
 ## Bold and italic text
 
 bcon looks up matching bold, italic and bold italic faces for the main
@@ -393,6 +484,7 @@ middle_emulation = true      # Left and right together act as the middle button
 scroll_factor = 1.5          # Scrolling distance, 0.1 to 10.0
 
 [touchpad]
+natural_scroll = true
 accel_speed = 0.3
 scroll_factor = 0.7
 click_method = "clickfinger" # Press with two fingers for a right click, three for a middle click
@@ -408,12 +500,15 @@ disabled_on_external_mouse = true
 | `scroll_method` | both | `"none"`, `"two_finger"`, `"edge"`, `"on_button_down"`, as far as the device supports it |
 | `scroll_button` | `[mouse]` | `"left"`, `"right"`, `"middle"`, `"side"`, `"extra"`. Hold it and move to scroll with `"on_button_down"` |
 | `scroll_button_lock` | `[mouse]` | `true`: press once to start scrolling and again to stop |
+| `wheel_natural_scroll` | `[mouse]` | `true` reverses the wheel |
+| `tap_to_click`, `kinetic_scroll`, `disable_while_typing` | `[touchpad]` | `true` (default), `false` |
+| `natural_scroll` | `[touchpad]` | `true` reverses two-finger scrolling |
 | `click_method` | `[touchpad]` | `"button_areas"`, `"clickfinger"` |
 | `tap_button_map` | `[touchpad]` | `"left_right_middle"`, `"left_middle_right"` for taps with one, two and three fingers |
 | `tap_and_drag`, `drag_lock` | `[touchpad]` | `true`, `false` |
 | `disabled_on_external_mouse` | `[touchpad]` | `true`, `false` (default) |
 
-`tap_to_click`, `natural_scroll` and `disable_while_typing` stay in `[mouse]` and apply to touchpads. `speed` in `[mouse]` multiplies the motion of every device after acceleration.
+There are two ways to change the speed of the pointer. `accel_speed` selects the acceleration curve of libinput for one kind of device and suits most needs. `speed` in `[mouse]` multiplies the motion of every device afterwards, also beyond the range of `accel_speed`.
 
 ## Font Size
 
@@ -433,6 +528,6 @@ The size changes with the monitor when you switch displays. To use one fixed siz
 size = 20.0
 ```
 
-Setting `scale` in `[appearance]` also turns off the automatic size. It multiplies `size`, or 16 px if `size` is not set. Restart bcon after changing either setting.
+Restart bcon after changing it.
 
 You can also adjust at runtime with `Ctrl+Plus` / `Ctrl+Minus` (`Ctrl+0` to reset).

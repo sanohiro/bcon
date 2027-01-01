@@ -814,6 +814,7 @@ CONFIG INITIALIZATION:
       default      Standard shortcuts (Ctrl+Shift+C/V for copy and paste)
       vim          Scroll with Ctrl+Shift+U/D
       emacs        Scroll with Alt+Shift+V/N
+      none         No shortcuts except those for monitors
       japanese     Enable Japanese input with Fcitx5 (alias: jp)
 
 EXAMPLES:
@@ -946,7 +947,7 @@ fn configure_terminal(term: &mut terminal::Terminal, cfg: &config::Config, cell_
     term.refresh_indexed_images();
     term.grid.scroll_on_input = cfg.terminal.scroll_on_input;
     term.set_notifications_enabled(cfg.notifications.enabled);
-    term.grid.report_commands = (cfg.notifications.command_finish != config::CommandFinish::Never)
+    term.grid.report_commands = cfg.notifications.command_finish
         .then(|| Duration::from_secs(cfg.notifications.command_finish_after));
     term.allow_kitty_remote = cfg.security.allow_kitty_remote;
     term.allow_clipboard_read = cfg.security.allow_clipboard_read;
@@ -995,7 +996,7 @@ macro_rules! bindings {
                     swap_left, swap_right, swap_up, swap_down,
                     display_next: _, display_restore: _, display_safe: _,
                 } = keys;
-                let mut result = Self {
+                Self {
                     $($action: ParsedKeybinds::parse($action),)*
                     swap: [
                         (Left, ParsedKeybinds::parse(swap_left)),
@@ -1003,27 +1004,14 @@ macro_rules! bindings {
                         (Up, ParsedKeybinds::parse(swap_up)),
                         (Down, ParsedKeybinds::parse(swap_down)),
                     ],
-                };
-                // The default keys of these actions used to be free. Leave
-                // them to any action that a configuration gave them to. An
-                // empty binding matches nothing and keeps the tab numbers.
-                let mut taken: Vec<_> = result.swap.iter().flat_map(|(_, keys)| keys.bindings.clone()).collect();
-                $(if !matches!(stringify!($action), "select_tab" | "rename_tab" | "hints") {
-                    taken.extend(result.$action.bindings.iter().cloned());
-                })*
-                for keys in [&mut result.select_tab, &mut result.rename_tab, &mut result.hints] {
-                    for key in &mut keys.bindings {
-                        if taken.iter().any(|other| other.same_keys(key)) { *key = Default::default(); }
-                    }
                 }
-                result
             }
         }
     };
 }
 
 bindings! {
-    copy, copy_last_output, copy_url, copy_path, hints, paste, paste_single_line, screenshot, search,
+    copy, copy_last_output, copy_path, hints, paste, paste_single_line, screenshot, search,
     copy_mode, font_increase, font_decrease, font_reset, previous_prompt,
     next_prompt, scroll_up, scroll_down, select_left, select_right,
     select_up, select_down, select_home, select_end, reset_terminal,
@@ -1039,24 +1027,56 @@ struct KeyTable {
     enter: config::ParsedKeybinds,
     once: bool,
     keys: Bindings,
-    /// Shown while the table is active
-    status: String,
+    /// Shown while the table is active, in the order of the file
+    help: Vec<String>,
 }
 
 impl KeyTable {
     fn load(cfg: &config::Config) -> Vec<Self> {
         cfg.key_tables.iter().filter_map(|(name, table)| {
             let keys = table.keybinds().ok()?;
-            let mut status = format!("[{name}] Esc:exit");
-            for (action, keys) in keys.entries() {
-                if let Some(key) = keys.first() { status += &format!("  {key}:{}", action.replace('_', " ")); }
-            }
+            let entries = keys.entries();
+            let help = table.actions().filter_map(|action| {
+                let keys: Vec<_> = entries[action].iter().map(String::as_str).filter(|key| !key.is_empty()).collect();
+                (!keys.is_empty()).then(|| format!("{}:{}", keys.join("/"), action.replace('_', " ")))
+            });
             Some(Self {
                 enter: config::ParsedKeybinds::parse(&table.enter),
-                once: table.once, keys: Bindings::new(&keys), status,
+                once: table.once, keys: Bindings::new(&keys),
+                help: std::iter::once(format!("[{name}] Esc:exit")).chain(help).collect(),
             })
         }).collect()
     }
+}
+
+/// Arrange the help of a key table: on one line if it fits, otherwise in columns.
+fn help_lines(help: &[String], cols: usize, max_lines: usize) -> Vec<String> {
+    use unicode_width::UnicodeWidthStr;
+    let line = help.join("  ");
+    if line.width() <= cols { return vec![line]; }
+    let width = help.iter().map(|entry| entry.width()).max().unwrap_or(0) + 2;
+    let mut lines: Vec<String> = help.chunks(((cols + 2) / width).max(1)).map(|entries| {
+        let mut line = String::new();
+        for entry in entries {
+            line += entry;
+            line.extend(std::iter::repeat_n(' ', width - entry.width()));
+        }
+        truncate_to_width(line.trim_end(), cols)
+    }).collect();
+    if lines.len() > max_lines.max(1) {
+        lines.truncate(max_lines.max(1));
+        if let Some(last) = lines.last_mut() { *last = truncate_to_width(&format!("{last}  …"), cols); }
+    }
+    lines
+}
+
+#[test]
+fn key_table_help_wraps_into_columns() {
+    let help: Vec<String> = ["[panes] Esc:exit", "h/left:pane left", "日:new tab", "x:close tab"].map(Into::into).into();
+    assert_eq!(help_lines(&help, 80, 9), ["[panes] Esc:exit  h/left:pane left  日:new tab  x:close tab"]);
+    assert_eq!(help_lines(&help, 40, 9), ["[panes] Esc:exit  h/left:pane left", "日:new tab        x:close tab"]);
+    assert_eq!(help_lines(&help, 12, 2), ["[panes] Esc…", "h/left:pane…"]);
+    assert_eq!(help_lines(&help, 30, 2), ["[panes] Esc:exit", "h/left:pane left  …"]);
 }
 
 impl Bindings {
@@ -1083,31 +1103,6 @@ impl Bindings {
             }).flatten())
             .map(|(direction, _)| *direction)
     }
-}
-
-#[test]
-fn new_default_keys_yield_to_configured_actions() {
-    let press = |keycode, keysym, (ctrl, shift, alt)| input::evdev::RawKeyEvent {
-        alternate: None, keypad: None, num_lock: false, mods_super: false,
-        repeat_chord_changed: false, keycode, action: input::KeyAction::Press, time_usec: 0,
-        keysym, xkb_state: 0, utf8: "".into(), is_press: true,
-        mods_ctrl: ctrl, mods_shift: shift, mods_alt: alt,
-    };
-    use xkbcommon::xkb::keysyms;
-    let alt = |n: u32| press(1 + n, keysyms::KEY_0 + n, (false, false, true));
-    let hint = press(24, keysyms::KEY_O, (true, true, false));
-    let name = press(20, keysyms::KEY_T, (true, true, true));
-    let mut keys = config::KeybindConfig::default();
-    let defaults = Bindings::new(&keys);
-    assert_eq!(alt(2).binding_index(&defaults.select_tab), Some(1));
-    assert!(hint.matches_binding(&defaults.hints) && name.matches_binding(&defaults.rename_tab));
-    keys.next_tab = vec!["Alt+2".into()];
-    keys.copy_last_output = vec!["shift+ctrl+o".into()];
-    keys.search = vec!["ctrl+shift+alt+t".into()];
-    let bindings = Bindings::new(&keys);
-    assert!(alt(2).matches_binding(&bindings.next_tab) && !alt(2).matches_binding(&bindings.select_tab));
-    assert_eq!(alt(3).binding_index(&bindings.select_tab), Some(2));
-    assert!(!hint.matches_binding(&bindings.hints) && !name.matches_binding(&bindings.rename_tab));
 }
 
 #[test]
@@ -1168,7 +1163,6 @@ fn rebuilding_bindings_replaces_overrides_and_clears_unbound_actions() {
     ] {
         assert!(Bindings::new(&keys).copy_last_output.bindings.is_empty());
         let defaults = Bindings::new(&keys);
-        assert!(defaults.copy_url.bindings.is_empty());
         assert!(defaults.copy_path.bindings.is_empty());
         assert!(defaults.paste_single_line.bindings.is_empty());
         assert!(defaults.toggle_last_tab.bindings.is_empty());
@@ -1503,13 +1497,10 @@ fn redraw_for_focus_change(tab: &mut pane::tab::Tab) {
     }
 }
 
-/// Takes the keyboard until a link is chosen: from a numbered list, or by
-/// the labels on screen.
-struct LinkPicker {
+/// Takes the keyboard until a label on screen is typed
+struct HintPicker {
     owner: pane::PaneId,
-    urls: Vec<String>,
-    offset: usize,
-    hints: Option<hints::Hints>,
+    hints: hints::Hints,
 }
 
 /// Direction for a configurable text-selection keybind.
@@ -2758,7 +2749,7 @@ Install seatd/logind or run as root (or set BCON_BACKEND=vt when root). Error: {
     let mut idle_hidden = false;
     let mut last_pointer_activity = Instant::now();
     let mut pointer_present = false;
-    let mut url_menu: Option<LinkPicker> = None;
+    let mut url_menu: Option<HintPicker> = None;
     // Notification panel state
     let mut notification_panel_open = false;
     let mut notification_panel_scroll: usize = 0;
@@ -3922,17 +3913,6 @@ Install seatd/logind or run as root (or set BCON_BACKEND=vt when root). Error: {
         // Use the same post-modeset bounds for overlay drawing and input.
         let tab_bar_y = screen_h as f32 - (cell_h + 6.0);
         let content_bottom = if tab_bar_visible { tab_bar_y.max(0.0) } else { screen_h as f32 };
-        let url_page = ((content_bottom / cell_h) as usize).saturating_sub(1).clamp(1, 9);
-        if let Some(LinkPicker { offset, .. }) = &mut url_menu {
-            // Keep the previously first link visible after a display change.
-            *offset -= *offset % url_page;
-        }
-        let turn_page = |offset: &mut usize, len: usize, steps: isize| {
-            let mut page = *offset / url_page;
-            let changed = move_in_list(&mut page, len.div_ceil(url_page), steps);
-            *offset = page * url_page;
-            changed
-        };
         let panel_header = cell_h + 16.0;
         let panel_footer = cell_h + 8.0;
         let panel_item = cell_h * 2.0 + 4.0;
@@ -4391,10 +4371,10 @@ Install seatd/logind or run as root (or set BCON_BACKEND=vt when root). Error: {
                             if let Some(cursor) = &hw_cursor { cursor.hide(); } else { needs_redraw = true; }
                         }
                     }
-                    if let Some(LinkPicker { owner, urls, offset, hints }) = &mut url_menu {
+                    if let Some(HintPicker { owner, hints }) = &mut url_menu {
                         if *owner != current_active_pid {
                             url_menu = None;
-                        } else if let Some(hints) = hints {
+                        } else {
                             if input::is_modifier_keysym(raw.keysym) || raw.action == input::KeyAction::Repeat {
                                 continue;
                             }
@@ -4408,24 +4388,6 @@ Install seatd/logind or run as root (or set BCON_BACKEND=vt when root). Error: {
                                 hints.erase();
                             } else if letter.is_none() {
                                 url_menu = None;
-                            }
-                            continue;
-                        } else {
-                            if input::is_modifier_keysym(raw.keysym) || raw.action == input::KeyAction::Repeat {
-                                continue;
-                            }
-                            use xkbcommon::xkb::keysyms as key;
-                            match raw.keysym {
-                                key::KEY_Right | key::KEY_Page_Down => needs_redraw |= turn_page(offset, urls.len(), 1),
-                                key::KEY_Left | key::KEY_Page_Up => needs_redraw |= turn_page(offset, urls.len(), -1),
-                                key => {
-                                    let n = key.wrapping_sub(key::KEY_1) as usize;
-                                    if n < url_page {
-                                        if let Some(url) = urls.get(*offset + n) { term.copy_url_to_clipboard(url); }
-                                    }
-                                    url_menu = None;
-                                    needs_redraw = true;
-                                }
                             }
                             continue;
                         }
@@ -4443,6 +4405,13 @@ Install seatd/logind or run as root (or set BCON_BACKEND=vt when root). Error: {
                         } else {
                             // A second prefix leaves the table and goes to the application.
                             let prefix = raw.matches_binding(&table.enter);
+                            let other = key_tables.iter().position(|table| raw.matches_binding(&table.enter));
+                            if let Some(index) = other.filter(|_| raw.action == input::KeyAction::Press && !escape && !prefix) {
+                                evdev_kb.cancel_repeat();
+                                key_mode = Some((index, false));
+                                needs_redraw = true;
+                                continue;
+                            }
                             if raw.action != Repeat && (escape || prefix || table.once) {
                                 key_mode = None;
                                 needs_redraw = true;
@@ -4563,8 +4532,9 @@ Install seatd/logind or run as root (or set BCON_BACKEND=vt when root). Error: {
                         // Fall through to normal key handling
                     }
 
+                    // Without a prompt or mark to go to, the application gets the key.
                     let previous = raw.matches_binding(&bindings.previous_prompt);
-                    if previous || raw.matches_binding(&bindings.next_prompt) {
+                    if (previous || raw.matches_binding(&bindings.next_prompt)) && term.grid.has_prompt_history() {
                         let offset = term.grid.prompt_offset(term.scroll_offset, previous);
                         if offset != term.scroll_offset {
                             term.move_view(offset);
@@ -4606,17 +4576,6 @@ Install seatd/logind or run as root (or set BCON_BACKEND=vt when root). Error: {
                         continue;
                     }
 
-                    if raw.matches_binding(&bindings.copy_url) {
-                        if raw.action == input::KeyAction::Repeat { continue; }
-                        let urls = term.visible_urls();
-                        if !urls.is_empty() {
-                            pointer.cancel(term);
-                            evdev_kb.cancel_gesture();
-                            url_menu = Some(LinkPicker { owner: current_active_pid, urls, offset: 0, hints: None });
-                            needs_redraw = true;
-                        }
-                        continue;
-                    }
                     if raw.matches_binding(&bindings.copy_path) {
                         if raw.action == input::KeyAction::Press && !term.copy_path() {
                             term.grid.bell_triggered = true;
@@ -5169,16 +5128,12 @@ Install seatd/logind or run as root (or set BCON_BACKEND=vt when root). Error: {
                         continue 'main_loop;
                     }
 
-                    // Last of the shortcuts: its key used to be free, so a configuration
-                    // may have given it to another action.
                     if raw.matches_binding(&bindings.hints) {
                         if raw.action == input::KeyAction::Repeat { continue; }
-                        if let Some(hints) = hints::Hints::new(term.visible_targets(true)) {
+                        if let Some(hints) = hints::Hints::new(term.visible_targets()) {
                             pointer.cancel(term);
                             evdev_kb.cancel_gesture();
-                            url_menu = Some(LinkPicker {
-                                owner: current_active_pid, urls: Vec::new(), offset: 0, hints: Some(hints),
-                            });
+                            url_menu = Some(HintPicker { owner: current_active_pid, hints });
                             needs_redraw = true;
                         }
                         continue;
@@ -5348,18 +5303,11 @@ Install seatd/logind or run as root (or set BCON_BACKEND=vt when root). Error: {
                     Default::default()
                 };
                 // Keep motion, wheel reports and gestures out of the application
-                // while the URL picker owns input. A click still dismisses it.
-                if let Some(LinkPicker { urls, offset, .. }) = &mut url_menu {
-                    match mouse {
-                        input::MouseEvent::ButtonPress { .. } => {
-                            url_menu = None;
-                            needs_redraw = true;
-                        }
-                        input::MouseEvent::Scroll { axis: input::ScrollAxis::Vertical, notches, stream, .. } => {
-                            let steps = pointer.wheel(WheelTarget::UrlMenu, *stream).menu_steps(*notches);
-                            needs_redraw |= turn_page(offset, urls.len(), steps as isize);
-                        }
-                        _ => {}
+                // while the labels own input. A click still dismisses them.
+                if url_menu.is_some() {
+                    if matches!(mouse, input::MouseEvent::ButtonPress { .. }) {
+                        url_menu = None;
+                        needs_redraw = true;
                     }
                     continue;
                 }
@@ -5686,7 +5634,7 @@ Install seatd/logind or run as root (or set BCON_BACKEND=vt when root). Error: {
                             if *lines == 0.0 {
                                 if *finger {
                                     let clipped = history_slide.as_ref().map_or(0.0, |s| s.clipped);
-                                    let (speed, rest) = release.filter(|_| cfg.mouse.kinetic_scroll).unwrap_or_default();
+                                    let (speed, rest) = release.filter(|_| cfg.touchpad.kinetic_scroll).unwrap_or_default();
                                     // The fingers last moved one report ago. Cover that time too, so
                                     // that no frame stands still, but do not jump after a longer rest.
                                     let rest = rest.min(Duration::from_millis(16));
@@ -5919,12 +5867,7 @@ Install seatd/logind or run as root (or set BCON_BACKEND=vt when root). Error: {
             let term = &mut pane.terminal;
             needs_redraw |= term.advance_search();
             for done in std::mem::take(&mut term.grid.shell.finished) {
-                let wanted = match cfg.notifications.command_finish {
-                    config::CommandFinish::Never => false,
-                    config::CommandFinish::Unfocused => focused_pane != Some(pane.id),
-                    config::CommandFinish::Always => true,
-                };
-                if wanted { term.notify_command(done); }
+                if focused_pane != Some(pane.id) { term.notify_command(done); }
             }
             // Detect new notifications and create toast entries (skip when muted)
             let current_seq = term.notification_seq;
@@ -8245,50 +8188,35 @@ Install seatd/logind or run as root (or set BCON_BACKEND=vt when root). Error: {
         }
 
         // === Copy mode or key table status (screen bottom) ===
-        let key_status = key_mode.filter(|_| term.copy_mode.is_none()).map(|(index, _)| key_tables[index].status.as_str());
-        if (term.copy_mode.is_some() || key_status.is_some()) && term.search.is_none() {
-            let bar_h = cell_h + 8.0;
+        let bar_cols = ((screen_w as f32 - 16.0) / cell_w) as usize;
+        let status: Vec<String> = match (term.copy_mode, key_mode) {
+            _ if term.search.is_some() => Vec::new(),
+            (Some(copy), _) => vec![truncate_to_width(match (copy.selecting, copy.block, copy.lines) {
+                (false, ..) => "[COPY] v:select  V:lines  ^V:block  y:yank  hjkl:move  /:search  Esc:exit",
+                (_, true, _) => "[VISUAL BLOCK] v:text  V:lines  ^V:end  y:yank  hjkl:move  /:search  Esc:exit",
+                (_, _, true) => "[VISUAL LINE] v:text  V:end  ^V:block  y:yank  hjkl:move  /:search  Esc:exit",
+                _ => "[VISUAL] v:end  V:lines  ^V:block  y:yank  hjkl:move  /:search  Esc:exit",
+            }, bar_cols)],
+            (None, Some((index, _))) => help_lines(&key_tables[index].help, bar_cols, (content_bottom / cell_h / 2.0) as usize),
+            (None, None) => Vec::new(),
+        };
+        if !status.is_empty() {
+            let bar_h = status.len() as f32 * cell_h + 8.0;
             let bar_y = content_bottom - bar_h;
-            let padding = 8.0_f32;
 
-            // Background
             ui_renderer.begin();
-            ui_renderer.push_rounded_rect(
-                0.0,
-                bar_y,
-                screen_w as f32,
-                bar_h,
-                0.0,
-                UI_COPY_MODE_BG,
-            );
+            ui_renderer.push_rounded_rect(0.0, bar_y, screen_w as f32, bar_h, 0.0, UI_COPY_MODE_BG);
             ui_renderer.flush(gl, screen_w, screen_h);
 
-            // Text
             text_renderer.begin();
-
-            let status = match term.copy_mode.filter(|cm| cm.selecting).map(|cm| (cm.block, cm.lines)) {
-                Some((false, false)) => "[VISUAL] v:end  V:lines  ^V:block  y:yank  hjkl:move  /:search  Esc:exit",
-                Some((_, true)) => "[VISUAL LINE] v:text  V:end  ^V:block  y:yank  hjkl:move  /:search  Esc:exit",
-                Some((true, _)) => "[VISUAL BLOCK] v:text  V:lines  ^V:end  y:yank  hjkl:move  /:search  Esc:exit",
-                None => "[COPY] v:select  V:lines  ^V:block  y:yank  hjkl:move  /:search  Esc:exit",
-            };
-            let status = truncate_to_width(key_status.unwrap_or(status), ((screen_w as f32 - 2.0 * padding) / cell_w) as usize);
-
-            // Background color for LCD compositing (matches ui_renderer bar)
-            let bar_bg = rgb(UI_COPY_MODE_BG);
-
-            for ch in status.chars() {
-                glyph_atlas.ensure_glyph(ch);
+            for ch in status.iter().flat_map(|line| line.chars()) { glyph_atlas.ensure_glyph(ch); }
+            for (i, line) in status.iter().enumerate() {
+                // The background matches the bar for LCD compositing.
+                text_renderer.push_text_with_bg(
+                    line, 8.0, bar_y + 4.0 + i as f32 * cell_h + ascent,
+                    [1.0, 0.9, 0.7, 1.0], rgb(UI_COPY_MODE_BG), &glyph_atlas,
+                );
             }
-            text_renderer.push_text_with_bg(
-                &status,
-                padding,
-                bar_y + 4.0 + ascent,
-                [1.0, 0.9, 0.7, 1.0],
-                bar_bg,
-                &glyph_atlas,
-            );
-
             glyph_atlas.upload_if_dirty(gl);
             text_renderer.flush(gl, &glyph_atlas, screen_w, screen_h);
         }
@@ -8558,7 +8486,10 @@ Install seatd/logind or run as root (or set BCON_BACKEND=vt when root). Error: {
             let toast_h = cell_h * 2.0 + 12.0;
             let progress_bar_h = 24.0_f32;
             let toast_x = screen_w as f32 - toast_w - 12.0;
-            let status_h = if term.search.is_some() || term.copy_mode.is_some() || key_mode.is_some() { cell_h + 8.0 } else { 0.0 };
+            let status_h = match status.len() {
+                0 if term.search.is_none() => 0.0,
+                lines => lines.max(1) as f32 * cell_h + 8.0,
+            };
             let toast_bottom = content_bottom - status_h - 12.0;
             let mut toast_y = toast_bottom;
 
@@ -9001,8 +8932,8 @@ Install seatd/logind or run as root (or set BCON_BACKEND=vt when root). Error: {
         }
 
         // Close the picker once nothing is left to choose.
-        url_menu.take_if(|menu| menu.hints.as_mut().is_some_and(|hints| !hints.refresh(term.visible_targets(true))));
-        if let Some(hints) = url_menu.as_ref().and_then(|menu| menu.hints.as_ref()) {
+        url_menu.take_if(|menu| !menu.hints.refresh(term.visible_targets()));
+        if let Some(HintPicker { hints, .. }) = &url_menu {
             let (mark, ink) = ([1.0, 0.8, 0.2, 1.0], [0.08, 0.07, 0.04, 1.0]);
             let cell = |row: usize, col: usize| (margin_x + col as f32 * cell_w, margin_y + row as f32 * cell_h);
             text_renderer.begin();
@@ -9019,22 +8950,6 @@ Install seatd/logind or run as root (or set BCON_BACKEND=vt when root). Error: {
                 for ch in rest.chars() { glyph_atlas.ensure_glyph(ch); }
                 text_renderer.push_rect(x, y, rest.len() as f32 * cell_w, cell_h, mark, &glyph_atlas);
                 text_renderer.push_text_with_bg(rest, x, y + ascent, ink, [mark[0], mark[1], mark[2]], &glyph_atlas);
-            }
-            glyph_atlas.upload_if_dirty(gl);
-            text_renderer.flush(gl, &glyph_atlas, screen_w, screen_h);
-        } else if let Some(LinkPicker { urls, offset, .. }) = &url_menu {
-            let bg = [0.06, 0.08, 0.12, 1.0];
-            let lines = urls.iter().skip(*offset).take(url_page);
-            text_renderer.begin();
-            text_renderer.push_rect(0.0, 0.0, screen_w as f32, (lines.len() + 1) as f32 * cell_h, bg, &glyph_atlas);
-            let title = format!("Copy URL   {}/{}   Left/Right   Esc", offset / url_page + 1, urls.len().div_ceil(url_page));
-            for (i, line) in std::iter::once(title).chain(lines.enumerate()
-                .map(|(i, url)| format!("{}  {url}", i + 1))).enumerate()
-            {
-                let line = truncate_to_width(&line, (screen_w as f32 / cell_w) as usize);
-                for ch in line.chars() { glyph_atlas.ensure_glyph(ch); }
-                text_renderer.push_text_with_bg(&line, 0.0, ascent + i as f32 * cell_h,
-                    [0.88, 0.95, 1.0, 1.0], [bg[0], bg[1], bg[2]], &glyph_atlas);
             }
             glyph_atlas.upload_if_dirty(gl);
             text_renderer.flush(gl, &glyph_atlas, screen_w, screen_h);

@@ -9,6 +9,8 @@ use toml::Value;
 pub(super) struct Diagnostics {
     pub errors: Vec<String>,
     pub warnings: Vec<String>,
+    /// Settings with a new name. They still work.
+    pub notes: Vec<String>,
 }
 
 impl Diagnostics {
@@ -16,6 +18,7 @@ impl Diagnostics {
         for message in self.errors.iter().chain(&self.warnings) {
             log::warn!("Configuration: {message}");
         }
+        for message in &self.notes { log::info!("Configuration: {message}"); }
     }
 
     // Compare against a round trip of this layer's typed result. This includes
@@ -113,13 +116,15 @@ impl Diagnostics {
             let name = format!("{prefix}{action}");
             let action = if prefix == "keybinds." { action } else { name.clone() };
             for key in bindings {
+                // An empty entry skips the number of that tab.
+                if key.is_empty() && name.ends_with(".select_tab") { continue; }
                 let parsed = ParsedKeybind::parse(&key);
-                let Some(target) = parsed.target() else {
+                let Some(id) = parsed.chord() else {
                     self.errors
                         .push(format!("{name}: invalid binding {key:?}"));
                     continue;
                 };
-                if let KeyTarget::Code(code) = target {
+                if let KeyTarget::Code(code) = id.3 {
                     if parsed.ctrl
                         && parsed.alt
                         && crate::input::evdev::vt_for_function_key(code).is_some()
@@ -129,7 +134,6 @@ impl Diagnostics {
                         ));
                     }
                 }
-                let id = (parsed.ctrl, parsed.shift, parsed.alt, target);
                 match seen.entry(id) {
                     std::collections::hash_map::Entry::Vacant(entry) => {
                         entry.insert(action.clone());
@@ -164,6 +168,9 @@ impl Config {
         for warning in &diagnostics.warnings {
             eprintln!("Warning: {warning}");
         }
+        for note in &diagnostics.notes {
+            eprintln!("Note: {note}");
+        }
         if !diagnostics.errors.is_empty() {
             anyhow::bail!("{}", diagnostics.errors.join("\n"));
         }
@@ -174,8 +181,9 @@ impl Config {
             }
             for (name, table) in &cfg.key_tables {
                 writeln!(output, "\n{:24} {}", format!("key_tables.{name}"), Value::try_from(&table.enter)?)?;
-                for (action, keys) in table.keybinds()?.entries().into_iter().filter(|(_, keys)| !keys.is_empty()) {
-                    writeln!(output, "  {action:22} {}", Value::try_from(keys)?)?;
+                let keys = table.keybinds()?.entries();
+                for action in table.actions().filter(|action| !keys[*action].is_empty()) {
+                    writeln!(output, "  {action:22} {}", Value::try_from(&keys[action])?)?;
                 }
             }
         } else {
@@ -194,11 +202,11 @@ mod tests {
     use super::*;
 
     #[test]
-    fn key_tables_are_checked_and_merged_over_cleared_defaults() {
+    fn key_tables_are_checked_and_merged() {
         let dir = tempfile::tempdir().unwrap();
         let write = |name: &str, text: &str| { let path = dir.path().join(name); std::fs::write(&path, text).unwrap(); path };
         let system = write("system.toml", "[key_tables.panes]\nenter = 'ctrl+b'\npane_left = 'h'\npane_right = 'l'\n");
-        let user = write("user.toml", "[keybinds]\nclear_defaults = true\npaste = 'ctrl+shift+v'\n\
+        let user = write("user.toml", "[keybinds]\npreset = 'none'\npaste = 'ctrl+shift+v'\n\
             [key_tables.panes]\npane_right = ['n', 'right']\nonce = true\n");
         let (cfg, found) = Config::load_layers(&system, Some(&user), Diagnostics::default());
         assert!(found.errors.is_empty() && found.warnings.is_empty(), "{found:?}");
@@ -211,13 +219,14 @@ mod tests {
         assert_eq!((keys.pane_left, keys.pane_right), (vec!["h".to_string()], vec!["n".to_string(), "right".to_string()]));
         assert!(keys.copy.is_empty());
 
-        // Without the switch nothing changes, and the same key may be used in every table.
-        let user = write("user.toml", "[keybinds]\nclear_defaults = false\n[key_tables.more]\nenter = 'f9'\npane_left = 'h'\n");
+        // The same key may be used in every table, and a tab may have none.
+        let user = write("user.toml", "[key_tables.more]\nenter = 'f9'\npane_left = 'h'\nselect_tab = ['1', '', '3']\n");
         let (cfg, found) = Config::load_layers(&system, Some(&user), Diagnostics::default());
         assert!(found.errors.is_empty() && found.warnings.is_empty(), "{found:?}");
         assert_eq!(cfg.keybinds.entries(), KeybindConfig::default().entries());
         for (text, error) in [
             ("[key_tables.x]\npane_left = 'h'\n", "key_tables.x.enter is missing"),
+            ("[key_tables.x]\nenter = 'f9'\npane_left = ''\n", "key_tables.x.pane_left: invalid binding"),
             ("[key_tables.x]\nenter = 'f9'\npane_lef = 'h'\n", "unknown action \"pane_lef\""),
             ("[key_tables.x]\nenter = 'f9'\ndisplay_next = 'h'\n", "unknown action"),
             ("[key_tables.x]\nenter = 'f9'\npane_left = 'hh'\n", "key_tables.x.pane_left: invalid binding"),
@@ -227,7 +236,7 @@ mod tests {
             let (_, found) = Config::load_layers(&system, Some(&user), Diagnostics::default());
             assert!(found.errors.iter().any(|e| e.contains(error)), "{text} {found:?}");
         }
-        let user = write("user.toml", "[key_tables.x]\nenter = 'ctrl+shift+c'\npane_left = 'h'\npane_right = 'h'\n");
+        let user = write("user.toml", "[key_tables.x]\nenter = 'ctrl+shift+v'\npane_left = 'h'\npane_right = 'h'\n[keybinds]\ncopy = 'ctrl+shift+v'\n");
         let (_, found) = Config::load_layers(&system, Some(&user), Diagnostics::default());
         assert_eq!(found.warnings.len(), 2, "{found:?}");
     }

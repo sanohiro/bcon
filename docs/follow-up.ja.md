@@ -36,7 +36,7 @@ BCON_LATENCY=1 tests/automation/qemu/compare --term bcon --only ime latency
 
 既存の一時停止試験に加え、テスト専用の fcitx5 プロセスを変換中に終了して再起動する。本文と検索欄で、未確定文字と候補が消え、古い確定通知が別ペインへ漏れず、次の英字と再変換後の確定文字が一度ずつ届くかを PTY と画像で検査する。通常入力、変換、復旧直後で送信と画面反映の p50・p95 を分ける。[CPU 固定](performance.md#private-ime-scheduling-experiment)は送信だけ短縮して画面反映が悪化した。
 
-別件として `terminal.ime_disabled_apps` の設定から実際の入力先判定までを追う。起点では設定の読み込みだけがある。シェル→エディタ→シェル、SSH、ペイン切り替えで期待する動作を決めてから試作する。
+`terminal.ime_disabled_apps` は 2.0 で廃止した。アプリ名で IME を切ると、エディタの中で日本語を入力できなくなるため、実装しないと決めた。
 
 ## 2. 出力中のキーとマウス
 
