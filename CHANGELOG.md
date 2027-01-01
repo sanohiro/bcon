@@ -15,6 +15,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `mouse.wheel_natural_scroll` reverses the wheel of mice.
 - [Settings for pointing devices](docs/configuration.md#mouse-and-touchpad-settings): acceleration, left-handed use, scrolling distance, button scrolling and middle button emulation in `[mouse]`, and click, tap and drag behavior in the new `[touchpad]` section. They apply as soon as you save the file.
 - `keyboard.numlock` turns Num Lock on or off at startup.
+- [Key tables](docs/configuration.md#key-tables) put actions behind a prefix, for repeated or single use. `keybinds.clear_defaults = true` unbinds the default shortcuts.
 - Click in the command line of a shell with OSC 133 marks to move its cursor there. Set `mouse.click_to_move = false` to disable it.
 - Copy mode selects whole lines with `V` and finds a character in the line with `f`, `F`, `t` and `T`, repeated by `;` and `,`.
 - A thin bar at the right edge shows the position while viewing scrollback. Set `appearance.scrollbar = false` to hide it.

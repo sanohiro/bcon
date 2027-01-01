@@ -31,10 +31,16 @@ wait for its release.
 - Done: a click in a command line moves the cursor (`Terminal::click_prompt`),
   by `click_events` or arrow keys. Checked with bash. Fish and zsh were not
   available on the VM.
-- Key tables (issue #156) are on hold and not in 2.x. The user said on January
-  1, 2027 that they do not want more settings. Do not add configuration keys
-  for new features. Prefer behavior that works without setup, or leave it out.
-- The survey has no other open item.
+- Done: key tables (`[key_tables.NAME]`, `KeyTable` in `src/main.rs`) and
+  `keybinds.clear_defaults`, requested in issue #156. While a table is active
+  its `Bindings` replace the normal ones in the event loop. Decisions and
+  checks are in [the notes](research/keytables.ja.md). Entering a table during
+  IME composition was not tried on a machine.
+- The survey has no open item left. Working through it item by item added
+  several features that are off or unbound by default. The user rejected that
+  approach on January 1, 2027: select features strictly and enable them by
+  default, as written in CLAUDE.md. Leave the features already added as they
+  are.
 
 ## How text looks (done)
 

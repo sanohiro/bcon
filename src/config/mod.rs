@@ -11,6 +11,7 @@ use diagnostics::Diagnostics;
 use anyhow::Result;
 use log::{info, warn};
 use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
 use std::path::PathBuf;
 
 use crate::constants::{
@@ -35,6 +36,9 @@ pub struct Config {
     pub paths: PathConfig,
     /// Keybind settings
     pub keybinds: KeybindConfig,
+    /// Keys that apply after a prefix
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    pub key_tables: BTreeMap<String, KeyTable>,
     /// Appearance settings
     pub appearance: AppearanceConfig,
     /// Color scheme settings (ANSI 16 colors)
@@ -671,6 +675,46 @@ pub struct KeybindConfig {
     pub join_tab_down: Vec<String>,
 }
 
+/// A set of keys that applies after one of its prefix keys
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct KeyTable {
+    #[serde(deserialize_with = "deserialize_keybind")]
+    pub enter: Vec<String>,
+    /// Leave after one action
+    pub once: bool,
+    #[serde(flatten)]
+    actions: toml::Table,
+}
+
+impl KeyTable {
+    /// The keys of this table alone, without any default.
+    pub fn keybinds(&self) -> Result<KeybindConfig> {
+        let mut keys: toml::Table = KeybindConfig::default().entries().into_keys()
+            .map(|action| (action, toml::Value::Array(Vec::new()))).collect();
+        for (action, value) in &self.actions {
+            // The display keys work without a table, to recover from a dark screen.
+            anyhow::ensure!(keys.contains_key(action) && !action.starts_with("display_"), "unknown action {action:?}");
+            keys.insert(action.clone(), value.clone());
+        }
+        Ok(toml::Value::Table(keys).try_into()?)
+    }
+}
+
+/// `keybinds.clear_defaults` unbinds every action that its file does not
+/// set, except the keys that recover the display.
+fn clear_keybinds(layer: &mut toml::Value) {
+    let Some(keys) = layer.get_mut("keybinds").and_then(toml::Value::as_table_mut) else { return };
+    let Some(&toml::Value::Boolean(clear)) = keys.get("clear_defaults") else { return };
+    keys.remove("clear_defaults");
+    if !clear { return; }
+    for action in KeybindConfig::default().entries().into_keys() {
+        if !action.starts_with("display_") {
+            keys.entry(action).or_insert(toml::Value::Array(Vec::new()));
+        }
+    }
+}
+
 /// Keybind deserializer: accepts string or array
 fn deserialize_keybind<'de, D>(deserializer: D) -> Result<Vec<String>, D::Error>
 where
@@ -725,6 +769,7 @@ impl Default for Config {
             display: DisplayOutputConfig::default(),
             notifications: NotificationConfig::default(),
             security: SecurityConfig::default(),
+            key_tables: BTreeMap::new(),
         }
     }
 }
@@ -1270,7 +1315,9 @@ fn parse_layer(path: &std::path::Path) -> Result<toml::Value> {
     anyhow::ensure!(meta.is_file(), "expected a regular configuration file or /dev/null");
     let mut content = String::new();
     file.read_to_string(&mut content)?;
-    Ok(toml::from_str(&content)?)
+    let mut layer = toml::from_str(&content)?;
+    clear_keybinds(&mut layer);
+    Ok(layer)
 }
 
 /// Where `Config::write_config_with_preset` should write the generated file.

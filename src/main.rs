@@ -980,6 +980,11 @@ macro_rules! bindings {
         }
 
         impl Bindings {
+            /// Whether any action has this key
+            fn matches(&self, key: &input::evdev::RawKeyEvent) -> bool {
+                $(key.matches_binding(&self.$action))||* || self.swap.iter().any(|(_, keys)| key.matches_binding(keys))
+            }
+
             fn new(keys: &config::KeybindConfig) -> Self {
                 use config::ParsedKeybinds;
                 use pane::NavDirection::*;
@@ -1027,6 +1032,31 @@ bindings! {
     close_pane, swap_pane, toggle_split_orientation, equalize_splits, clear_history, history_file, pane_left, pane_right, pane_up,
     pane_down, resize_left, resize_right, resize_up, resize_down,
     zoom_pane, new_tab, close_tab, next_tab, prev_tab, select_tab, rename_tab, toggle_last_tab, toggle_last_pane, move_tab_left, move_tab_right,
+}
+
+/// The keys of `[key_tables.NAME]`, which replace the others after a prefix
+struct KeyTable {
+    enter: config::ParsedKeybinds,
+    once: bool,
+    keys: Bindings,
+    /// Shown while the table is active
+    status: String,
+}
+
+impl KeyTable {
+    fn load(cfg: &config::Config) -> Vec<Self> {
+        cfg.key_tables.iter().filter_map(|(name, table)| {
+            let keys = table.keybinds().ok()?;
+            let mut status = format!("[{name}] Esc:exit");
+            for (action, keys) in keys.entries() {
+                if let Some(key) = keys.first() { status += &format!("  {key}:{}", action.replace('_', " ")); }
+            }
+            Some(Self {
+                enter: config::ParsedKeybinds::parse(&table.enter),
+                once: table.once, keys: Bindings::new(&keys), status,
+            })
+        }).collect()
+    }
 }
 
 impl Bindings {
@@ -1837,6 +1867,9 @@ fn main() -> Result<()> {
 
     // Parse keybinds (multiple keys per action supported)
     let mut bindings = Bindings::new(&cfg.keybinds);
+    let mut key_tables = KeyTable::load(&cfg);
+    // The active table, and whether its one action was used
+    let mut key_mode: Option<(usize, bool)> = None;
 
     // Shaper test mode: log font shaping results
     let test_shaper = args.iter().any(|a| a == "--test-shaper");
@@ -3271,6 +3304,7 @@ Install seatd/logind or run as root (or set BCON_BACKEND=vt when root). Error: {
                 pending_paste = None;
                 pending_close = None;
                 pending_swap = None;
+                key_mode = None;
                 ime_states.clear();
                 // A quick relogin (even by the same UID) must get a fresh
                 // input method. Drop the private launchers and discard any
@@ -3537,6 +3571,8 @@ Install seatd/logind or run as root (or set BCON_BACKEND=vt when root). Error: {
                 new_cfg.appearance.scale = cfg.appearance.scale;
 
                 bindings = Bindings::new(&new_cfg.keybinds);
+                key_tables = KeyTable::load(&new_cfg);
+                key_mode = None;
                 if let Some(kb) = &mut evdev_keyboard {
                     kb.display_keys.configure(&new_cfg.keybinds);
                     kb.reload(&new_cfg.keyboard, &new_cfg.mouse, &new_cfg.touchpad);
@@ -4119,8 +4155,21 @@ Install seatd/logind or run as root (or set BCON_BACKEND=vt when root). Error: {
                     }
                 }
             };
+            // A key table ends when something else takes the keyboard, and a
+            // one-shot table also once its action asks for no confirmation.
+            macro_rules! end_key_mode {
+                () => {
+                    needs_redraw |= key_mode.take_if(|(_, used)| url_menu.is_some() || notification_panel_open
+                        || term.search.is_some() || term.copy_mode.is_some() || !restore.master
+                        || (*used && pending_close.is_none() && pending_paste.is_none() && pending_swap.is_none())).is_some();
+                };
+            }
+            end_key_mode!();
             // Keep undelivered events across a focus change and preserve dispatch order.
             while let Some(event) = pending_input.pop_front() {
+                end_key_mode!();
+                let table = key_mode.map(|(index, _)| &key_tables[index]);
+                let bindings = table.map_or(&bindings, |table| &table.keys);
                 if let input::evdev::InputEvent::Mouse(input::MouseEvent::Hold(resting)) = event {
                     // A touch stops the motion where it is. Lifting without
                     // another scroll lets the clipped row settle.
@@ -4378,6 +4427,39 @@ Install seatd/logind or run as root (or set BCON_BACKEND=vt when root). Error: {
                                     needs_redraw = true;
                                 }
                             }
+                            continue;
+                        }
+                    }
+                    // A direction for the swap prompt needs no key in the table.
+                    if let Some(table) = table.filter(|_| swap_direction.is_none()) {
+                        use input::KeyAction::Repeat;
+                        if input::is_modifier_keysym(raw.keysym) { continue; }
+                        let escape = raw.keysym == xkbcommon::xkb::keysyms::KEY_Escape && !raw.mods_alt && !raw.mods_super;
+                        if !escape && table.keys.matches(raw) {
+                            if table.once {
+                                evdev_kb.cancel_repeat();
+                                key_mode = key_mode.map(|(index, _)| (index, true));
+                            }
+                        } else {
+                            // A second prefix leaves the table and goes to the application.
+                            let prefix = raw.matches_binding(&table.enter);
+                            if raw.action != Repeat && (escape || prefix || table.once) {
+                                key_mode = None;
+                                needs_redraw = true;
+                            }
+                            if raw.action == Repeat || !prefix {
+                                evdev_kb.cancel_repeat();
+                                continue;
+                            }
+                        }
+                    } else if table.is_none() && raw.action == input::KeyAction::Press && !notification_panel_open
+                        && term.search.is_none() && term.copy_mode.is_none()
+                    {
+                        if let Some(index) = key_tables.iter().position(|table| raw.matches_binding(&table.enter)) {
+                            evdev_kb.cancel_repeat();
+                            compose.reset();
+                            key_mode = Some((index, false));
+                            needs_redraw = true;
                             continue;
                         }
                     }
@@ -5126,6 +5208,10 @@ Install seatd/logind or run as root (or set BCON_BACKEND=vt when root). Error: {
                         needs_redraw |= handle_selection_key(term, movement);
                         continue;
                     }
+
+                    // An action that cannot run now, such as resizing without a
+                    // split, must not type its key into the application.
+                    if key_mode.is_some() { continue; }
 
                     // DECARM controls keys sent to this application. Local shortcuts
                     // and the release belonging to the original press still work.
@@ -6274,7 +6360,7 @@ Install seatd/logind or run as root (or set BCON_BACKEND=vt when root). Error: {
         let prior_edit = edit_history.take();
         let mut reuse_video = None;
         let mut video = if tab_mgr.active_tab().pane_count() == 1 && tab_mgr.tab_count() == 1
-            && hw_cursor.is_some() && url_menu.is_none() && !notification_panel_open
+            && hw_cursor.is_some() && url_menu.is_none() && key_mode.is_none() && !notification_panel_open
             && restore.master && screenshot_request.is_none() && preedit.is_empty()
             && candidate_state.is_none() && toast_notifications.is_empty() && bell_flash_until.is_none()
         {
@@ -6366,7 +6452,7 @@ Install seatd/logind or run as root (or set BCON_BACKEND=vt when root). Error: {
             && hw_cursor.is_some() && restore.master
             && tab_mgr.tab_count() == 1 && tab_mgr.active_tab().pane_count() == 1
             && term.selection.is_none() && term.copy_mode.is_none() && term.search.is_none()
-            && url_menu.is_none() && !notification_panel_open && toast_notifications.is_empty() && bell_flash_until.is_none()
+            && url_menu.is_none() && key_mode.is_none() && !notification_panel_open && toast_notifications.is_empty() && bell_flash_until.is_none()
             && preedit.is_empty() && candidate_state.is_none() && term.progress.visible().is_none()
             && term.scroll_offset == 0 && cell_h.fract() == 0. && margin_y.fract() == 0. && !grid.is_all_dirty()
         {
@@ -6537,7 +6623,7 @@ Install seatd/logind or run as root (or set BCON_BACKEND=vt when root). Error: {
             && !term.grid.is_all_dirty() && term.grid.image_placements.is_empty()
             && !term.is_synchronized_update() && term.scroll_offset == 0
             && term.selection.is_none() && term.copy_mode.is_none() && term.search.is_none()
-            && tab_bar_info.is_empty() && url_menu.is_none() && !notification_panel_open
+            && tab_bar_info.is_empty() && url_menu.is_none() && key_mode.is_none() && !notification_panel_open
             && preedit.is_empty() && candidate_state.is_none() && toast_notifications.is_empty()
             && bell_flash_until.is_none() && term.progress.visible().is_none()
         {
@@ -8158,8 +8244,9 @@ Install seatd/logind or run as root (or set BCON_BACKEND=vt when root). Error: {
             }
         }
 
-        // === Copy mode status (screen bottom) ===
-        if term.copy_mode.is_some() && term.search.is_none() {
+        // === Copy mode or key table status (screen bottom) ===
+        let key_status = key_mode.filter(|_| term.copy_mode.is_none()).map(|(index, _)| key_tables[index].status.as_str());
+        if (term.copy_mode.is_some() || key_status.is_some()) && term.search.is_none() {
             let bar_h = cell_h + 8.0;
             let bar_y = content_bottom - bar_h;
             let padding = 8.0_f32;
@@ -8185,6 +8272,7 @@ Install seatd/logind or run as root (or set BCON_BACKEND=vt when root). Error: {
                 Some((true, _)) => "[VISUAL BLOCK] v:text  V:lines  ^V:end  y:yank  hjkl:move  /:search  Esc:exit",
                 None => "[COPY] v:select  V:lines  ^V:block  y:yank  hjkl:move  /:search  Esc:exit",
             };
+            let status = truncate_to_width(key_status.unwrap_or(status), ((screen_w as f32 - 2.0 * padding) / cell_w) as usize);
 
             // Background color for LCD compositing (matches ui_renderer bar)
             let bar_bg = rgb(UI_COPY_MODE_BG);
@@ -8193,7 +8281,7 @@ Install seatd/logind or run as root (or set BCON_BACKEND=vt when root). Error: {
                 glyph_atlas.ensure_glyph(ch);
             }
             text_renderer.push_text_with_bg(
-                status,
+                &status,
                 padding,
                 bar_y + 4.0 + ascent,
                 [1.0, 0.9, 0.7, 1.0],
@@ -8470,7 +8558,7 @@ Install seatd/logind or run as root (or set BCON_BACKEND=vt when root). Error: {
             let toast_h = cell_h * 2.0 + 12.0;
             let progress_bar_h = 24.0_f32;
             let toast_x = screen_w as f32 - toast_w - 12.0;
-            let status_h = if term.search.is_some() || term.copy_mode.is_some() { cell_h + 8.0 } else { 0.0 };
+            let status_h = if term.search.is_some() || term.copy_mode.is_some() || key_mode.is_some() { cell_h + 8.0 } else { 0.0 };
             let toast_bottom = content_bottom - status_h - 12.0;
             let mut toast_y = toast_bottom;
 

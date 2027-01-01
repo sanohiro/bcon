@@ -118,6 +118,34 @@ These actions are unbound in every preset. Set the desired actions in `[keybinds
 | `join_tab_right = "ctrl+alt+h"` | Move the sole pane of the current tab to the right of the focused pane in the tab immediately to the left. |
 | `join_tab_down = ["ctrl+alt+j"]` | Join the same way, placing the pane below the destination. Both joins require room for the split. In service mode all involved panes must have the same known login UID. |
 
+## Key tables
+
+A key table groups actions behind a prefix, so that single keys work without taking them away from applications. Nothing is reserved until you add a table.
+
+```toml
+[key_tables.panes]           # Any name; shown while the table is active
+enter = "ctrl+b"             # Key or keys that activate the table
+pane_left = "h"
+pane_right = "l"
+resize_left = "shift+h"
+resize_right = "shift+l"
+equalize_splits = "e"
+
+[key_tables.tabs]
+enter = "ctrl+a"
+once = true                  # Leave after one action
+new_tab = "c"
+next_tab = "n"
+select_tab = ["1", "2", "3"]
+```
+
+- A table accepts every action of `[keybinds]` except `display_next`, `display_restore` and `display_safe`, which always work.
+- While a table is active, its keys replace those in `[keybinds]` and no key reaches the application. There is no time limit. A bar at the bottom lists the keys.
+- `Esc` leaves the table. The prefix leaves it too and goes to the application, so press it twice to send it. Search, copy mode, labels and the notification panel also end the table.
+- With `once = true` any other key also leaves the table.
+
+`clear_defaults = true` in `[keybinds]` unbinds every action that the same file does not set, except the three display actions. Use it to keep only a prefix for bcon. Add the shortcuts you still want, such as `paste`.
+
 ## Keyboard layout
 
 If XKB cannot compile the configured layout, bcon logs a warning and retries with the system XKB settings from `/etc/default/keyboard` or `/etc/vconsole.conf`. This retry drops all four bcon overrides (model, layout, variant and options). Check the service journal for the selected layout before entering a password if keys produce unexpected characters.
