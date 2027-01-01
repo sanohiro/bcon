@@ -31,8 +31,10 @@ wait for its release.
 - Done: a click in a command line moves the cursor (`Terminal::click_prompt`),
   by `click_events` or arrow keys. Checked with bash. Fish and zsh were not
   available on the VM.
-- Next: key tables ([plan](research/keytables.ja.md)), the last item of the
-  survey.
+- Key tables (issue #156) are on hold and not in 2.x. The user said on January
+  1, 2027 that they do not want more settings. Do not add configuration keys
+  for new features. Prefer behavior that works without setup, or leave it out.
+- The survey has no other open item.
 
 ## How text looks (done)
 

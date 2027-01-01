@@ -1947,6 +1947,12 @@ enum KeyTarget {
 }
 
 impl ParsedKeybind {
+    /// Whether both stand for the same keys, however they are spelled.
+    pub fn same_keys(&self, other: &Self) -> bool {
+        self.target().is_some() && self.target() == other.target()
+            && (self.ctrl, self.shift, self.alt) == (other.ctrl, other.shift, other.alt)
+    }
+
     pub fn parse(s: &str) -> Self {
         let mut lowercase = s.to_lowercase();
         // A literal "+" key ("ctrl++") would split into empty parts.

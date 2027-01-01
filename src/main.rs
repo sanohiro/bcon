@@ -990,7 +990,7 @@ macro_rules! bindings {
                     swap_left, swap_right, swap_up, swap_down,
                     display_next: _, display_restore: _, display_safe: _,
                 } = keys;
-                Self {
+                let mut result = Self {
                     $($action: ParsedKeybinds::parse($action),)*
                     swap: [
                         (Left, ParsedKeybinds::parse(swap_left)),
@@ -998,7 +998,20 @@ macro_rules! bindings {
                         (Up, ParsedKeybinds::parse(swap_up)),
                         (Down, ParsedKeybinds::parse(swap_down)),
                     ],
+                };
+                // The default keys of these actions used to be free. Leave
+                // them to any action that a configuration gave them to. An
+                // empty binding matches nothing and keeps the tab numbers.
+                let mut taken: Vec<_> = result.swap.iter().flat_map(|(_, keys)| keys.bindings.clone()).collect();
+                $(if !matches!(stringify!($action), "select_tab" | "rename_tab" | "hints") {
+                    taken.extend(result.$action.bindings.iter().cloned());
+                })*
+                for keys in [&mut result.select_tab, &mut result.rename_tab, &mut result.hints] {
+                    for key in &mut keys.bindings {
+                        if taken.iter().any(|other| other.same_keys(key)) { *key = Default::default(); }
+                    }
                 }
+                result
             }
         }
     };
@@ -1040,6 +1053,31 @@ impl Bindings {
             }).flatten())
             .map(|(direction, _)| *direction)
     }
+}
+
+#[test]
+fn new_default_keys_yield_to_configured_actions() {
+    let press = |keycode, keysym, (ctrl, shift, alt)| input::evdev::RawKeyEvent {
+        alternate: None, keypad: None, num_lock: false, mods_super: false,
+        repeat_chord_changed: false, keycode, action: input::KeyAction::Press, time_usec: 0,
+        keysym, xkb_state: 0, utf8: "".into(), is_press: true,
+        mods_ctrl: ctrl, mods_shift: shift, mods_alt: alt,
+    };
+    use xkbcommon::xkb::keysyms;
+    let alt = |n: u32| press(1 + n, keysyms::KEY_0 + n, (false, false, true));
+    let hint = press(24, keysyms::KEY_O, (true, true, false));
+    let name = press(20, keysyms::KEY_T, (true, true, true));
+    let mut keys = config::KeybindConfig::default();
+    let defaults = Bindings::new(&keys);
+    assert_eq!(alt(2).binding_index(&defaults.select_tab), Some(1));
+    assert!(hint.matches_binding(&defaults.hints) && name.matches_binding(&defaults.rename_tab));
+    keys.next_tab = vec!["Alt+2".into()];
+    keys.copy_last_output = vec!["shift+ctrl+o".into()];
+    keys.search = vec!["ctrl+shift+alt+t".into()];
+    let bindings = Bindings::new(&keys);
+    assert!(alt(2).matches_binding(&bindings.next_tab) && !alt(2).matches_binding(&bindings.select_tab));
+    assert_eq!(alt(3).binding_index(&bindings.select_tab), Some(2));
+    assert!(!hint.matches_binding(&bindings.hints) && !name.matches_binding(&bindings.rename_tab));
 }
 
 #[test]
