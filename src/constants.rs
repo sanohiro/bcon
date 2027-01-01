@@ -27,6 +27,9 @@ pub const ECHO_GRACE_MS: u64 = 4;
 /// Shift modifier bit
 pub const XKB_MOD_SHIFT: u32 = 0x1;
 
+/// Caps Lock modifier bit
+pub const XKB_MOD_LOCK: u32 = 0x2;
+
 /// Control modifier bit
 pub const XKB_MOD_CONTROL: u32 = 0x4;
 

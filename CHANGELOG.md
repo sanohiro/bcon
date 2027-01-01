@@ -78,6 +78,8 @@ Files from 1.x keep working. See [Upgrading from 1.x](docs/configuration.md#upgr
 - On displays with a variable refresh rate, drivers that cannot turn it on while running keep the separate layer for images and video.
 - Kitty graphics: `q` in a later chunk silences the replies.
 - An unknown `--backend` value is reported in the log.
+- Kitty keyboard: programs that ask for every key learn whether Caps Lock and Num Lock are on. Menu, Pause, Print Screen, Scroll Lock and F13 to F35 are reported.
+- A list of single keys that was open when you switched to another console no longer takes the first key after you return.
 
 ## [1.12.1] - 2026-12-30
 

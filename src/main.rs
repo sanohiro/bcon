@@ -1271,8 +1271,13 @@ fn write_raw_key(term: &mut terminal::Terminal, raw: &input::evdev::RawKeyEvent)
     }
     write_key(term, raw.keypad.unwrap_or(raw.keysym), &raw.utf8, raw.mods_ctrl,
         raw.mods_alt, raw.mods_shift, raw.action, raw.alternate, raw.mods_super,
-        raw.num_lock);
+        raw.num_lock, kitty_locks(raw.xkb_state));
     if raw.action != input::KeyAction::Release { term.note_key(raw.action == input::KeyAction::Repeat); }
+}
+
+/// Kitty modifier bits for the lock keys of an X11 modifier mask.
+fn kitty_locks(state: u32) -> u8 {
+    64 * u8::from(state & constants::XKB_MOD_LOCK != 0) + 128 * u8::from(state & constants::XKB_MOD_NUM != 0)
 }
 
 fn write_key(
@@ -1286,10 +1291,12 @@ fn write_key(
     alternate: Option<input::evdev::AlternateKeys>,
     mods_super: bool,
     num_lock: bool,
+    locks: u8,
 ) {
     let config = input::KeyboardConfig {
         application_keypad: term.grid.modes.application_keypad && !num_lock,
         mods_super,
+        locks,
         application_cursor_keys: term.grid.modes.application_cursor_keys,
         delete_sends_del: term.grid.modes.delete_sends_del,
         backarrow_sends_bs: term.grid.modes.backarrow_sends_bs,
@@ -1538,7 +1545,7 @@ fn apply_ime_events(term: &mut terminal::Terminal, state: &mut input::ime::PaneI
                 let action = if is_release { input::KeyAction::Release } else { input::KeyAction::Press };
                 write_key(term, keysym, utf8.trim_end_matches('\0'), state & XKB_MOD_CONTROL != 0,
                     state & XKB_MOD_ALT != 0, state & XKB_MOD_SHIFT != 0, action, None, state & constants::XKB_MOD_SUPER != 0,
-                    state & constants::XKB_MOD_NUM != 0);
+                    state & constants::XKB_MOD_NUM != 0, kitty_locks(state));
             }
             input::ime::ImeEvent::UpdateCandidates(candidates) => {
                 trace!(
@@ -3094,6 +3101,7 @@ Install seatd/logind or run as root (or set BCON_BACKEND=vt when root). Error: {
                             compose.reset();
                             evdev.suspend();
                         }
+                        key_mode = None;
 
                         // Drop DRM master on Disable so other VTs (e.g., getty@tty1) can render.
                         // With libseat, master is managed by the seat daemon automatically.
@@ -3222,6 +3230,7 @@ Install seatd/logind or run as root (or set BCON_BACKEND=vt when root). Error: {
                             compose.reset();
                             evdev.suspend();
                         }
+                        key_mode = None;
 
                         if restore.master { scanout.reset(&drm_device); }
                         if restore.master {
@@ -3414,6 +3423,7 @@ Install seatd/logind or run as root (or set BCON_BACKEND=vt when root). Error: {
             key_owners.clear();
             search_keys.clear();
             compose.reset();
+            key_mode = None;
             if let Some((_, deadline)) = pending_swap.take() {
                 toast_notifications.retain(|t| t.show_until != deadline);
             }
@@ -4214,7 +4224,7 @@ Install seatd/logind or run as root (or set BCON_BACKEND=vt when root). Error: {
             macro_rules! end_key_mode {
                 () => {
                     needs_redraw |= key_mode.take_if(|(_, used)| url_menu.is_some() || notification_panel_open
-                        || term.search.is_some() || term.copy_mode.is_some() || !restore.master
+                        || term.search.is_some() || term.copy_mode.is_some()
                         || (*used && pending_close.is_none() && pending_paste.is_none() && pending_swap.is_none())).is_some();
                 };
             }

@@ -1659,6 +1659,8 @@ pub enum KeyAction {
 #[derive(Debug, Clone, Copy, Default)]
 pub struct KeyboardConfig {
     pub mods_super: bool,
+    /// Kitty modifier bits of Caps Lock (64) and Num Lock (128)
+    pub locks: u8,
     pub alternate: Option<AlternateKeys>,
     /// DECCKM: Application cursor keys mode
     pub application_cursor_keys: bool,
@@ -1706,6 +1708,16 @@ fn kitty_keypad(raw: u32) -> Option<u32> {
 }
 
 /// Modifier key bitmask (xterm compatible)
+impl KeyboardConfig {
+    /// Modifiers that only the Kitty protocol reports. The lock keys need
+    /// flag 8: programs that only ask for disambiguation get plain arrows
+    /// and keypad keys with Num Lock on.
+    fn kitty_modifiers(&self) -> u8 {
+        8 * u8::from(self.mods_super && self.kitty_flags & 9 != 0)
+            + if self.kitty_flags & 8 != 0 { self.locks } else { 0 }
+    }
+}
+
 fn modifier_code(ctrl: bool, alt: bool, shift: bool) -> u8 {
     let mut code = 1u8; // Base value
     if shift {
@@ -1736,8 +1748,7 @@ pub fn keysym_to_bytes_with_mods(
     let original = sym.raw();
     let raw = normalize_keypad_navigation(original);
     let sym = xkb::Keysym::new(raw);
-    let super_key = config.mods_super && config.kitty_flags & 9 != 0;
-    let mod_code = modifier_code(ctrl, alt, shift) + 8 * u8::from(super_key);
+    let mod_code = modifier_code(ctrl, alt, shift) + config.kitty_modifiers();
     let has_mods = mod_code > 1;
 
     // Kitty keyboard protocol
@@ -1944,7 +1955,7 @@ fn encode_kitty_keyboard(
     let report_events = config.kitty_flags & 2 != 0;
     let action = config.key_action;
     let super_key = config.mods_super && config.kitty_flags & 9 != 0;
-    let mod_code = modifier_code(ctrl, alt, shift) + 8 * u8::from(super_key);
+    let mod_code = modifier_code(ctrl, alt, shift) + config.kitty_modifiers();
     let has_mods = mod_code > 1;
     let disambiguate_mods = ctrl || alt || super_key;
 
@@ -2031,6 +2042,23 @@ fn encode_kitty_keyboard(
         && config.alternate.is_some_and(|keys| keys.unshifted == '\\' as u32)
     {
         return None;
+    }
+
+    // Keys without a legacy sequence
+    let code = match raw {
+        keysyms::KEY_Scroll_Lock if all_keys => Some(57359),
+        keysyms::KEY_Print => Some(57361),
+        keysyms::KEY_Pause => Some(57362),
+        keysyms::KEY_Menu => Some(57363),
+        keysyms::KEY_F13..=keysyms::KEY_F35 => Some(57376 + raw - keysyms::KEY_F13),
+        _ => None,
+    };
+    if let Some(code) = code {
+        return Some(if has_mods || (report_events && action != KeyAction::Press) {
+            format!("\x1b[{code};{}u", format_mods(mod_code))
+        } else {
+            format!("\x1b[{code}u")
+        }.into_bytes());
     }
 
     // Flag 4 extends an existing CSI-u report. It never turns text into a report.
@@ -2145,6 +2173,17 @@ fn encode_kitty_keyboard(
 }
 
 #[cfg(test)]
+mod test_keys {
+    pub const KEY_LEFTCTRL: u32 = 29;
+    pub const KEY_RIGHTCTRL: u32 = 97;
+    pub const KEY_LEFTSHIFT: u32 = 42;
+    pub const KEY_LEFTALT: u32 = 56;
+    pub const KEY_RIGHTALT: u32 = 100;
+}
+#[cfg(test)]
+use test_keys::*;
+
+#[cfg(test)]
 mod associated_text_tests {
     use super::*;
 
@@ -2172,17 +2211,6 @@ mod mouse_button_tests {
     #[test]
     fn linux_button_codes_map_to_distinct_xterm_buttons() {
         for (code, expected) in [
-#[cfg(test)]
-mod test_keys {
-    pub const KEY_LEFTCTRL: u32 = 29;
-    pub const KEY_RIGHTCTRL: u32 = 97;
-    pub const KEY_LEFTSHIFT: u32 = 42;
-    pub const KEY_LEFTALT: u32 = 56;
-    pub const KEY_RIGHTALT: u32 = 100;
-}
-#[cfg(test)]
-use test_keys::*;
-
             (0x110, Some(0)), (0x111, Some(2)), (0x112, Some(1)),
             (0x113, Some(128)), (0x114, Some(129)), (0x115, None),
         ] {
@@ -2928,6 +2956,34 @@ mod layout_encoding_tests {
             ("colon", chord("us", &[S], 39, cfg), ":"),
             ("space", chord("us", &[S], 57, cfg), "\x1b[27;2;32~"),
         ]);
+    }
+
+    #[test]
+    fn kitty_reports_lock_keys_with_all_keys_only() {
+        let f = |kitty_flags, locks| KeyboardConfig { kitty_flags, locks, ..Default::default() };
+        check(&[
+            ("caps a, flag 8", chord("us", &[58], 30, f(8, 64)), "\x1b[97;65u"),
+            ("caps a, flags 31", chord("us", &[58], 30, f(31, 64)), "\x1b[97;65;65u"),
+            ("caps C-a, flag 8", chord("us", &[58, C], 30, f(8, 64)), "\x1b[97;69u"),
+            ("num Up, flag 8", chord("us", &[69], 103, f(8, 128)), "\x1b[1;129A"),
+            ("num Up, flag 1", chord("us", &[69], 103, f(1, 128)), "\x1b[A"),
+            ("caps a, flag 1", chord("us", &[58], 30, f(1, 64)), "A"),
+            ("caps Enter, flag 1", chord("us", &[58], 28, f(1, 64)), "\r"),
+        ]);
+    }
+
+    #[test]
+    fn kitty_reports_keys_without_a_legacy_sequence() {
+        let f = |kitty_flags| KeyboardConfig { kitty_flags, ..Default::default() };
+        check(&[
+            ("Menu", chord("us", &[], 127, f(0)), ""),
+            ("Menu, flag 1", chord("us", &[], 127, f(1)), "\x1b[57363u"),
+            ("C-Menu, flag 8", chord("us", &[C], 127, f(8)), "\x1b[57363;5u"),
+            ("Pause, flag 8", chord("us", &[], 119, f(8)), "\x1b[57362u"),
+        ]);
+        let key = |sym| keysym_to_bytes_with_mods(xkb::Keysym::new(sym), "", false, false, false, &f(1));
+        assert_eq!(key(keysyms::KEY_F13), b"\x1b[57376u");
+        assert_eq!(key(keysyms::KEY_F35), b"\x1b[57398u");
     }
 
     #[test]
