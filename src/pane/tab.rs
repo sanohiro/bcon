@@ -199,6 +199,13 @@ impl Tab {
         self.apply_resize(tree, available, cell_w, cell_h)
     }
 
+    pub fn equalize(&mut self, available: PaneRect, cell_w: f32, cell_h: f32) -> bool {
+        if self.zoomed_pane.is_some() { return false; }
+        let mut tree = self.tree.clone();
+        tree.equalize();
+        self.apply_resize(tree, available, cell_w, cell_h)
+    }
+
     pub fn grab_divider(&self, x: f32, y: f32, cell_w: f32, cell_h: f32) -> Option<layout::DividerDrag> {
         if self.zoomed_pane.is_some() { return None; }
         self.layout.grab(&self.tree, x, y, cell_w, cell_h)
@@ -864,6 +871,26 @@ mod navigation_tests {
         assert_eq!(tab.layout.tiles, before);
         assert!(tab.toggle_zoom());
         assert!(!tab.toggle_split_orientation(area, 10., 20.));
+    }
+
+    #[test]
+    fn equalize_counts_panes_along_each_direction() {
+        let area = PaneRect::new(0., 0., 1209., 609.);
+        let mut tab = Tab::new(PaneId(0), terminal(), area);
+        assert!(!tab.equalize(area, 10., 20.));
+        // Three columns, the last of them split into two rows.
+        tab.split(PaneId(1), terminal(), Direction::Horizontal, area);
+        tab.split(PaneId(2), terminal(), Direction::Horizontal, area);
+        tab.split(PaneId(3), terminal(), Direction::Vertical, area);
+        assert!(tab.resize_active(0.2, Direction::Vertical, area, 10., 20.));
+        assert!(tab.equalize(area, 10., 20.));
+        let rects: Vec<_> = tab.layout.tiles.iter().map(|(_, r)| *r).collect();
+        for rect in &rects { assert!((rect.width - rects[0].width).abs() <= 10., "{rects:?}"); }
+        assert!((rects[2].height - rects[3].height).abs() <= 1., "{rects:?}");
+        assert_eq!(tab.active_pane, PaneId(3));
+        assert!(!tab.equalize(area, 10., 20.));
+        assert!(tab.toggle_zoom());
+        assert!(!tab.equalize(area, 10., 20.));
     }
 
     #[test]

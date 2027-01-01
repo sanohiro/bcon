@@ -3453,6 +3453,27 @@ impl Terminal {
         if self.grid.scroll_on_input && !self.grid.modes.inhibit_input_follow { self.scroll_to_bottom(); }
     }
 
+    /// Erase the scrollback. The screen stays. Returns whether there was any.
+    pub fn clear_history(&mut self) -> bool {
+        if self.grid.is_alternate_screen() || self.grid.scrollback_len() == 0 { return false; }
+        self.scroll_to_bottom();
+        self.clear_selection();
+        self.grid.erase_in_display(3);
+        self.update_search_after_output();
+        self.sync_image_placements();
+        self.mark_all_dirty();
+        true
+    }
+
+    /// Top and height of the visible part, as fractions of the whole
+    /// history, while the view is scrolled back.
+    pub fn scroll_position(&self) -> Option<(f32, f32)> {
+        if self.scroll_offset == 0 { return None; }
+        let history = self.grid.scrollback_len();
+        let total = (history + self.grid.rows()) as f32;
+        Some((history.saturating_sub(self.scroll_offset) as f32 / total, self.grid.rows() as f32 / total))
+    }
+
     pub fn scroll_to_bottom(&mut self) {
         self.set_scroll_offset(0);
     }
@@ -7765,6 +7786,26 @@ mod review_regression_tests {
         feed(&mut t, b"\x1b]66;w=3;abc\x07\x1b]66;s=2;X\x07");
         assert_eq!(t.grid.cell(0, 11).ch(), 'c');
         assert_eq!(t.grid.cell(1, 0).ch(), 'X');
+    }
+
+    #[test]
+    fn clearing_the_history_keeps_the_screen_and_resets_the_view() {
+        let mut t = term(10, 4, b"");
+        for i in 0..16 { feed(&mut t, format!("line {i}\r\n").as_bytes()); }
+        let screen = |t: &Terminal| (0..4).map(|r| t.grid.cell(r, 5).grapheme.to_string()).collect::<Vec<_>>();
+        let before = screen(&t);
+        assert_eq!(t.scroll_position(), None);
+        t.scroll_back(13);
+        assert_eq!(t.scroll_position(), Some((0.0, 4.0 / 17.0)));
+        assert!(t.clear_history());
+        assert_eq!((t.scroll_offset, t.grid.scrollback_len(), t.scroll_position()), (0, 0, None));
+        assert_eq!(screen(&t), before);
+        assert!(!t.clear_history());
+        // A full-screen application keeps the history of the shell below it.
+        feed(&mut t, b"\n\n\n\n\x1b[?1049h");
+        assert!(!t.clear_history());
+        feed(&mut t, b"\x1b[?1049l");
+        assert!(t.clear_history());
     }
 
     #[test]

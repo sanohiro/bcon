@@ -264,6 +264,25 @@ impl SplitTree {
         false
     }
 
+    /// Give panes that share a row or a column the same size.
+    pub fn equalize(&mut self) {
+        if let Some(root) = self.root { self.equalize_node(root); }
+    }
+
+    /// Returns how many panes stand side by side along the direction of
+    /// this split. A group split the other way counts as one.
+    fn equalize_node(&mut self, id: NodeId) -> (Option<Direction>, usize) {
+        let Some(&Node::Split { direction, first, second, .. }) = self.get(id) else { return (None, 1) };
+        let [a, b] = [first, second].map(|child| match self.equalize_node(child) {
+            (Some(inner), count) if inner == direction => count,
+            _ => 1,
+        });
+        if let Some(Some(Node::Split { ratio, .. })) = self.nodes.get_mut(id) {
+            *ratio = a as f32 / (a + b) as f32;
+        }
+        (Some(direction), a + b)
+    }
+
     pub(super) fn set_ratio(&mut self, id: NodeId, value: f32) -> bool {
         let Some(Some(Node::Split { ratio, .. })) = self.nodes.get_mut(id) else { return false };
         let next = value.clamp(0.1, 0.9);

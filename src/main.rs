@@ -1010,7 +1010,7 @@ bindings! {
     select_up, select_down, select_home, select_end, reset_terminal,
     ime_toggle, notification_panel, notification_mute, split_right, split_down,
     detach_pane, join_tab_right, join_tab_down,
-    close_pane, swap_pane, toggle_split_orientation, pane_left, pane_right, pane_up,
+    close_pane, swap_pane, toggle_split_orientation, equalize_splits, clear_history, pane_left, pane_right, pane_up,
     pane_down, resize_left, resize_right, resize_up, resize_down,
     zoom_pane, new_tab, close_tab, next_tab, prev_tab, select_tab, rename_tab, toggle_last_tab, toggle_last_pane, move_tab_left, move_tab_right,
 }
@@ -1107,6 +1107,8 @@ fn rebuilding_bindings_replaces_overrides_and_clears_unbound_actions() {
         assert!(defaults.move_tab_left.bindings.is_empty());
         assert!(defaults.move_tab_right.bindings.is_empty());
         assert!(defaults.toggle_split_orientation.bindings.is_empty());
+        assert!(defaults.equalize_splits.bindings.is_empty());
+        assert!(defaults.clear_history.bindings.is_empty());
         assert!(defaults.detach_pane.bindings.is_empty());
         assert!(defaults.join_tab_right.bindings.is_empty());
         assert!(defaults.join_tab_down.bindings.is_empty());
@@ -4530,6 +4532,11 @@ Install seatd/logind or run as root (or set BCON_BACKEND=vt when root). Error: {
                         continue;
                     }
 
+                    if raw.matches_binding(&bindings.clear_history) {
+                        if raw.action == input::KeyAction::Press { needs_redraw |= term.clear_history(); }
+                        continue;
+                    }
+
                     // Notification mute toggle
                     if raw.matches_binding(&bindings.notification_mute) {
                         if raw.action == input::KeyAction::Repeat { continue; }
@@ -4661,14 +4668,20 @@ Install seatd/logind or run as root (or set BCON_BACKEND=vt when root). Error: {
                         (&bindings.resize_down, 0.05, pane::Direction::Vertical),
                     ];
                     let adjustment = resize.into_iter().find(|(keys, ..)| raw.matches_binding(keys));
-                    if adjustment.is_some() || (has_split && raw.matches_binding(&bindings.toggle_split_orientation)) {
+                    let equalize = has_split && raw.matches_binding(&bindings.equalize_splits);
+                    if adjustment.is_some() || equalize || (has_split && raw.matches_binding(&bindings.toggle_split_orientation)) {
                         let _ = term;
                         let changed = match adjustment {
                             Some((_, delta, direction)) => tab_mgr.active_tab_mut()
                                 .resize_active(delta, direction, available_rect, cell_w, cell_h),
                             None if raw.action == input::KeyAction::Press => {
                                 evdev_kb.cancel_repeat();
-                                tab_mgr.active_tab_mut().toggle_split_orientation(available_rect, cell_w, cell_h)
+                                let tab = tab_mgr.active_tab_mut();
+                                if equalize {
+                                    tab.equalize(available_rect, cell_w, cell_h)
+                                } else {
+                                    tab.toggle_split_orientation(available_rect, cell_w, cell_h)
+                                }
                             }
                             None => continue,
                         };
@@ -6257,7 +6270,7 @@ Install seatd/logind or run as root (or set BCON_BACKEND=vt when root). Error: {
             && term.selection.is_none() && term.copy_mode.is_none() && term.search.is_none()
             && url_menu.is_none() && !notification_panel_open && toast_notifications.is_empty() && bell_flash_until.is_none()
             && preedit.is_empty() && candidate_state.is_none() && term.progress.visible().is_none()
-            && cell_h.fract() == 0. && margin_y.fract() == 0. && !grid.is_all_dirty()
+            && term.scroll_offset == 0 && cell_h.fract() == 0. && margin_y.fract() == 0. && !grid.is_all_dirty()
         {
             grid.cursor_edit_band().and_then(|band| {
                 // Sparse text still uses the single-row path. With previews,
@@ -7637,6 +7650,34 @@ Install seatd/logind or run as root (or set BCON_BACKEND=vt when root). Error: {
             unsafe { gl.enable(glow::BLEND); }
         }
         startup.mark("screen_blit");
+
+        // Drawn over the finished frame, so that neither a focus change nor
+        // scrolling has to draw the text of a pane again.
+        let veil = 1.0 - cfg.appearance.inactive_pane_opacity;
+        if (multi_pane && veil > 0.0) || cfg.appearance.scrollbar {
+            text_renderer.begin();
+            let tab = tab_mgr.active_tab();
+            for (id, pane) in &tab.panes {
+                if !multi_pane && *id != current_active_pid { continue; }
+                let rect = if multi_pane { pane.rect } else {
+                    let height = pane.terminal.grid.rows() as f32 * cell_h;
+                    pane::PaneRect::new(0.0, margin_y, screen_w as f32, height)
+                };
+                if multi_pane && *id != current_active_pid && veil > 0.0 {
+                    text_renderer.push_rect(rect.x, rect.y, rect.width, rect.height,
+                        [config_bg.0, config_bg.1, config_bg.2, veil], &glyph_atlas);
+                }
+                if let Some((top, part)) = pane.terminal.scroll_position().filter(|_| cfg.appearance.scrollbar) {
+                    let (r, g, b) = pane.terminal.grid.display_colors().0;
+                    let width = (cell_w * 0.3).round().max(3.0);
+                    let height = (rect.height * part).round().max(cell_h.min(rect.height));
+                    // The shortest bar still reaches both ends.
+                    let y = rect.y + ((rect.height - height) * top / (1.0 - part)).round();
+                    text_renderer.push_rect(rect.x + rect.width - width, y, width, height, [r, g, b, 0.5], &glyph_atlas);
+                }
+            }
+            text_renderer.flush(gl, &glyph_atlas, screen_w, screen_h);
+        }
 
         if let Some(drag) = &pointer.divider {
             let guide = drag.guide();

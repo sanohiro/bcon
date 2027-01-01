@@ -111,6 +111,8 @@ These actions are unbound in every preset. Set the desired actions in `[keybinds
 | `move_tab_left = "ctrl+alt+pageup"` | Move the active tab one position left. |
 | `move_tab_right = "ctrl+alt+pagedown"` | Move the active tab one position right. Neither move wraps at the edge. |
 | `toggle_split_orientation = "ctrl+alt+o"` | Switch the nearest split around the focused pane between side by side and stacked, keeping its ratio. Does nothing while zoomed. |
+| `equalize_splits = "ctrl+alt+e"` | Give the panes that share a row or a column the same size. Does nothing while zoomed or when a pane would become smaller than one cell. |
+| `clear_history = "ctrl+alt+k"` | Erase the scrollback of the focused pane. The screen stays. Does nothing while a full-screen application runs. |
 | `detach_pane = "ctrl+alt+t"` | Move the focused pane of a split into a new tab immediately to the right. The running process and scrollback follow the pane. |
 | `join_tab_right = "ctrl+alt+h"` | Move the sole pane of the current tab to the right of the focused pane in the tab immediately to the left. |
 | `join_tab_down = ["ctrl+alt+j"]` | Join the same way, placing the pane below the destination. Both joins require room for the split. In service mode all involved panes must have the same known login UID. |
@@ -200,6 +202,10 @@ command_finish_after = 5     # Only commands that ran for at least this many sec
 [paths]
 screenshot_dir = "~/Pictures"
 clipboard_file = ""          # Use memory for the clipboard (default)
+
+[appearance]
+scrollbar = true             # Show the position at the right edge while viewing history
+inactive_pane_opacity = 1.0  # Below 1.0, fade the panes without keyboard focus (0.1 to 1.0)
 ```
 
 `command_finish` needs a shell that reports commands through OSC 133. Fish 4 does so by itself, other shells through their shell integration scripts.

@@ -68,6 +68,10 @@ impl Diagnostics {
                 self.errors.push(format!("{section}.scroll_factor must be between 0.1 and 10.0"));
             }
         }
+        if !(0.1..=1.0).contains(&cfg.appearance.inactive_pane_opacity) {
+            self.errors.push("appearance.inactive_pane_opacity must be between 0.1 and 1.0".into());
+            cfg.appearance.inactive_pane_opacity = 1.0;
+        }
         if !self.errors.is_empty() {
             cfg.security.allow_kitty_remote = false;
         }

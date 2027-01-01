@@ -20,8 +20,12 @@ wait for its release.
   (`src/hints.rs`, `Terminal::visible_targets`).
 - Done: `notifications.command_finish` reports long commands (OSC 133), off by
   default as in kitty and Ghostty (`Terminal::notify_command`).
-- Next: the rest of the survey, such as dimming inactive panes, equal splits,
-  a key that clears the history and a scroll position indicator.
+- Done: `appearance.scrollbar` (on) and `appearance.inactive_pane_opacity` (off),
+  both drawn over the finished frame, and the unbound actions `equalize_splits`
+  and `clear_history`.
+- Next: opening the history in a pager or editor, key tables
+  ([plan](research/keytables.ja.md)), `V`/`f`/`t` in copy mode and moving the
+  cursor by clicking in the prompt.
 
 ## How text looks (done)
 

@@ -111,6 +111,8 @@ paste_on_middle_click = false
 | `move_tab_left = "ctrl+alt+pageup"` | 現在のタブを左に1つ移動します。 |
 | `move_tab_right = "ctrl+alt+pagedown"` | 現在のタブを右に1つ移動します。左右とも端で止まります。 |
 | `toggle_split_orientation = "ctrl+alt+o"` | 選択中のペインを含む一番内側の分割を、比率を保って左右配置と上下配置で切り替えます。拡大中は変更しません。 |
+| `equalize_splits = "ctrl+alt+e"` | 横または縦に並んだペインを同じ大きさにします。拡大中や、1 セルより小さくなるペインがある場合は変更しません。 |
+| `clear_history = "ctrl+alt+k"` | 選択中のペインのスクロール履歴を消します。画面の内容は残ります。全画面アプリの実行中は何もしません。 |
 | `detach_pane = "ctrl+alt+t"` | 分割中のペインを、実行中のプロセスとスクロール履歴を保ったまま右隣の新しいタブに移します。 |
 | `join_tab_right = "ctrl+alt+h"` | 現在のタブが単一ペインなら、左隣のタブで選択中のペインの右側に移します。 |
 | `join_tab_down = ["ctrl+alt+j"]` | 同じ条件で下側に移します。どちらの結合操作も分割できる広さが必要です。サービスモードでは双方の全ペインで同じログイン UID を確認できる場合に限ります。 |
@@ -199,6 +201,10 @@ command_finish_after = 5     # この秒数以上かかったコマンドだけ�
 [paths]
 screenshot_dir = "~/Pictures"
 clipboard_file = ""          # 既定はメモリに保存
+
+[appearance]
+scrollbar = true             # 履歴を見ている間、右端に位置を表示
+inactive_pane_opacity = 1.0  # 1.0 未満なら、選んでいないペインを薄く表示 (0.1〜1.0)
 ```
 
 `command_finish` を使うには、シェルが OSC 133 でコマンドの開始と終了を伝える必要があります。fish 4 は標準で対応しています。ほかのシェルではシェル統合スクリプトを使ってください。

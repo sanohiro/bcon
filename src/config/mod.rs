@@ -131,6 +131,10 @@ pub struct AppearanceConfig {
     pub selection: String,
     /// Cursor opacity (0.0-1.0)
     pub cursor_opacity: f32,
+    /// Opacity of the panes without keyboard focus (0.1-1.0). Default: 1.0
+    pub inactive_pane_opacity: f32,
+    /// Show the position at the right edge while viewing scrollback. Default: true
+    pub scrollbar: bool,
     /// Display scale factor (1.0, 1.25, 1.5, 1.75, 2.0)
     /// Font size is multiplied by this value.
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -647,6 +651,12 @@ pub struct KeybindConfig {
     pub move_tab_right: Vec<String>,
     #[serde(deserialize_with = "deserialize_keybind")]
     pub toggle_split_orientation: Vec<String>,
+    /// Give the panes of this tab equal sizes
+    #[serde(deserialize_with = "deserialize_keybind")]
+    pub equalize_splits: Vec<String>,
+    /// Erase the scrollback of the focused pane, keeping the screen
+    #[serde(deserialize_with = "deserialize_keybind")]
+    pub clear_history: Vec<String>,
     #[serde(deserialize_with = "deserialize_keybind")]
     pub detach_pane: Vec<String>,
     #[serde(deserialize_with = "deserialize_keybind")]
@@ -753,6 +763,8 @@ impl Default for AppearanceConfig {
             cursor: "ffffff".to_string(),
             selection: "4d7aa8".to_string(),
             cursor_opacity: 0.5,
+            inactive_pane_opacity: 1.0,
+            scrollbar: true,
             scale: None,
         }
     }
@@ -1026,6 +1038,8 @@ impl KeybindConfig {
             move_tab_left: Vec::new(),
             move_tab_right: Vec::new(),
             toggle_split_orientation: Vec::new(),
+            equalize_splits: Vec::new(),
+            clear_history: Vec::new(),
             detach_pane: Vec::new(),
             join_tab_right: Vec::new(),
             join_tab_down: Vec::new(),
@@ -1096,6 +1110,8 @@ impl KeybindConfig {
             move_tab_left: Vec::new(),
             move_tab_right: Vec::new(),
             toggle_split_orientation: Vec::new(),
+            equalize_splits: Vec::new(),
+            clear_history: Vec::new(),
             detach_pane: Vec::new(),
             join_tab_right: Vec::new(),
             join_tab_down: Vec::new(),
@@ -1164,6 +1180,8 @@ impl KeybindConfig {
             move_tab_left: Vec::new(),
             move_tab_right: Vec::new(),
             toggle_split_orientation: Vec::new(),
+            equalize_splits: Vec::new(),
+            clear_history: Vec::new(),
             detach_pane: Vec::new(),
             join_tab_right: Vec::new(),
             join_tab_down: Vec::new(),
