@@ -172,7 +172,7 @@ fn render_text(egl: &BenchEgl) -> anyhow::Result<()> {
             // against restoring the entire texture from the same CPU cache.
             tr.begin();
             for (index, glyph_id) in ids.into_iter().enumerate() {
-                let key = crate::font::lcd_atlas::GlyphKey { font_idx: 0, glyph_id };
+                let key = crate::font::lcd_atlas::GlyphKey { font_idx: 0, glyph_id, joined: false };
                 if let Some(info) = atlas.resolve_glyph_id(key) {
                     atlas.upload_if_dirty(&gl);
                     assert_eq!(gl.get_parameter_i32(glow::UNPACK_ROW_LENGTH), 0);
@@ -317,7 +317,7 @@ fn render_text(egl: &BenchEgl) -> anyhow::Result<()> {
                 // Keep the original instance buffer and UVs across multiple
                 // texture reallocations, then compare the full framebuffer.
                 for glyph_id in 1..=1800 {
-                    atlas.ensure_glyph_id(crate::font::lcd_atlas::GlyphKey { font_idx: 0, glyph_id });
+                    atlas.ensure_glyph_id(crate::font::lcd_atlas::GlyphKey { font_idx: 0, glyph_id, joined: false });
                     if glyph_id % 200 == 0 { atlas.upload_if_dirty(&gl); }
                 }
                 gl.clear(glow::COLOR_BUFFER_BIT);
@@ -1953,7 +1953,7 @@ fn powerline_mask_matches_cursor_and_atlas_fallback() {
                         atlas.resize(size as f32);
                         atlas.atlas_height = 64;
                         for id in 1..2000 {
-                            atlas.ensure_glyph_id(crate::font::lcd_atlas::GlyphKey { font_idx: 0, glyph_id: id });
+                            atlas.ensure_glyph_id(crate::font::lcd_atlas::GlyphKey { font_idx: 0, glyph_id: id, joined: false });
                             if atlas.is_full() { break; }
                         }
                         assert!(atlas.is_full());
@@ -2073,7 +2073,7 @@ fn recycled_atlases_match_a_fresh_frame() {
         }
         for _ in 0..2 {
             for glyph_id in 1..2000 {
-                atlas.ensure_glyph_id(GlyphKey { font_idx: 0, glyph_id });
+                atlas.ensure_glyph_id(GlyphKey { font_idx: 0, glyph_id, joined: false });
                 if atlas.is_full() { break; }
             }
             for id in 2..32 {
@@ -2124,7 +2124,7 @@ fn primary_japanese_face_uses_cell_fit_at_every_phase() {
 #[test]
 #[ignore = "requires Mesa surfaceless EGL, JetBrains Mono and Fira Code with their native styles"]
 fn native_style_operators_respect_grid_and_highlight_boundaries() {
-    use crate::font::{lcd_atlas::GlyphKey, shaper::TextShaper, FontFinder};
+    use crate::font::{shaper::TextShaper, FontFinder};
     use crate::terminal::grid::{CellAttrs, Color, Grid};
     with_gl(|gl| {
         let finder = FontFinder::new().unwrap();
@@ -2138,7 +2138,7 @@ fn native_style_operators_respect_grid_and_highlight_boundaries() {
                 LcdMode::Grayscale, LcdFilterMode::Default, None, HintingMode::Light).unwrap();
             let mut atlas = LcdGlyphAtlas::new(gl, font, 16, None, None, LcdMode::Grayscale,
                 LcdFilterMode::Default, None, false, HintingMode::Light).unwrap();
-            for size in [16, 12, 20, 16] {
+            for size in (12..=24).rev().chain([16]) {
                 atlas.resize(size as f32);
                 for attrs in [CellAttrs::BOLD, CellAttrs::ITALIC, CellAttrs::BOLD | CellAttrs::ITALIC] {
                     let mut grid = Grid::new(2, 1);
@@ -2165,7 +2165,7 @@ fn native_style_operators_respect_grid_and_highlight_boundaries() {
                             let glyph = slot.unwrap();
                             assert_eq!(glyph.cell_span, 1);
                             assert_eq!(u32::from(glyph.glyph_id), info.glyph_id);
-                            let key = GlyphKey::shaped(style, glyph.glyph_id);
+                            let key = glyph.key(style);
                             let cached = atlas.resolve_glyph_id(key).unwrap();
                             assert_eq!(cached.advance, atlas.cell_width);
                             let x = (col + 1) as f32 * atlas.cell_width;
@@ -2255,7 +2255,7 @@ fn native_style_operators_respect_grid_and_highlight_boundaries() {
             let after = shaper.shape_render_row(row, None, None, &[], Some(&mut atlas));
             assert_eq!(after, before);
             for slot in after {
-                let key = GlyphKey::shaped(crate::cell_font_style(CellAttrs::BOLD), slot.unwrap().glyph_id);
+                let key = slot.unwrap().key(crate::cell_font_style(CellAttrs::BOLD));
                 assert!(atlas.get_glyph_by_id(&key).is_none());
                 assert!(atlas.resolve_glyph_id(key).is_some());
             }

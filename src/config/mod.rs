@@ -1391,7 +1391,7 @@ impl Config {
                 .or_else(detect_nerd_font_path);
             match nerd_font {
                 Some(name) => lines.push(format!("symbols = {}", toml::Value::String(name))),
-                None => lines.push("# symbols = \"\"                 # Nerd Font for icons (e.g. \"Hack Nerd Font Mono\")".to_string()),
+                None => lines.push("# symbols = \"\"                 # Nerd Font for icons (e.g. \"Hack Nerd Font\")".to_string()),
             }
 
             // CJK font

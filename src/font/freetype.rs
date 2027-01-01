@@ -343,6 +343,10 @@ fn nerd_family(family: &str) -> bool {
         || matches!(family.split_whitespace().last(), Some("NF" | "NFM" | "NFP"))
 }
 
+fn nerd_mono_family(family: &str) -> bool {
+    family.contains("Nerd Font Mono") || family.split_whitespace().last() == Some("NFM")
+}
+
 fn nerd_symbol(ch: char, name: &[u8]) -> NerdSymbol {
     // Other fonts reuse these codepoints (e.g. Fira Code). EE06..EE0B
     // are spinner frames, even in Nerd Fonts.
@@ -652,15 +656,33 @@ impl FtFont {
     }
 
     /// Re-render the outline instead of stretching the LCD mask after filtering.
+    /// Skip hinting: edges fitted at the nominal size miss the pixels once scaled.
     pub(super) fn fit_icon(&mut self, ch: char, scale: f32) -> Option<FtGlyph> {
         let factor = (scale * 65536.0).round() as freetype::ffi::FT_Fixed;
         let mut matrix = freetype::Matrix { xx: factor, xy: 0, yx: 0, yy: factor };
         let mut delta = freetype::Vector { x: 0, y: 0 };
         self.face.set_transform(&mut matrix, &mut delta);
-        let glyph = self.rasterize(ch);
-        // SAFETY: reset the live face to identity even on a missing bitmap.
+        let loaded = self.face.load_char(ch as usize, LoadFlag::NO_HINTING);
+        // SAFETY: reset the live face to identity even on a missing glyph.
         unsafe { FT_Set_Transform(self.face.raw_mut() as *mut _, std::ptr::null(), std::ptr::null()); }
-        glyph
+        loaded.ok()?;
+        let mode = match self.lcd_mode {
+            LcdMode::Grayscale => RenderMode::Normal,
+            LcdMode::LcdHorizontal => RenderMode::Lcd,
+            LcdMode::LcdVertical => RenderMode::LcdV,
+        };
+        self.render_loaded(self.face.glyph(), mode)
+    }
+
+    pub(super) fn is_nerd_mono(&self) -> bool {
+        self.face.family_name().is_some_and(|name| nerd_mono_family(&name))
+    }
+
+    /// Width, height and em size in font units
+    pub(super) fn outline_size(&self, ch: char) -> Option<(f32, f32, f32)> {
+        self.face.load_char(ch as usize, LoadFlag::NO_SCALE).ok()?;
+        let metrics = self.face.glyph().metrics();
+        (metrics.height > 0).then_some((metrics.width as f32, metrics.height as f32, self.face.em_size() as f32))
     }
 
     pub(super) fn variant_id(&mut self, base: char, selector: char) -> Option<u32> {
@@ -673,6 +695,25 @@ impl FtFont {
 
     /// Rasterize directly from glyph ID
     pub fn rasterize_glyph_id(&self, glyph_id: u32) -> Option<FtGlyph> {
+        self.rasterize_glyph_id_in(glyph_id, None)
+    }
+
+    /// With a width, stretch the advance to it. The rounded cell can be up to
+    /// half a pixel wider, which leaves a gap in strokes that span cells.
+    /// Light hinting also moves symbols sideways by up to a quarter pixel,
+    /// so take the horizontal position from the unhinted outline.
+    pub(super) fn rasterize_glyph_id_in(&self, glyph_id: u32, width: Option<f32>) -> Option<FtGlyph> {
+        let extent = || {
+            let outline = self.face.glyph().outline()?;
+            let xs = || outline.points().iter().map(|p| p.x);
+            Some((xs().min()?, xs().max()?))
+        };
+        let target = width.and_then(|width| {
+            self.face.load_glyph(glyph_id, LoadFlag::NO_HINTING).ok()?;
+            let scale = width * 65536. / self.face.glyph().linear_hori_advance() as f32;
+            let (left, right) = extent()?;
+            scale.is_finite().then_some((left as f32 * scale, right as f32 * scale))
+        });
         let load_flags = LoadFlag::DEFAULT | self.hinting_mode.to_load_flag();
 
         if self.face.load_glyph(glyph_id, load_flags).is_err() {
@@ -680,6 +721,19 @@ impl FtFont {
         }
 
         let glyph = self.face.glyph();
+        if let (Some(target), Some((left, right))) = (target, extent().filter(|(left, right)| left < right)) {
+            let scale = (target.1 - target.0) / (right - left) as f32;
+            let matrix = freetype::Matrix {
+                xx: (scale * 65536.).round() as freetype::ffi::FT_Fixed, xy: 0, yx: 0, yy: 0x10000,
+            };
+            let offset = (target.0 - left as f32 * scale).round() as freetype::ffi::FT_Pos;
+            // SAFETY: the slot was just loaded and has no borrowed outline.
+            // Bitmap glyphs have an empty outline and do not get here.
+            unsafe {
+                freetype::ffi::FT_Outline_Transform(&glyph.raw().outline, &matrix);
+                freetype::ffi::FT_Outline_Translate(&glyph.raw().outline, offset, 0);
+            }
+        }
 
         let render_mode = match self.lcd_mode {
             LcdMode::Grayscale => RenderMode::Normal,

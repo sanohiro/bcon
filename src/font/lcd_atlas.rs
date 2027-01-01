@@ -19,12 +19,14 @@ pub fn is_selector(ch: char) -> bool {
 pub struct GlyphKey {
     pub font_idx: u8,
     pub glyph_id: u16,
+    /// Part of a stroke that continues in the next or previous cell
+    pub joined: bool,
 }
 
-// Looked up for every drawn glyph, so mix both fields in one step.
+// Looked up for every drawn glyph, so mix all fields in one step.
 impl std::hash::Hash for GlyphKey {
     fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
-        state.write_u32(u32::from(self.font_idx) << 16 | u32::from(self.glyph_id));
+        state.write_u32(u32::from(self.joined) << 24 | u32::from(self.font_idx) << 16 | u32::from(self.glyph_id));
     }
 }
 
@@ -116,7 +118,7 @@ impl GlyphKey {
             FontStyle::Italic => 3,
             FontStyle::BoldItalic => 4,
         };
-        Self { font_idx, glyph_id }
+        Self { font_idx, glyph_id, joined: false }
     }
 }
 
@@ -442,6 +444,7 @@ pub struct LcdGlyphAtlas {
     ascii: [Option<GlyphInfo>; 128],
     /// None marks a symbol that already fits its cell.
     fitted_icons: HashMap<char, Option<GlyphInfo>>,
+    wide_icons: HashMap<char, Option<GlyphInfo>>,
     cell_masks: HashMap<(Shape, u32, u32), GlyphInfo>,
     clusters: HashMap<(SmolStr, FontStyle), Option<Vec<GlyphInfo>>>,
     /// Glyphs with subpixel phase (1/3px precision)
@@ -632,6 +635,7 @@ impl LcdGlyphAtlas {
             glyphs,
             tofu_aliases: Default::default(),
             fitted_icons: HashMap::default(),
+            wide_icons: HashMap::default(),
             cell_masks: HashMap::default(),
             clusters: HashMap::default(),
             full: false,
@@ -911,6 +915,45 @@ impl LcdGlyphAtlas {
         result
     }
 
+    /// Mono Nerd Fonts shrink icons to one cell, which blurs their details.
+    /// Restore the usual size of an icon that has a blank cell after it.
+    pub fn wide_icon(&mut self, ch: char) -> Option<GlyphInfo> {
+        if let Some(&info) = self.wide_icons.get(&ch) {
+            return info;
+        }
+        let result = self.widen_icon(ch);
+        if !self.full {
+            self.wide_icons.insert(ch, result);
+        }
+        result
+    }
+
+    fn widen_icon(&mut self, ch: char) -> Option<GlyphInfo> {
+        self.prefer_regular_fallback(ch);
+        let original = *self.get_glyph(ch)?;
+        if original.nerd != NerdSymbol::Icon || self.full { return None; }
+        let face = self.icon_face(ch).filter(|face| face.is_nerd_mono())?;
+        // Shrunk icons fill the 0.6 em cell. The median icon was 1.4 times
+        // as large, and none is taller than about 0.9 em.
+        let (width, height, em) = face.outline_size(ch)?;
+        if !(0.58..0.65).contains(&(width / em)) { return None; }
+        let scale = 1.4f32.min(0.9 * em / height);
+        if scale < 1.1 { return None; }
+        let mut glyph = face.fit_icon(ch, scale)?;
+        glyph.bearing_y = (original.bearing_y + (glyph.height as f32 - original.height as f32) / 2.).round() as i32;
+        glyph.advance = original.advance;
+        self.pack_glyph(&glyph, format_args!("wide icon"))
+    }
+
+    fn icon_face(&mut self, ch: char) -> Option<&mut FtFont> {
+        // Same order as ensure_glyph.
+        std::iter::once(&mut self.font_main)
+            .chain(self.font_symbols.as_mut())
+            .chain(self.font_cjk.as_mut())
+            .chain(self.font_fallbacks.iter_mut().rev().map(|f| &mut f.font))
+            .find(|face| face.get_glyph_index(ch).is_some_and(|id| id != 0))
+    }
+
     fn fit_icon(&mut self, ch: char) -> Option<GlyphInfo> {
         self.prefer_regular_fallback(ch);
         let original = *self.get_glyph(ch)?;
@@ -933,14 +976,8 @@ impl LcdGlyphAtlas {
             return None;
         }
         if self.full { return None; }
-        // Same order as ensure_glyph.
-        let face = std::iter::once(&mut self.font_main)
-            .chain(self.font_symbols.as_mut())
-            .chain(self.font_cjk.as_mut())
-            .chain(self.font_fallbacks.iter_mut().rev().map(|f| &mut f.font))
-            .find(|face| face.get_glyph_index(ch).is_some_and(|id| id != 0))?;
         let scale = self.cell_width / (original.width as f32 - if nerd { padding } else { 1. });
-        let mut glyph = face.fit_icon(ch, scale)?;
+        let mut glyph = self.icon_face(ch)?.fit_icon(ch, scale)?;
         glyph.bearing_x = ((self.cell_width - glyph.width as f32) / 2.0).round() as i32;
         if glyph.width == 0 || glyph.height == 0 || glyph.width > original.width {
             return None;
@@ -1370,7 +1407,7 @@ impl LcdGlyphAtlas {
         if shaped.len() != text.len() { return None; }
         let mut changed = 0;
         let mut joins = 0;
-        let mut right = 0;
+        let mut previous = None;
         for (i, (g, pos)) in shaped.glyph_infos().iter().zip(shaped.glyph_positions()).enumerate() {
             if g.cluster != i as u32 || g.glyph_id == 0 || pos.x_advance != i32::from(advance)
                 || pos.x_offset != 0 || pos.y_offset != 0 || pos.y_advance != 0
@@ -1378,25 +1415,17 @@ impl LcdGlyphAtlas {
                 return None;
             }
             if g.glyph_id == u32::from(face.glyph_index(char::from(text[i]))?.0) {
-                right = 0;
+                previous = None;
                 continue;
             }
             // Neighbors supply contextual rules, not additional glyph
             // substitutions. Reject replacements involving nonoperators.
             if !text[i].is_ascii_punctuation() { return None; }
             changed |= 1 << i;
-            // Some fonts join two operator pieces with equal, opposite
-            // overhangs. The second piece's faint fringe would paint over
-            // the first piece's solid stroke. Keep true ligature overhangs
-            // (a blank followed by a multi-cell glyph) entirely intact.
-            let id = rustybuzz::ttf_parser::GlyphId(g.glyph_id as u16);
-            if let Some(bounds) = face.glyph_bounding_box(id) {
-                if right > 0 && right == -i32::from(bounds.x_min) && right <= i32::from(advance) / 8 {
-                    joins |= 1 << i;
-                }
-                right = i32::from(bounds.x_max) - i32::from(advance);
-            } else {
-                right = 0;
+            // The second piece's faint fringe would paint over the first
+            // piece's solid stroke. Keep true ligature overhangs intact.
+            if let Some(left) = previous.replace(g.glyph_id) {
+                if super::shaper::pieces_join(&face, left, g.glyph_id) { joins |= 1 << i; }
             }
         }
         (changed != 0).then_some((shaped, changed, joins))
@@ -1569,14 +1598,14 @@ impl LcdGlyphAtlas {
         }
         if is_selector(second) && chars.next().is_none() {
             if let Some(id) = self.font_main.variant_id(base, second) {
-                let key = GlyphKey { font_idx: 0, glyph_id: id.try_into().ok()? };
+                let key = GlyphKey { font_idx: 0, glyph_id: id.try_into().ok()?, joined: false };
                 return Some(vec![self.resolve_glyph_id(key)?]);
             }
             let cjk = self.font_cjk.as_mut()?;
             let id = cjk.variant_id(base, second)?;
             // Cache the unplaced bitmap by face and glyph, even across
             // cluster cache eviction. Apply the CJK origin only to the copy.
-            let key = GlyphKey { font_idx: 1, glyph_id: id.try_into().ok()? };
+            let key = GlyphKey { font_idx: 1, glyph_id: id.try_into().ok()?, joined: false };
             let mut info = self.resolve_glyph_id(key)?;
             info.bearing_x += cjk_offset(base, info.advance, self.cell_width, self.font_size) as f32;
             return Some(vec![info]);
@@ -1658,7 +1687,8 @@ impl LcdGlyphAtlas {
                 .and_then(Option::as_ref).map(|style| &style.font),
             _ => None,
         };
-        if let Some(ft_glyph) = face.and_then(|f| f.rasterize_glyph_id(key.glyph_id as u32)) {
+        let width = key.joined.then_some(self.cell_width);
+        if let Some(ft_glyph) = face.and_then(|f| f.rasterize_glyph_id_in(key.glyph_id as u32, width)) {
             if let Some(info) = self.pack_glyph(&ft_glyph, format_args!("GID:{}", key.glyph_id)) {
                 self.glyph_id_map.insert(key, info);
             }
@@ -1830,6 +1860,7 @@ impl LcdGlyphAtlas {
         self.bold_glyphs.clear();
         self.bold_phased_glyphs.clear();
         self.italic_glyphs.clear();
+        self.wide_icons.clear();
         self.italic_phased_glyphs.clear();
         self.bold_italic_glyphs.clear();
         self.bold_italic_phased_glyphs.clear();

@@ -6,7 +6,7 @@
 //! Since terminals use fixed-width grids, shaping only affects
 //! **glyph selection** (positions are fixed to cell grid).
 
-use super::lcd_atlas::{GlyphInfo, LcdGlyphAtlas};
+use super::lcd_atlas::{FontStyle, GlyphInfo, GlyphKey, LcdGlyphAtlas};
 use crate::terminal::grid::{Cell, CellAttrs, DisplayRow, Grid};
 use log::debug;
 use std::collections::HashMap;
@@ -62,9 +62,25 @@ pub struct ShapedGlyph {
     pub glyph_id: u16,
     pub cell_span: u8,
     join_left: bool,
+    join_right: bool,
+}
+
+/// Some fonts draw one stroke with a glyph per cell, such as the shaft of
+/// Fira Code's `->`. Such pieces have equal, opposite overhangs at the
+/// shared edge. A blank followed by a multi-cell glyph does not match.
+pub(super) fn pieces_join(face: &rustybuzz::Face, left: u32, right: u32) -> bool {
+    let bounds = |id| face.glyph_bounding_box(rustybuzz::ttf_parser::GlyphId(id as u16));
+    let advance = face.glyph_hor_advance(rustybuzz::ttf_parser::GlyphId(left as u16));
+    let (Some(l), Some(r), Some(advance)) = (bounds(left), bounds(right), advance) else { return false };
+    let overhang = i32::from(l.x_max) - i32::from(advance);
+    overhang > 0 && overhang == -i32::from(r.x_min) && overhang <= i32::from(advance) / 8
 }
 
 impl ShapedGlyph {
+    pub(crate) fn key(self, style: FontStyle) -> GlyphKey {
+        GlyphKey { joined: self.join_left || self.join_right, ..GlyphKey::shaped(style, self.glyph_id) }
+    }
+
     /// Clip the shared edge on a copy. The atlas entry is also usable
     /// elsewhere in the string without its joining neighbor.
     pub(crate) fn placed(self, mut info: GlyphInfo) -> GlyphInfo {
@@ -308,6 +324,7 @@ impl<'a> TextShaper<'a> {
                         glyph_id: info.glyph_id as u16,
                         cell_span: 1,
                         join_left: joins & (1 << i) != 0,
+                        join_right: joins >> i & 2 != 0,
                     });
                 }
             }
@@ -333,6 +350,7 @@ impl<'a> TextShaper<'a> {
                     glyph_id: 0,
                     cell_span: width,
                     join_left: false,
+                    join_right: false,
                 });
             }
         }
@@ -357,6 +375,23 @@ impl<'a> TextShaper<'a> {
         self.rows.index.insert(key, index);
         self.rows.glyphs.push(shaped);
         &self.rows.glyphs[index]
+    }
+
+    fn join_pieces(&mut self, start: usize, end: usize) {
+        for col in start + 1..end {
+            let pair = [col - 1, col].map(|col| {
+                let ch = self.row_key.get(col).and_then(|key| char::from_u32(key & 0x1f_ffff))?;
+                self.result_buf[col].filter(|glyph| {
+                    ch.is_ascii_punctuation() && glyph.cell_span == 1 && glyph.glyph_id != 0
+                        && self.face_main.glyph_index(ch).is_some_and(|id| id.0 != glyph.glyph_id)
+                })
+            });
+            let [Some(left), Some(right)] = pair else { continue };
+            if pieces_join(&self.face_main, left.glyph_id.into(), right.glyph_id.into()) {
+                self.result_buf[col - 1].as_mut().unwrap().join_right = true;
+                self.result_buf[col].as_mut().unwrap().join_left = true;
+            }
+        }
     }
 
     fn shape_segment(&mut self) -> rustybuzz::GlyphBuffer {
@@ -431,8 +466,12 @@ impl<'a> TextShaper<'a> {
                     glyph_id,
                     cell_span,
                     join_left: false,
+                    join_right: false,
                 });
             }
+        }
+        if !rtl {
+            self.join_pieces(start, end);
         }
         if cacheable {
             if self.segments.len() == 256 {
@@ -505,8 +544,8 @@ fn cached_segments_match_uncached_at_different_columns() {
             grid.put_char(ch);
         }
         let mut reference = TextShaper::new(&data, 0).unwrap();
-        // Bypass both row and segment caches. The reference has no row key.
-        let expected = reference.shape_uncached(grid.display_row(0, 0).unwrap(), false, None);
+        // A new shaper has nothing cached.
+        let expected = reference.shape_line(&grid, 0);
         assert_eq!(shaper.shape_line(&grid, 0), expected);
         assert_eq!(shaper.shape_line(&grid, 0), expected);
     }
@@ -569,7 +608,7 @@ fn styled_cells_split_regular_runs_on_cache_hits() {
         grid.reset_attrs();
         grid.put_char('x');
         let mut reference = TextShaper::new(&data, 0).unwrap();
-        let expected = reference.shape_uncached(grid.display_row(0, 0).unwrap(), false, None);
+        let expected = reference.shape_line(&grid, 0);
         for _ in 0..2 {
             let actual = shaper.shape_line(&grid, 0);
             assert_eq!(actual, expected);

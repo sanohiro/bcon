@@ -199,27 +199,28 @@ impl FontFinder {
     /// Search for Nerd Font (symbol/icon font)
     pub fn find_nerd_font(&self) -> Option<FontMatch> {
         let candidates = [
-            // Nerd Font variants (most common)
-            "Hack Nerd Font Mono",
+            // Icons in the Mono variants are shrunk to one cell. The renderer
+            // fits larger icons itself and uses a blank cell after them.
             "Hack Nerd Font",
-            "HackNerdFontMono",
             "HackNerdFont",
-            "FiraCode Nerd Font Mono",
             "FiraCode Nerd Font",
-            "FiraCodeNerdFontMono",
             "FiraCodeNerdFont",
-            "JetBrainsMono Nerd Font Mono",
             "JetBrainsMono Nerd Font",
-            "JetBrainsMonoNerdFontMono",
             "JetBrainsMonoNerdFont",
-            "DejaVuSansMono Nerd Font Mono",
             "DejaVuSansMono Nerd Font",
-            "DejaVuSansM Nerd Font Mono",
             "DejaVuSansM Nerd Font",
-            "SauceCodePro Nerd Font Mono",
             "SauceCodePro Nerd Font",
-            "Symbols Nerd Font Mono",
             "Symbols Nerd Font",
+            "Hack Nerd Font Mono",
+            "HackNerdFontMono",
+            "FiraCode Nerd Font Mono",
+            "FiraCodeNerdFontMono",
+            "JetBrainsMono Nerd Font Mono",
+            "JetBrainsMonoNerdFontMono",
+            "DejaVuSansMono Nerd Font Mono",
+            "DejaVuSansM Nerd Font Mono",
+            "SauceCodePro Nerd Font Mono",
+            "Symbols Nerd Font Mono",
         ];
 
         for name in candidates {

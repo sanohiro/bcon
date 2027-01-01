@@ -457,11 +457,10 @@ fn draw_block_text(
             continue;
         }
         let style = rendered_style(cell, atlas);
-        if is_narrow_icon(cell, style)
-            && !(col + 1 < grid.cols() && icon_has_space(cell, grid.cell(row, col + 1))
-                && !(col > 0 && is_narrow_icon(grid.cell(row, col - 1), style)))
-        {
-            if let Some(icon) = atlas.fitted_icon(cell.ch()) {
+        if is_narrow_icon(cell, style) {
+            let spare = col + 1 < grid.cols() && icon_has_space(cell, grid.cell(row, col + 1))
+                && !(col > 0 && is_narrow_icon(grid.cell(row, col - 1), style));
+            if let Some(icon) = if spare { atlas.wide_icon(cell.ch()) } else { atlas.fitted_icon(cell.ch()) } {
                 renderer.push_glyph_with_info(&icon, origin, baseline, fg, bg, 1.0);
                 continue;
             }
@@ -478,7 +477,7 @@ fn draw_block_text(
             }
         }
         if let Some(sg) = shaped.and_then(|map| *map.get(col)?).filter(|g| g.glyph_id != 0) {
-            let key = font::lcd_atlas::GlyphKey::shaped(style, sg.glyph_id);
+            let key = sg.key(style);
             if let Some(info) = atlas.get_glyph_by_id(&key) {
                 let info = sg.placed(*info);
                 let left = (origin + info.bearing_x).round();
@@ -7022,8 +7021,8 @@ Install seatd/logind or run as root (or set BCON_BACKEND=vt when root). Error: {
                             continue;
                         }
                         let Some(sg) = glyphs[first_col].filter(|sg| sg.glyph_id != 0) else { break };
-                        let key = font::lcd_atlas::GlyphKey { font_idx: 0, glyph_id: sg.glyph_id };
-                        let Some(info) = glyph_atlas.resolve_glyph_id(key) else { break };
+                        let key = sg.key(font::lcd_atlas::FontStyle::Regular);
+                        let Some(info) = glyph_atlas.resolve_glyph_id(key).map(|info| sg.placed(info)) else { break };
                         let x = margin_x + first_col as f32 * cell_w;
                         text_renderer.push_glyph_with_info(&info, x, baseline, default_fg, plain_bg, plain_mix);
                         first_col += sg.cell_span as usize;
@@ -7601,13 +7600,13 @@ Install seatd/logind or run as root (or set BCON_BACKEND=vt when root). Error: {
                                 && icon_has_space(cell, term.display_cell(row, col + 1))
                                 && !row_selection.is_some_and(|(s, e)| boundary(s, e))
                                 && !row_search_matches.iter().any(|&(s, e, _)| boundary(s, e));
-                            if !spare {
-                                if let Some(icon) = glyph_atlas.fitted_icon(first_char) {
-                                    text_renderer.push_glyph_with_info(
-                                        &icon, x, baseline_y, fg, bg, lcd_mix,
-                                    );
-                                    break 'glyph;
-                                }
+                            let icon = if spare { glyph_atlas.wide_icon(first_char) }
+                                else { glyph_atlas.fitted_icon(first_char) };
+                            if let Some(icon) = icon {
+                                text_renderer.push_glyph_with_info(
+                                    &icon, x, baseline_y, fg, bg, lcd_mix,
+                                );
+                                break 'glyph;
                             }
                         }
 
@@ -7625,7 +7624,7 @@ Install seatd/logind or run as root (or set BCON_BACKEND=vt when root). Error: {
                             .and_then(|map| map[col])
                             .filter(|sg| sg.glyph_id != 0)
                         {
-                            let key = font::lcd_atlas::GlyphKey::shaped(font_style, sg.glyph_id);
+                            let key = sg.key(font_style);
                             if let Some(info) = glyph_atlas.resolve_glyph_id(key) {
                                 let info = sg.placed(info);
                                 text_renderer.push_glyph_with_info(&info, x, baseline_y, fg, bg, lcd_mix);
