@@ -212,7 +212,7 @@ impl ImagePlacement {
         let (width, height) = self.draw_size(cw, ch);
         let (u0, v0, u1, v1) = self.uv();
         let offset = self.offset_y as f32;
-        if self.clipped_top == 0 && self.clipped_bottom == 0 {
+        if height == 0. || (self.clipped_top == 0 && self.clipped_bottom == 0) {
             return (offset, width, height, (u0, v0, u1, v1));
         }
         let cut = self.clipped_top as f32 * ch;
@@ -280,13 +280,16 @@ impl ImagePlacement {
     /// the image over that many cells, one of them alone scales it keeping
     /// the source aspect ratio, and neither shows it at its pixel size.
     pub fn draw_size(&self, cell_w: f32, cell_h: f32) -> (f32, f32) {
+        if self.src_x >= self.pixel_width || self.src_y >= self.pixel_height { return (0., 0.); }
         let (_, _, w, h) = self.source_rect();
         let (w, h) = (w as f32, h as f32);
+        let across = (self.req_cols as f32 * cell_w - self.offset_x as f32).max(1.);
+        let down = (self.req_rows as f32 * cell_h - self.offset_y as f32).max(1.);
         match (self.req_cols, self.req_rows) {
             (0, 0) => (w, h),
-            (c, 0) => (c as f32 * cell_w, c as f32 * cell_w * h / w),
-            (0, r) => (r as f32 * cell_h * w / h, r as f32 * cell_h),
-            (c, r) => (c as f32 * cell_w, r as f32 * cell_h),
+            (_, 0) => (across, across * h / w),
+            (0, _) => (down * w / h, down),
+            _ => (across, down),
         }
     }
 

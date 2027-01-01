@@ -21,7 +21,7 @@ fn animation_frames_evict_older_images_instead_of_failing() {
     assert!(t.images.contains(1) && t.images.contains(2));
     replies(&t);
     feed(&mut t, b"\x1b_Ga=f,i=2,f=24,s=1,v=1,z=50;/wAA\x1b\\");
-    assert_eq!(replies(&t), ["\x1b_Gi=2;OK\x1b\\"]);
+    assert_eq!(replies(&t), ["\x1b_Gi=2,r=2;OK\x1b\\"]);
     assert_eq!(t.images.get(2).unwrap().total_frames(), 2);
     assert!(!t.images.contains(1));
     assert_eq!(t.images.total_bytes, 8_000_000);

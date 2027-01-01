@@ -91,7 +91,9 @@ impl Source {
                 let file = File::open(format!("/proc/self/fd/{}", pinned.as_raw_fd()))?;
                 Ok((file, Cleanup::None))
             }
-            Self::Staged | Self::Temporary => open_staged(Path::new(name), self == Self::Temporary),
+            Self::Staged => open_staged(Path::new(name), false),
+            // Show a file from another directory, such as TMPDIR, but keep it.
+            Self::Temporary => open_staged(Path::new(name), true).or_else(|_| Self::File.open(name)),
         }
     }
 }
@@ -315,7 +317,7 @@ impl SessionImageOpener {
         if let Some(file) = &file {
             let meta = file.metadata()?;
             ensure!(
-                meta.is_file() && (source == Source::File || meta.uid() == uid.as_raw()),
+                meta.is_file() && (matches!(source, Source::File | Source::Temporary) || meta.uid() == uid.as_raw()),
                 "unexpected image descriptor"
             );
         }
@@ -467,6 +469,20 @@ mod tests {
         symlink(dir.path().join("ordinary"), &link).unwrap();
         assert!(open_staged(&link, true).is_err());
         assert!(Source::File.open("/dev/null").is_err());
+    }
+
+    #[test]
+    fn temporary_files_of_another_directory_are_read_and_kept() {
+        if Uid::effective().is_root() { return; }
+        let dir = tempfile::tempdir_in("/var/tmp").unwrap();
+        let path = dir.path().join("tty-graphics-protocol-1");
+        std::fs::write(&path, b"image").unwrap();
+        let (mut file, cleanup) = Source::Temporary.open(path.to_str().unwrap()).unwrap();
+        let mut data = String::new();
+        file.read_to_string(&mut data).unwrap();
+        assert_eq!(data, "image");
+        cleanup.after_read(&file).unwrap();
+        assert!(path.exists());
     }
 
     #[test]

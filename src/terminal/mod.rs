@@ -902,19 +902,16 @@ impl ImageRegistry {
         }
     }
 
-    fn store_frame(&mut self, grid: &Grid, frame: kitty::KittyFrameData) -> Result<bool, &'static str> {
+    fn store_frame(&mut self, grid: &Grid, frame: kitty::KittyFrameData) -> Result<(bool, u32), &'static str> {
         let image = self.images.get(&frame.image_id).ok_or("ENOENT:image not found")?;
         if image.indexed.is_some() {
             return Err("EINVAL:indexed color images cannot be animated");
         }
         let total = image.total_frames();
-        let number = if frame.frame_number == 0 {
-            total + 1
-        } else {
-            frame.frame_number
-        };
+        // As in kitty, a number past the end also adds a frame.
+        let number = if (1..=total).contains(&frame.frame_number) { frame.frame_number } else { total + 1 };
         let append = number == total + 1;
-        if number > total + 1 || number > 4096 {
+        if number > 4096 {
             return Err("EINVAL:invalid animation frame number");
         }
         let width = frame.width.min(image.width.saturating_sub(frame.x)) as usize;
@@ -990,7 +987,7 @@ impl ImageRegistry {
         let current = number == image.current_frame + 1;
         image.hidden_frame_edited |= changed && !current && !append;
         self.enforce_limits();
-        Ok(current && changed)
+        Ok((current && changed, number))
     }
 
     /// Remove image by ID
@@ -3086,9 +3083,10 @@ impl Terminal {
                 let id = frame_data.image_id;
                 let rect = [frame_data.x, frame_data.y, frame_data.width, frame_data.height];
                 let result = self.images.store_frame(&self.grid, frame_data);
-                if matches!(result, Ok(true)) {
+                if matches!(result, Ok((true, _))) {
                     self.current_frame_changed(id, Some(rect));
                 }
+                let reply = kitty::ReplyKeys { frame: result.map_or(reply.frame, |(_, number)| number), ..reply };
                 self.maybe_send_kitty_response(
                     client_requested_response,
                     quiet,
@@ -3186,7 +3184,8 @@ impl Terminal {
                         if changed {
                             self.current_frame_changed(cmd.image_id, None);
                         }
-                        Ok("")
+                        // kitty acknowledges only failures.
+                        return;
                     }
                 };
                 self.maybe_send_kitty_response(client_requested_response, quiet, reply, result);
@@ -9078,6 +9077,37 @@ mod review_regression_tests {
     }
 
     #[test]
+    fn pixel_offsets_stay_inside_the_requested_cells() {
+        let area = |keys: &str| {
+            let pixels = base64_simd::STANDARD.encode_to_string([9; 48]);
+            let t = term(40, 10, format!("\x1b_Ga=T,i=1,f=24,s=4,v=4,q=2,{keys};{pixels}\x1b\\").as_bytes());
+            let p = &t.grid.image_placements[0];
+            let (y, width, height, _) = p.visible_region(10., 20.);
+            (p.offset_x as f32, y, width, height)
+        };
+        assert_eq!(area("c=2,r=1,X=5,Y=6"), (5., 6., 15., 14.));
+        assert_eq!(area("c=2,X=5,Y=6"), (5., 6., 15., 15.));
+        assert_eq!(area("r=1,X=5,Y=6"), (5., 6., 14., 14.));
+        assert_eq!(area("X=5,Y=6"), (5., 6., 4., 4.));
+        // Nothing of the image lies in this source rectangle.
+        assert_eq!(area("x=4,c=5,r=3"), (0., 0., 0., 0.));
+    }
+
+    #[test]
+    fn animation_replies_match_kitty() {
+        let mut t = term(8, 4, b"\x1b_Ga=t,i=1,f=24,s=1,v=1,q=2;AAAA\x1b\\");
+        let mut reply = |command: &str| {
+            feed(&mut t, format!("\x1b_G{command}\x1b\\").as_bytes());
+            std::mem::take(&mut *t.kitty_replies.borrow_mut()).concat()
+        };
+        assert_eq!(reply("a=f,i=1,r=5,f=24,s=1,v=1;/wAA"), "\x1b_Gi=1,r=2;OK\x1b\\", "past the end");
+        assert_eq!(reply("a=f,i=1,f=24,s=1,v=1;/wAA"), "\x1b_Gi=1,r=3;OK\x1b\\");
+        assert_eq!(reply("a=f,i=1,r=2,f=24,s=1,v=1;/wAA"), "\x1b_Gi=1,r=2;OK\x1b\\");
+        assert_eq!(reply("a=a,i=1,s=3"), "", "only failures are reported");
+        assert!(reply("a=a,i=2,s=3").contains("ENOENT"));
+    }
+
+    #[test]
     fn retained_preview_requires_clean_image_and_disjoint_rows() {
         let mut t = term(40, 24, b"\x1b[4;1H\x1b_Ga=T,i=5,C=1,c=6,r=4,f=24,s=1,v=1,q=2;/wAA\x1b\\");
         let preview = |t: &Terminal| t.isolated_images(10., 20.);
@@ -9091,9 +9121,8 @@ mod review_regression_tests {
         t.grid.mark_dirty(8);
         assert_eq!(preview(&t), Some(key.clone()));
         t.grid.image_placements[0].offset_y = 1;
-        assert!(preview(&t).is_none(), "subcell offset");
+        assert!(preview(&t).is_some_and(|moved| moved != key), "subcell offset");
         t.clear_dirty();
-        assert_ne!(preview(&t), Some(key));
         t.dirty_image_ids.insert(5);
         assert!(preview(&t).is_none());
         t.dirty_image_ids.clear();
