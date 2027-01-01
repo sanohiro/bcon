@@ -94,9 +94,9 @@ pub struct Drag {
 }
 
 impl Drag {
-    pub fn new(term: &Terminal, row: usize, col: usize) -> Self {
+    pub fn new(term: &Terminal, row: usize, col: usize, block: bool) -> Self {
         let mut selection = CopyModeState::new(row, col);
-        selection.toggle_selection(term.grid.scrollback_total().saturating_sub(term.scroll_offset as u64));
+        selection.toggle_selection(term.grid.scrollback_total().saturating_sub(term.scroll_offset as u64), block);
         Self {
             selection, alternate: term.grid.is_alternate_screen(),
             size: (term.grid.rows(), term.grid.cols()), edge: 0, next: None,

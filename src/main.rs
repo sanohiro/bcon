@@ -1433,13 +1433,14 @@ fn handle_selection_key(term: &mut terminal::Terminal, movement: SelectionMove) 
         anchor_col: cur_col,
         end_row: cur_row,
         end_col: cur_col,
+        block: false,
     });
 
     match movement {
         SelectionMove::Left => {
             if sel.end_col > 0 {
                 sel.end_col -= 1;
-            } else if sel.end_row > 0 {
+            } else if sel.end_row > 0 && !sel.block {
                 sel.end_row -= 1;
                 sel.end_col = cols.saturating_sub(1);
             }
@@ -1447,7 +1448,7 @@ fn handle_selection_key(term: &mut terminal::Terminal, movement: SelectionMove) 
         SelectionMove::Right => {
             if sel.end_col < cols - 1 {
                 sel.end_col += 1;
-            } else if sel.end_row < rows - 1 {
+            } else if sel.end_row < rows - 1 && !sel.block {
                 sel.end_row += 1;
                 sel.end_col = 0;
             }
@@ -1518,7 +1519,7 @@ fn selection_keys_keep_text_outside_the_view() {
         if line != "four" { term.grid.carriage_return(); term.grid.linefeed(); }
     }
     term.scroll_back(1);
-    term.selection = Some(terminal::Selection { anchor_row: 0, anchor_col: 0, end_row: 1, end_col: 4 });
+    term.selection = Some(terminal::Selection { anchor_row: 0, anchor_col: 0, end_row: 1, end_col: 4, block: false });
     term.scroll_back(1);
     assert_eq!(term.get_selection_text(), "two\nthree");
     // The highlight already reaches the last visible cell.
@@ -4800,9 +4801,9 @@ Install seatd/logind or run as root (or set BCON_BACKEND=vt when root). Error: {
                             xkbcommon::xkb::keysyms::KEY_l | xkbcommon::xkb::keysyms::KEY_Right => {
                                 term.copy_mode_glyph(true);
                             }
-                            // v: Toggle selection
+                            // v: Toggle selection, Ctrl+v: of a rectangle
                             xkbcommon::xkb::keysyms::KEY_v => {
-                                term.copy_mode_toggle_selection();
+                                term.copy_mode_toggle_selection(ctrl);
                             }
                             // y: Yank (copy and exit)
                             xkbcommon::xkb::keysyms::KEY_y => {
@@ -5207,8 +5208,10 @@ Install seatd/logind or run as root (or set BCON_BACKEND=vt when root). Error: {
                         let col = ((*x - mouse_offset_x).max(0.0) / cell_w as f64) as usize;
                         let row = ((*y - mouse_offset_y).max(0.0) / cell_h as f64) as usize;
 
+                        // Ctrl+Alt+drag selects a rectangle
+                        let block = mouse_mods.ctrl && mouse_mods.alt;
                         // Ctrl+Left click: Copy URL to clipboard
-                        if mouse_mods.ctrl && *button == input::MouseButton::Left {
+                        if mouse_mods.ctrl && !block && *button == input::MouseButton::Left {
                             let clamped_row = row.min(last_row);
                             let clamped_col = col.min(last_col);
                             if let Some(url) = term.detect_url_at(clamped_row, clamped_col) {
@@ -5255,21 +5258,21 @@ Install seatd/logind or run as root (or set BCON_BACKEND=vt when root). Error: {
 
                             term.clear_selection();
                             match click_count {
-                                2 => {
+                                2 if !block => {
                                     // Double click: Word selection
                                     term.select_word(clamped_row, clamped_col,
                                         &cfg.mouse.word_delimiters, cfg.mouse.select_quoted);
                                     pointer.drag = None;
                                 }
-                                3 => {
+                                3 if !block => {
                                     // Triple click: Line selection
                                     term.select_line(clamped_row);
                                     pointer.drag = None;
                                 }
                                 _ => {
                                     // Single click: Start normal selection
-                                    term.start_selection(clamped_row, clamped_col);
-                                    pointer.drag = Some(input::pointer::Drag::new(term, clamped_row, clamped_col));
+                                    term.start_selection(clamped_row, clamped_col, block);
+                                    pointer.drag = Some(input::pointer::Drag::new(term, clamped_row, clamped_col, block));
                                 }
                             }
                         }
@@ -7936,15 +7939,10 @@ Install seatd/logind or run as root (or set BCON_BACKEND=vt when root). Error: {
             // Text
             text_renderer.begin();
 
-            let status = if term
-                .copy_mode
-                .as_ref()
-                .map(|cm| cm.selecting)
-                .unwrap_or(false)
-            {
-                "[VISUAL] v:toggle  y:yank  hjkl:move  /:search  Esc:exit"
-            } else {
-                "[COPY] v:select  y:yank  hjkl:move  /:search  Esc:exit"
+            let status = match term.copy_mode.filter(|cm| cm.selecting).map(|cm| cm.block) {
+                Some(false) => "[VISUAL] v:end  ^V:block  y:yank  hjkl:move  /:search  Esc:exit",
+                Some(true) => "[VISUAL BLOCK] v:text  ^V:end  y:yank  hjkl:move  /:search  Esc:exit",
+                None => "[COPY] v:select  ^V:block  y:yank  hjkl:move  /:search  Esc:exit",
             };
 
             // Background color for LCD compositing (matches ui_renderer bar)

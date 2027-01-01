@@ -135,6 +135,7 @@ select_left = []
 - On the primary screen, drag to the top or bottom edge of the text area and pause to scroll through history. Move away from the edge to stop. Releasing the button copies the entire selection, including text outside the viewport.
 - `Ctrl+Left click` copies a detected URL without trailing punctuation or unmatched closing brackets. Explicit OSC 8 links are copied verbatim.
 - Hold `Shift` and drag with the left button to select text. `Shift+Middle click` pastes. Both work even when the application uses the mouse. Set `mouse.paste_on_middle_click = false` to disable middle-click paste even with Shift.
+- Hold `Ctrl+Alt` and drag to select a rectangle, for example one column of a table. Each row is copied as a line of its own. Add `Shift` when the application uses the mouse.
 - Slide two fingers vertically to move through bcon's history pixel by pixel. After a flick the history keeps moving, slows down and stops on a whole row. Touch the pad, click or type to stop it. Flick again to add speed. If you rest your fingers before lifting them, the nearest row is aligned instead. Selection, search and copy mode keep whole-row steps. Set `mouse.kinetic_scroll = false` to stop when you lift your fingers.
 - High-resolution wheels move the history by pixels as well and complete the row when they rest.
 - Half-page scrolling with the keyboard shows the way to the new position in 150 ms. Set `terminal.smooth_scroll = false` to jump at once.
@@ -172,7 +173,8 @@ Enter copy mode with `Ctrl+Shift+Space` (default) to navigate and select text us
 | `0/$` or `Home/End` | Line start/end |
 | `g/G` | Top/bottom of buffer |
 | `Ctrl+U/D` | Half a page up/down |
-| `v` | Start/toggle selection |
+| `v` | Start/end selection |
+| `Ctrl+V` | Start/end selection of a rectangle. During a selection, `v` and `Ctrl+V` switch between the two kinds. |
 | `y` | Yank (copy) and exit |
 | `/` | Search |
 | `Esc` | Exit copy mode |

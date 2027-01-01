@@ -12,7 +12,9 @@ wait for its release.
   configured value or the device default, also on reload. Checked on Parallels
   with uinput devices, every option except `tap_and_drag`, `drag_lock`,
   `scroll_button_lock` and `"edge"`. No physical touchpad was available.
-- Next: rectangular selection, selecting and naming tabs, label hints,
+- Done: rectangular selection (`Selection::block`), `Ctrl+Alt`+drag and `Ctrl+V`
+  in copy mode. Changing the column count drops a rectangle.
+- Next: selecting and naming tabs, label hints,
   notifications when a long command finishes, then the rest of the survey.
 
 ## How text looks (done)

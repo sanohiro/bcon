@@ -85,6 +85,8 @@ pub struct CopyModeState {
     pub cursor_col: usize,
     /// Selection active flag
     pub selecting: bool,
+    /// Select a rectangle instead of running text
+    pub block: bool,
     /// Selection start (when selecting=true). The row is absolute
     /// (`scrollback_total - scroll_offset + display row`), so it stays on
     /// its line while copy mode scrolls.
@@ -98,14 +100,18 @@ impl CopyModeState {
             cursor_row,
             cursor_col,
             selecting: false,
+            block: false,
             anchor_row: 0,
             anchor_col: 0,
         }
     }
 
-    /// Start/toggle selection. `view_top` is the absolute row shown on
-    /// display row 0.
-    pub fn toggle_selection(&mut self, view_top: u64) {
+    /// Start or end a selection, or change its kind. `view_top` is the
+    /// absolute row shown on display row 0.
+    pub fn toggle_selection(&mut self, view_top: u64, block: bool) {
+        let change = self.selecting && self.block != block;
+        self.block = block;
+        if change { return; }
         if self.selecting {
             self.selecting = false;
         } else {
@@ -116,20 +122,21 @@ impl CopyModeState {
     }
 
     /// Return current selection range in display coordinates. An anchor
-    /// scrolled out of view is clamped to the nearest visible corner.
+    /// scrolled out of view is clamped to the nearest visible corner. A
+    /// rectangle keeps its columns.
     pub fn get_selection(&self, grid: &Grid, scroll_offset: usize) -> Option<Selection> {
         if !self.selecting {
             return None;
         }
         let (view_top, rows, cols) = (copy_view_top(grid, scroll_offset), grid.rows(), grid.cols());
         let (anchor_row, anchor_col) = if self.anchor_row < view_top {
-            (0, 0)
+            (0, if self.block { self.anchor_col } else { 0 })
         } else if self.anchor_row - view_top >= rows as u64 {
-            (rows.saturating_sub(1), cols.saturating_sub(1))
+            (rows.saturating_sub(1), if self.block { self.anchor_col } else { cols.saturating_sub(1) })
         } else {
             ((self.anchor_row - view_top) as usize, self.anchor_col)
         };
-        Some(Selection { anchor_row, anchor_col, end_row: self.cursor_row, end_col: self.cursor_col })
+        Some(Selection { anchor_row, anchor_col, end_row: self.cursor_row, end_col: self.cursor_col, block: self.block })
     }
 }
 
@@ -273,6 +280,8 @@ pub struct Selection {
     /// Selection end point (current position)
     pub end_row: usize,
     pub end_col: usize,
+    /// The two cells are opposite corners of a rectangle
+    pub block: bool,
 }
 
 impl Selection {
@@ -280,7 +289,14 @@ impl Selection {
     /// Both anchor_col and end_col are stored as inclusive cell positions.
     /// This method returns (sr, sc, er, ec) where sc is inclusive and ec is EXCLUSIVE.
     pub fn normalized(&self) -> (usize, usize, usize, usize) {
-        if (self.anchor_row, self.anchor_col) <= (self.end_row, self.end_col) {
+        if self.block {
+            (
+                self.anchor_row.min(self.end_row),
+                self.anchor_col.min(self.end_col),
+                self.anchor_row.max(self.end_row),
+                self.anchor_col.max(self.end_col) + 1,
+            )
+        } else if (self.anchor_row, self.anchor_col) <= (self.end_row, self.end_col) {
             (
                 self.anchor_row,
                 self.anchor_col,
@@ -306,8 +322,8 @@ impl Selection {
         if row < sr || row > er {
             return None;
         }
-        let start = if row == sr { sc } else { 0 };
-        let end = if row == er {
+        let start = if self.block || row == sr { sc } else { 0 };
+        let end = if self.block || row == er {
             ec.min(max_cols)
         } else {
             max_cols
@@ -320,20 +336,7 @@ impl Selection {
 
     /// Check if specified cell is within selection range
     pub fn contains(&self, row: usize, col: usize) -> bool {
-        let (sr, sc, er, ec) = self.normalized();
-        if row < sr || row > er {
-            return false;
-        }
-        if row == sr && row == er {
-            return col >= sc && col < ec;
-        }
-        if row == sr {
-            return col >= sc;
-        }
-        if row == er {
-            return col < ec;
-        }
-        true // Middle rows are fully selected
+        self.cols_for_row(row, usize::MAX).is_some_and(|(start, end)| (start..end).contains(&col))
     }
 }
 
@@ -1501,11 +1504,16 @@ impl Terminal {
         // Static image producers may have exited. Keep the decoded pixels
         // and let the grid move their placements along with the text.
         let top = self.grid.scrollback_len().saturating_sub(self.scroll_offset);
+        // Rewrapped text no longer lines up in a rectangle.
+        if new_cols != self.grid.cols() && self.selection.is_some_and(|s| s.block) { self.clear_selection(); }
+        let block = self.selection.is_some_and(|s| s.block);
         let bounds = self.selection_bounds();
         let oldest = self.oldest_history_line();
         let position = |(row, col): (u64, usize)| {
             row.checked_sub(oldest).map_or((0, 0), |r| (r as usize, col))
         };
+        // A rectangle keeps its columns when a corner left the history.
+        let corner = |point: (u64, usize)| if block { (position(point).0, point.1) } else { position(point) };
         // A partial scan's first hit isn't the user's navigation target.
         let target = self.search.as_ref().and_then(|s| match s.work.as_deref().map(|w| &w.action) {
             Some(SearchAction::Navigate { resume, .. }) => resume.map(position),
@@ -1516,8 +1524,8 @@ impl Terminal {
         });
         let mut points = [
             (self.scroll_offset > 0).then_some((top, 0)),
-            bounds.map(|b| position(b[0])),
-            bounds.map(|b| position(b[1])),
+            bounds.map(|b| corner(b[0])),
+            bounds.map(|b| corner(b[1])),
             target,
             // Before selection starts the copy cursor is independent of
             // both ends of an existing mouse selection.
@@ -1561,7 +1569,7 @@ impl Terminal {
         }
         if !selecting {
             let absolute = |(r, c): (usize, usize)| (oldest + r as u64, c);
-            self.project_selection(points[1].zip(points[2]).map(|(a, b)| [absolute(a), absolute(b)]));
+            self.project_selection(points[1].zip(points[2]).map(|(a, b)| [absolute(a), absolute(b)]), block);
         }
         if let Some(s) = self.search.as_mut().filter(|s| s.pending()) {
             // Restart on the new rows, preserving the compiled pattern and
@@ -3362,20 +3370,20 @@ impl Terminal {
     }
 
     /// Clip only the highlight. Copying and reflow need both original ends.
-    fn project_selection(&mut self, bounds: Option<[(u64, usize); 2]>) {
+    fn project_selection(&mut self, bounds: Option<[(u64, usize); 2]>, block: bool) {
         self.clear_selection();
         let Some([a, b]) = bounds else { return };
         let top = copy_view_top(&self.grid, self.scroll_offset);
         let bottom = top + self.grid.rows() as u64 - 1;
         if a.0.max(b.0) < top || a.0.min(b.0) > bottom { return; }
         let clip = |(row, col): (u64, usize)| {
-            if row < top { (0, 0) }
-            else if row > bottom { (self.grid.rows() - 1, self.grid.cols() - 1) }
+            if row < top { (0, if block { col } else { 0 }) }
+            else if row > bottom { (self.grid.rows() - 1, if block { col } else { self.grid.cols() - 1 }) }
             else { ((row - top) as usize, col) }
         };
         let (anchor_row, anchor_col) = clip(a);
         let (end_row, end_col) = clip(b);
-        self.selection = Some(Selection { anchor_row, anchor_col, end_row, end_col });
+        self.selection = Some(Selection { anchor_row, anchor_col, end_row, end_col, block });
         if a.0.min(b.0) < top || a.0.max(b.0) > bottom {
             self.drag_bounds = bounds;
         }
@@ -3386,12 +3394,13 @@ impl Terminal {
     fn set_scroll_offset(&mut self, offset: usize) -> bool {
         if offset == self.scroll_offset { return false; }
         let bounds = self.selection_bounds();
+        let block = self.selection.is_some_and(|s| s.block);
         self.move_view(offset);
         if let Some(cm) = self.copy_mode.as_ref().filter(|cm| cm.selecting) {
             self.selection = cm.get_selection(&self.grid, offset);
             self.drag_bounds = None;
         } else {
-            self.project_selection(bounds);
+            self.project_selection(bounds, block);
         }
         true
     }
@@ -3461,13 +3470,14 @@ impl Terminal {
         (start, end)
     }
 
-    pub fn start_selection(&mut self, row: usize, col: usize) {
+    pub fn start_selection(&mut self, row: usize, col: usize, block: bool) {
         self.drag_bounds = None;
         self.selection = Some(Selection {
             anchor_row: row,
             anchor_col: col,
             end_row: row,
             end_col: col,
+            block,
         });
     }
 
@@ -3476,17 +3486,18 @@ impl Terminal {
         self.project_selection(drag.selecting.then_some([
             (drag.anchor_row, drag.anchor_col),
             (top + drag.cursor_row as u64, drag.cursor_col),
-        ]));
+        ]), drag.block);
     }
 
     /// Get text in selection range
     pub fn get_selection_text(&self) -> String {
         let Some(bounds) = self.selection_bounds() else { return String::new() };
         let oldest = self.oldest_history_line();
+        let block = self.selection.is_some_and(|s| s.block);
         let [(anchor_row, anchor_col), (end_row, end_col)] = bounds.map(|(row, col)| {
-            row.checked_sub(oldest).map_or((0, 0), |r| (r as usize, col))
+            row.checked_sub(oldest).map_or((0, if block { col } else { 0 }), |r| (r as usize, col))
         });
-        self.selection_text(&Selection { anchor_row, anchor_col, end_row, end_col }, 0)
+        self.selection_text(&Selection { anchor_row, anchor_col, end_row, end_col, block }, 0)
     }
 
     /// Cell on `line`, counted from the oldest history row through the
@@ -3505,7 +3516,7 @@ impl Terminal {
     /// Text of `sel`, whose rows count from line `first_line`.
     fn selection_text(&self, sel: &Selection, first_line: usize) -> String {
         let (sr, sc, er, ec) = sel.normalized();
-        self.range_text(first_line, sr, sc, er, ec)
+        self.range_text(first_line, sr, sc, er, ec, sel.block)
     }
 
     pub fn last_output_text(&self) -> Option<String> {
@@ -3521,19 +3532,19 @@ impl Terminal {
             return None;
         }
         let text = self.range_text(0, (start.0 - oldest) as usize, start.1,
-            (end.0 - oldest) as usize, end.1);
+            (end.0 - oldest) as usize, end.1, false);
         (!text.is_empty()).then_some(text)
     }
 
-    fn range_text(&self, first_line: usize, sr: usize, sc: usize, er: usize, ec: usize) -> String {
+    fn range_text(&self, first_line: usize, sr: usize, sc: usize, er: usize, ec: usize, block: bool) -> String {
         let mut result = String::new();
         let cols = self.grid.cols();
 
         let mut text = String::new();
         let mut columns = Vec::new();
         for row in sr..=er {
-            let col_start = if row == sr { sc } else { 0 };
-            let col_end = if row == er { ec.min(cols) } else { cols };
+            let col_start = if block || row == sr { sc } else { 0 };
+            let col_end = if block || row == er { ec.min(cols) } else { cols };
             let line_start = result.len();
             let index = first_line + row;
             if let Some(line) = self.grid.display_row(index, self.grid.scrollback_len())
@@ -3554,7 +3565,7 @@ impl Terminal {
                     result.push_str(&text[start..end]);
                 }
             }
-            if row == er || !self.grid.line_wrapped(first_line + row) {
+            if block || row == er || !self.grid.line_wrapped(first_line + row) {
                 result.truncate(line_start + skip_padding_blocks(&result[line_start..]).trim_end().len());
                 if row < er { result.push('\n'); }
             }
@@ -3622,7 +3633,7 @@ impl Terminal {
                             self.drag_bounds = None;
                             self.selection = Some(Selection {
                                 anchor_row: (left + 1) / cols, anchor_col: (left + 1) % cols,
-                                end_row: (pos - 1) / cols, end_col: (pos - 1) % cols,
+                                end_row: (pos - 1) / cols, end_col: (pos - 1) % cols, block: false,
                             });
                             self.copy_selection();
                             return;
@@ -3664,6 +3675,7 @@ impl Terminal {
             anchor_col: start % cols,
             end_row: end / cols,
             end_col: end % cols,
+            block: false,
         });
         self.copy_selection();
     }
@@ -3682,6 +3694,7 @@ impl Terminal {
             anchor_col: 0,
             end_row: end,
             end_col: cols - 1,
+            block: false,
         });
         self.copy_selection();
     }
@@ -4772,10 +4785,10 @@ impl Terminal {
         self.copy_mode_move((self.grid.rows() / 2).max(1) as isize, 0);
     }
 
-    /// Copy mode: toggle selection
-    pub fn copy_mode_toggle_selection(&mut self) {
+    /// Copy mode: toggle selection of running text or a rectangle
+    pub fn copy_mode_toggle_selection(&mut self, block: bool) {
         if let Some(ref mut cm) = self.copy_mode {
-            cm.toggle_selection(copy_view_top(&self.grid, self.scroll_offset));
+            cm.toggle_selection(copy_view_top(&self.grid, self.scroll_offset), block);
             self.drag_bounds = None;
             if cm.selecting {
                 self.selection = cm.get_selection(&self.grid, self.scroll_offset);
@@ -6563,7 +6576,7 @@ mod animation_tests {
         feed_output(&mut term, b"A\r\nB\r\nC\r\nD\r\nE\r\nF\r\nG");
         term.scroll_back(2);
         let anchor = term.display_cell(0, 0).ch();
-        term.selection = Some(Selection { anchor_row: 0, anchor_col: 0, end_row: 0, end_col: 0 });
+        term.selection = Some(Selection { anchor_row: 0, anchor_col: 0, end_row: 0, end_col: 0, block: false });
         for _ in 0..2 {
             feed_output(&mut term, b"\r\nZ");
             assert_eq!(term.display_cell(0, 0).ch(), anchor);
@@ -6766,7 +6779,7 @@ mod animation_tests {
         let cell = term.display_cell(0, 0);
         assert_eq!(cell.fg, grid::Color::Indexed(4));
         assert!(cell.attrs.contains(grid::CellAttrs::BOLD));
-        term.selection = Some(Selection { anchor_row: 0, anchor_col: 0, end_row: 0, end_col: 89 });
+        term.selection = Some(Selection { anchor_row: 0, anchor_col: 0, end_row: 0, end_col: 89, block: false });
         assert_eq!(term.get_selection_text().trim_end(), "row0141 日本a語b✅c");
         term.start_search();
         term.search.as_mut().unwrap().query = "本a語".to_string();
@@ -6876,7 +6889,7 @@ mod animation_tests {
             let mut jump = copy;
             for i in 0..copy.len() {
                 let start = std::time::Instant::now();
-                let text = t.range_text(0, 0, 0, 19999, 100);
+                let text = t.range_text(0, 0, 0, 19999, 100, false);
                 copy[i] = start.elapsed();
                 assert_eq!(text.lines().count(), 20000);
                 let start = std::time::Instant::now();
@@ -7039,9 +7052,9 @@ mod animation_tests {
     fn copying_styled_history_keeps_wrap_spaces_and_trims_unicode_at_line_end() {
         let mut t = Terminal::test_with_scrollback(16, 2, 8);
         feed_output(&mut t, "\x1b[32mabc             def\x1b[m　\r\n2\r\n3".as_bytes());
-        assert_eq!(t.range_text(0, 0, 1, 1, 16), "bc             def");
-        assert_eq!(t.range_text(0, 0, 1, 0, 16), "bc");
-        assert_eq!(t.range_text(0, 0, 4, 0, 15), "");
+        assert_eq!(t.range_text(0, 0, 1, 1, 16, false), "bc             def");
+        assert_eq!(t.range_text(0, 0, 1, 0, 16, false), "bc");
+        assert_eq!(t.range_text(0, 0, 4, 0, 15, false), "");
         t.start_search();
         let s = t.search.as_mut().unwrap();
         s.regex = true;
@@ -7118,7 +7131,7 @@ mod animation_tests {
                     (3, 2, format!("{glyph}Z"), (1, 4)),
                     (3, 3, "Z".to_owned(), (3, 4)),
                 ] {
-                    t.selection = Some(Selection { anchor_row: 0, anchor_col, end_row: 0, end_col });
+                    t.selection = Some(Selection { anchor_row: 0, anchor_col, end_row: 0, end_col, block: false });
                     assert_eq!(t.get_selection_text(), expected);
                     assert_eq!(t.selection_cols(0), Some(range));
                 }
@@ -7136,7 +7149,7 @@ mod animation_tests {
         ] {
             let mut t = Terminal::for_test(4, 3);
             t.process_output(input.as_bytes());
-            t.selection = Some(Selection { anchor_row: t.grid.cursor_row, anchor_col: 3, end_row: 0, end_col: 0 });
+            t.selection = Some(Selection { anchor_row: t.grid.cursor_row, anchor_col: 3, end_row: 0, end_col: 0, block: false });
             assert_eq!(t.get_selection_text(), expected);
             t.start_search();
             t.search.as_mut().unwrap().query = query.into();
@@ -7365,7 +7378,7 @@ mod review_regression_tests {
             for &b in text.as_bytes() { feed(&mut t, &[b]); }
             feed(&mut t, b"x");
             assert_eq!(t.grid.cell(1, width).ch(), 'x');
-            assert_eq!(t.range_text(0, 0, 0, 1, width+1), format!("abc{text}x"));
+            assert_eq!(t.range_text(0, 0, 0, 1, width+1, false), format!("abc{text}x"));
             t.start_search();
             t.append_search_text(text);
             t.execute_search();
@@ -7395,8 +7408,8 @@ mod review_regression_tests {
     fn copy_intersects_wide_cells_without_expanding_history() {
         let t = term(10, 2, "\x1b[31mABC\x1b[m日😀\r\nb\r\nc".as_bytes());
         assert_eq!(t.grid.scrollback_len(), 1);
-        assert_eq!(t.range_text(0, 0, 4, 0, 6), "日😀");
-        assert_eq!(t.range_text(0, 0, 0, 1, 1), "ABC日😀\nb");
+        assert_eq!(t.range_text(0, 0, 4, 0, 6, false), "日😀");
+        assert_eq!(t.range_text(0, 0, 0, 1, 1, false), "ABC日😀\nb");
         assert!(t.grid.history_is_compact(0));
     }
 
@@ -7404,14 +7417,14 @@ mod review_regression_tests {
     fn protected_text_survives_only_selective_erases() {
         let mut t = term(8, 3, "a\x1b[1\"q\x1b[0m日b\x1b[2\"qc\r\nxyz".as_bytes());
         feed(&mut t, b"\x1b[1;3H\x1b[?K");
-        assert_eq!(t.range_text(0, 0, 0, 0, 8), "a日b");
+        assert_eq!(t.range_text(0, 0, 0, 0, 8, false), "a日b");
         feed(&mut t, b"\x1b[?2J");
-        assert_eq!(t.range_text(0, 0, 0, 1, 8), " 日b\n");
+        assert_eq!(t.range_text(0, 0, 0, 1, 8, false), " 日b\n");
         t.resize(6, 3);
         feed(&mut t, b"\x1b[?2J");
-        assert_eq!(t.range_text(0, 0, 0, 0, 6), " 日b");
+        assert_eq!(t.range_text(0, 0, 0, 0, 6, false), " 日b");
         feed(&mut t, b"\x1b[2J");
-        assert_eq!(t.range_text(0, 0, 0, 0, 6), "");
+        assert_eq!(t.range_text(0, 0, 0, 0, 6, false), "");
     }
 
     #[test]
@@ -7764,7 +7777,7 @@ mod review_regression_tests {
         use std::time::{Instant, Duration};
         let mut t = term(5, 3, b"one\r\ntwo\r\nthree\r\nfour\r\nfive");
         let now = Instant::now();
-        let mut d = Drag::new(&t, 2, 3);
+        let mut d = Drag::new(&t, 2, 3, false);
         d.motion(0, 0, true, now);
         d.update(&mut t, now);
         assert_eq!(t.scroll_offset, 0);
@@ -7787,7 +7800,7 @@ mod review_regression_tests {
     fn combining_space_survives_copy_search_and_reflow() {
         let mut t = term(10, 3, "ab \u{361}c".as_bytes());
         t.grid.resize(3, 4);
-        assert_eq!(t.range_text(0, 0, 0, 1, 1), "ab \u{361}c");
+        assert_eq!(t.range_text(0, 0, 0, 1, 1, false), "ab \u{361}c");
         t.start_search();
         t.append_search_text(" \u{361}");
         t.execute_search();
@@ -7949,16 +7962,16 @@ mod review_regression_tests {
     fn selection_change_dirties_only_rows_whose_highlight_changed() {
         let mut t = term(10, 8, b"");
         let dirty_rows = |t: &Terminal| t.grid.dirty_row_indices().collect::<Vec<_>>();
-        t.selection = Some(Selection { anchor_row: 1, anchor_col: 2, end_row: 5, end_col: 3 });
+        t.selection = Some(Selection { anchor_row: 1, anchor_col: 2, end_row: 5, end_col: 3, block: false });
         t.invalidate_highlights(true);
         t.clear_dirty();
         // Extending the end within its row redraws that row only.
-        t.selection = Some(Selection { anchor_row: 1, anchor_col: 2, end_row: 5, end_col: 6 });
+        t.selection = Some(Selection { anchor_row: 1, anchor_col: 2, end_row: 5, end_col: 6, block: false });
         t.invalidate_highlights(true);
         assert_eq!(dirty_rows(&t), [5]);
         t.clear_dirty();
         // Moving the end up a row redraws both end rows.
-        t.selection = Some(Selection { anchor_row: 1, anchor_col: 2, end_row: 4, end_col: 6 });
+        t.selection = Some(Selection { anchor_row: 1, anchor_col: 2, end_row: 4, end_col: 6, block: false });
         t.invalidate_highlights(true);
         assert_eq!(dirty_rows(&t), [4, 5]);
         t.clear_dirty();
@@ -8237,7 +8250,7 @@ mod review_regression_tests {
         for t in [&mut page, &mut single] {
             t.enter_copy_mode();
             t.copy_mode_move(-1, 0);
-            t.copy_mode_toggle_selection();
+            t.copy_mode_toggle_selection(false);
         }
         for direction in [-1, 1] {
             for _ in 0..7 {
@@ -8255,7 +8268,7 @@ mod review_regression_tests {
         let mut t = term(5, 2, "日本語 xy\r\nnext".as_bytes());
         t.enter_copy_mode();
         t.copy_mode_goto_top();
-        t.copy_mode_toggle_selection();
+        t.copy_mode_toggle_selection(false);
         t.copy_mode_glyph(true);
         assert_eq!(t.copy_mode.unwrap().cursor_col, 2);
         t.copy_mode_glyph(true);
@@ -8295,7 +8308,7 @@ mod review_regression_tests {
         let mut t = term(10, 2, "(\r\n日(x)\r\nz)\r\nok".as_bytes());
         t.enter_copy_mode();
         t.copy_mode_goto_top();
-        t.copy_mode_toggle_selection();
+        t.copy_mode_toggle_selection(false);
         t.copy_mode_matching_bracket();
         let cm = t.copy_mode.unwrap();
         assert_eq!((t.scroll_offset, cm.cursor_row, cm.cursor_col), (1, 1, 1));
@@ -8318,7 +8331,7 @@ mod review_regression_tests {
         let mut t = term(10, 4, b"0\r\n1\r\n2\r\n3\r\n4\r\n5\r\n6\r\n7");
         t.enter_copy_mode();
         t.copy_mode_move(-2, 0);
-        t.copy_mode_toggle_selection();
+        t.copy_mode_toggle_selection(false);
         // One move reaches the top row, two more scroll the view.
         for _ in 0..3 {
             t.copy_mode_move(-1, 0);
@@ -8380,7 +8393,7 @@ mod review_regression_tests {
         let mut t = term(10, 3, b"OLD\r");
         t.set_clipboard("keep");
         t.enter_copy_mode();
-        t.copy_mode_toggle_selection();
+        t.copy_mode_toggle_selection(false);
         t.copy_mode_move(0, 2);
         assert_eq!(t.get_selection_text(), "OLD");
         feed(&mut t, b"NEW");
@@ -8431,9 +8444,77 @@ mod review_regression_tests {
     }
 
     #[test]
+    fn rectangles_copy_the_same_columns_of_every_row() {
+        let mut t = term(12, 4, "a1  one\r\nb2  日本\r\nc3\r\nd4  four wraps".as_bytes());
+        // The bottom row wrapped, so the first row is in the history.
+        assert_eq!(t.grid.scrollback_len(), 1);
+        t.scroll_back(1);
+        // Either pair of corners describes the same rectangle.
+        for (anchor_row, anchor_col, end_row, end_col) in [(0, 4, 3, 6), (3, 6, 0, 4), (0, 6, 3, 4), (3, 4, 0, 6)] {
+            t.selection = Some(Selection { anchor_row, anchor_col, end_row, end_col, block: true });
+            // A wide character is taken whole and short rows stay as empty lines.
+            assert_eq!(t.get_selection_text(), "one\n日本\n\nfou");
+            assert_eq!([0, 1, 2, 3].map(|row| t.selection_cols(row)),
+                [Some((4, 7)), Some((4, 8)), Some((4, 7)), Some((4, 7))]);
+            let s = t.selection.unwrap();
+            assert!(s.contains(1, 4) && !s.contains(1, 3) && !s.contains(1, 7) && !s.contains(4, 5));
+        }
+        // Rows outside the view keep their columns in both directions.
+        t.scroll_forward(1);
+        assert_eq!(t.selection_cols(0), Some((4, 8)));
+        assert_eq!(t.get_selection_text(), "one\n日本\n\nfou");
+        t.scroll_back(1);
+        assert_eq!(t.get_selection_text(), "one\n日本\n\nfou");
+        // A change of height keeps the rectangle, rewrapping the text drops it.
+        t.resize(12, 5);
+        assert_eq!(t.get_selection_text(), "one\n日本\n\nfou");
+        t.resize(10, 5);
+        assert!(t.selection.is_none());
+    }
+
+    #[test]
+    fn rectangles_keep_their_columns_when_a_corner_leaves_the_history() {
+        let mut t = Terminal::test_with_scrollback(12, 3, 4);
+        for _ in 0..8 { feed(&mut t, b"abcdef\r\n"); }
+        feed(&mut t, b"abcdef");
+        t.enter_copy_mode();
+        t.copy_mode_goto_top();
+        t.copy_mode_move(0, 4);
+        t.copy_mode_toggle_selection(true);
+        t.copy_mode_goto_bottom();
+        t.copy_mode_move(0, 5);
+        assert_eq!(t.get_selection_text(), ["ef"; 7].join("\n"));
+        for _ in 0..3 { feed(&mut t, b"\r\nabcdef"); }
+        assert!(t.copy_mode.unwrap().anchor_row < t.oldest_history_line());
+        for rows in [4, 5] {
+            t.resize(12, rows);
+            assert!(t.get_selection_text().lines().all(|line| line == "ef"), "{rows}: {}", t.get_selection_text());
+            assert_eq!(t.selection_cols(0), Some((4, 6)));
+        }
+    }
+
+    #[test]
+    fn copy_mode_switches_between_text_and_a_rectangle() {
+        let mut t = term(8, 3, b"abcdef\r\nghijkl\r\nmnopqr\r\nstuvwx\r\nyz0123");
+        t.enter_copy_mode();
+        t.copy_mode_goto_top();
+        t.copy_mode_move(0, 3);
+        t.copy_mode_toggle_selection(true);
+        t.copy_mode_move(4, -2);
+        assert_eq!(t.get_selection_text(), "bcd\nhij\nnop\ntuv\nz01");
+        assert_eq!(t.selection_cols(0), Some((1, 4)));
+        t.copy_mode_toggle_selection(false);
+        assert_eq!(t.get_selection_text(), "def\nghijkl\nmnopqr\nstuvwx\nyz");
+        t.copy_mode_toggle_selection(true);
+        assert_eq!(t.get_selection_text(), "bcd\nhij\nnop\ntuv\nz01");
+        t.copy_mode_toggle_selection(true);
+        assert!(t.selection.is_none() && !t.copy_mode.unwrap().selecting);
+    }
+
+    #[test]
     fn entering_copy_mode_keeps_a_drag_beyond_the_viewport() {
         let mut t = term(10, 3, b"one\r\ntwo\r\nthree\r\nfour\r\nfive");
-        t.selection = Some(Selection { anchor_row: 0, anchor_col: 0, end_row: 2, end_col: 3 });
+        t.selection = Some(Selection { anchor_row: 0, anchor_col: 0, end_row: 2, end_col: 3, block: false });
         t.scroll_back(1);
         assert_eq!(t.get_selection_text(), "three\nfour\nfive");
         t.enter_copy_mode();
@@ -8443,7 +8524,7 @@ mod review_regression_tests {
     #[test]
     fn resizing_in_copy_mode_preserves_both_the_cursor_and_an_older_selection() {
         let mut t = term(10, 3, b"first\r\nsecond\r\nthird");
-        t.selection = Some(Selection { anchor_row: 0, anchor_col: 0, end_row: 1, end_col: 5 });
+        t.selection = Some(Selection { anchor_row: 0, anchor_col: 0, end_row: 1, end_col: 5, block: false });
         t.enter_copy_mode();
         t.copy_mode_move(0, -3);
         t.resize(4, 3);
@@ -8467,7 +8548,7 @@ mod review_regression_tests {
     fn resize_preserves_a_retained_copy_mode_selection() {
         let mut t = term(10, 4, b"0\r\n1\r\n2\r\n3");
         t.enter_copy_mode();
-        t.copy_mode_toggle_selection();
+        t.copy_mode_toggle_selection(false);
         t.resize(10, 2);
         let cm = t.copy_mode.as_ref().unwrap();
         assert!(cm.selecting);
@@ -10486,7 +10567,7 @@ mod review_regression_tests {
     fn select_word_and_line_clear_stale_drag_anchor() {
         let mut t = term(10, 3, b"one two\r\nthree four");
         let drag = CopyModeState {
-            cursor_row: 0, cursor_col: 2, selecting: true, anchor_row: 0, anchor_col: 0,
+            cursor_row: 0, cursor_col: 2, selecting: true, block: false, anchor_row: 0, anchor_col: 0,
         };
         t.project_drag(&drag);
         assert_eq!(t.get_selection_text(), "one");
@@ -10496,7 +10577,7 @@ mod review_regression_tests {
         t.select_line(1);
         assert_eq!(t.get_selection_text(), "three four");
         t.project_drag(&drag);
-        t.start_selection(1, 0);
+        t.start_selection(1, 0, false);
         assert_eq!(t.get_selection_text(), "t");
     }
 
@@ -10539,16 +10620,16 @@ mod review_regression_tests {
     fn copy_mode_selection_replaces_an_older_drag() {
         for leave in [false, true] {
             let mut t = term(10, 3, b"one\r\ntwo\r\nthree\r\nfour\r\nfive\r\nsix");
-            t.selection = Some(Selection { anchor_row: 1, anchor_col: 0, end_row: 2, end_col: 2 });
+            t.selection = Some(Selection { anchor_row: 1, anchor_col: 0, end_row: 2, end_col: 2, block: false });
             t.enter_copy_mode();
             // One end leaves the view, so the original ends are kept.
             t.scroll_back(1);
             assert_eq!(t.get_selection_text(), "five\nsix");
             if leave {
                 t.exit_copy_mode();
-                t.selection = Some(Selection { anchor_row: 2, anchor_col: 0, end_row: 2, end_col: 9 });
+                t.selection = Some(Selection { anchor_row: 2, anchor_col: 0, end_row: 2, end_col: 9, block: false });
             } else {
-                t.copy_mode_toggle_selection();
+                t.copy_mode_toggle_selection(false);
                 t.copy_mode_goto_line_start();
             }
             assert_eq!(t.get_selection_text(), "five");
@@ -10559,7 +10640,7 @@ mod review_regression_tests {
     fn keyboard_selection_extends_one_that_starts_off_screen() {
         let mut t = term(10, 3, b"one\r\ntwo\r\nthree\r\nfour\r\nfive\r\nsix");
         t.scroll_back(3);
-        t.selection = Some(Selection { anchor_row: 0, anchor_col: 0, end_row: 1, end_col: 9 });
+        t.selection = Some(Selection { anchor_row: 0, anchor_col: 0, end_row: 1, end_col: 9, block: false });
         t.scroll_forward(1);
         assert_eq!(t.get_selection_text(), "one\ntwo");
         t.selection.as_mut().unwrap().end_row += 1;
@@ -10573,7 +10654,7 @@ mod review_regression_tests {
             [|t| t.copy_mode_move(-3, 0), Terminal::copy_mode_goto_top, Terminal::copy_mode_page_up];
         for scroll in scroll {
             let mut t = term(10, 3, b"two\r\nthree\r\nfour\r\nfive\r\nsix");
-            t.selection = Some(Selection { anchor_row: 0, anchor_col: 0, end_row: 0, end_col: 9 });
+            t.selection = Some(Selection { anchor_row: 0, anchor_col: 0, end_row: 0, end_col: 9, block: false });
             t.enter_copy_mode();
             for _ in 0..4 { scroll(&mut t); }
             assert!(t.scroll_offset > 0);
@@ -10906,7 +10987,7 @@ mod view_model_tests {
                     t.detect_url_at(row, col);
                     t.visible_urls();
                     t.enter_copy_mode();
-                    t.copy_mode_toggle_selection();
+                    t.copy_mode_toggle_selection(false);
                     t.copy_mode_goto_top();
                     t.copy_mode_word(true);
                     t.copy_mode_matching_bracket();
@@ -11014,7 +11095,7 @@ mod view_model_tests {
     fn selection_ending_at_margin_survives_growth() {
         let mut t = Terminal::test_with_scrollback(5, 3, 10);
         feed(&mut t, b"abcde");
-        t.start_selection(0, 0);
+        t.start_selection(0, 0, false);
         t.selection.as_mut().unwrap().end_col = 4;
         assert_eq!(t.get_selection_text(), "abcde");
         t.resize(7, 3);
@@ -11069,9 +11150,9 @@ mod view_model_tests {
             &mut t,
             b"l0\r\nl1\r\nl2\r\nl3\r\nl4\r\nl5\r\nl6\r\nl7\r\nl8\r\nl9",
         );
-        t.start_selection(3, 1);
+        t.start_selection(3, 1, false);
         let mut drag = CopyModeState::new(3, 1);
-        drag.toggle_selection(t.grid.scrollback_total());
+        drag.toggle_selection(t.grid.scrollback_total(), false);
         t.scroll_back(6);
         drag.cursor_row = 0;
         drag.cursor_col = 0;
@@ -11187,9 +11268,9 @@ mod view_model_tests {
     fn released_drag_keeps_its_text_after_scrolling() {
         let mut t = Terminal::test_with_scrollback(10, 4, 20);
         feed(&mut t, b"l0\r\nl1\r\nl2\r\nl3\r\nl4\r\nl5\r\nl6\r\nl7\r\nl8\r\nl9");
-        t.start_selection(3, 2);
+        t.start_selection(3, 2, false);
         let mut drag = CopyModeState::new(3, 2);
-        drag.toggle_selection(t.grid.scrollback_total());
+        drag.toggle_selection(t.grid.scrollback_total(), false);
         t.scroll_back(3);
         drag.cursor_row = 1; drag.cursor_col = 0;
         t.project_drag(&drag);

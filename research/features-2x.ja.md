@@ -26,7 +26,7 @@ Wayland のターミナルは入力機器の設定をコンポジターに任せ
 
 | 候補 | 他の実装 | 今の bcon |
 | --- | --- | --- |
-| 矩形選択 | kitty、foot、Alacritty、WezTerm、tmux | ない。選択は始点と終点だけを持つ |
+| 矩形選択 | kitty、foot、Alacritty、WezTerm、tmux | 2027-01-01 に対応。`Ctrl+Alt+ドラッグ`（kitty、Ghostty と同じ）とコピーモードの `Ctrl+V`（Alacritty と同じ） |
 | コピーモードの行選択 `V`、文字への移動 `f` `t` | Alacritty、tmux | `v` のみ |
 | ラベルで選ぶ（URL、パス、ハッシュ） | kitty hints、foot、WezTerm QuickSelect、Alacritty と Rio の Hint | URL だけ、番号の一覧から選べる |
 | 履歴をページャーやエディタで開く | kitty、foot、Ghostty、Zellij | ない |
