@@ -8150,9 +8150,11 @@ mod review_regression_tests {
             assert_eq!(run(&one(&format!("{typed}\x1b[24G~/src\x1b[3G"), 0)).1[0].command, command);
             assert_eq!(run(&one(typed, 0)).1[0].command, command);
         }
-        // Short commands are not kept.
+        // Short commands are not kept, also after `reset`.
         let mut t = term(30, 4, b"");
         t.grid.report_commands = Some(std::time::Duration::from_secs(5));
+        feed(&mut t, b"\x1bc");
+        assert_eq!(t.grid.report_commands, Some(std::time::Duration::from_secs(5)));
         feed(&mut t, one("ls", 0).as_bytes());
         assert!(t.grid.shell.finished.is_empty());
     }
@@ -11778,6 +11780,26 @@ mod view_model_tests {
         feed(&mut t, b"\x1b[3;5r\x1b[5;1H\n\n\n");
         assert!(t.grid.image_placements.is_empty());
         assert!(t.grid.is_row_dirty(5));
+    }
+
+    #[test]
+    fn sixel_images_move_with_inserted_and_deleted_lines() {
+        let mut t = Terminal::for_test(20, 8);
+        t.set_cell_size(8, 16);
+        feed(&mut t, b"\x1b[4;1H\x1bPq---~\x1b\\");
+        let rows = |t: &Terminal| t.grid.image_placements.iter().map(|p| p.row).collect::<Vec<_>>();
+        assert_eq!(rows(&t), [3]);
+        feed(&mut t, b"\x1b[2;1H\x1b[2L");
+        assert_eq!(rows(&t), [5]);
+        feed(&mut t, b"\x1b[3M");
+        assert_eq!(rows(&t), [2]);
+        // Lines changed below it leave it in place.
+        feed(&mut t, b"\x1b[6;1H\x1b[L\x1b[M");
+        assert_eq!(rows(&t), [2]);
+        t.clear_dirty();
+        feed(&mut t, b"\x1b[3;1H\x1b[M");
+        assert!(rows(&t).is_empty());
+        assert!(t.grid.is_row_dirty(3));
     }
 
     // Descenders of a line scrolled off the top reach into the new first row.

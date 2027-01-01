@@ -571,11 +571,14 @@ impl KittyDecoder {
             // The continuation flag belongs to this chunk. An omitted m on
             // the final chunk means m=0, even when preceding chunks had m=1.
             self.params.more = false;
-            // For subsequent chunks, only update m parameter.
+            // For subsequent chunks, only update the m and q parameters.
             for part in params_str.split(',') {
                 if let Some((key, value)) = part.split_once('=') {
-                    if key == "m" {
-                        self.params.more = value == "1";
+                    match key {
+                        "m" => self.params.more = value == "1",
+                        // kitty lets any chunk ask for silence.
+                        "q" => if let Ok(quiet @ 1..) = value.parse() { self.params.quiet = quiet; },
+                        _ => {}
                     }
                 }
             }
@@ -1853,6 +1856,15 @@ mod tests {
     }
 
     #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+    #[test]
+    fn later_chunks_can_ask_for_silence() {
+        let mut d = KittyDecoder::new();
+        assert!(!d.process(b"a=t,f=24,s=1,v=1,m=1;").0);
+        assert!(!d.process(b"m=1,q=2;AQ").0);
+        assert!(d.process(b"m=0,q=0;ID").0);
+        assert_eq!(d.params().quiet, 2);
+    }
+
     #[test]
     fn recycled_rgb_decodes_without_a_staging_buffer() {
         if !rgb::available() { return; }

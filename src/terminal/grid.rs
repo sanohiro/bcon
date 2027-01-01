@@ -227,6 +227,18 @@ impl ImagePlacement {
         ((offset - cut).max(0.), width, end - start, uv)
     }
 
+    /// Move a Sixel image whose first row is in the region, or return false
+    /// if it leaves the region. Report rows that may need redrawing.
+    fn scroll_sixel(&mut self, top: u64, end: u64, n: usize, up: bool, removed: &mut Vec<(u64, usize)>) -> bool {
+        if self.row < top || self.row >= end { return true; }
+        let n = n as u64;
+        let leaves = if up { self.row < top + n } else { self.row + n + self.height_cells as u64 > end };
+        if up || leaves { removed.push((self.row, self.covered_rows())); }
+        if leaves { return false; }
+        self.row = if up { self.row - n } else { self.row + n };
+        true
+    }
+
     fn scroll_kitty(&mut self, top: u64, end: u64, n: usize, up: bool) -> bool {
         // A placement crossing a margin stays fixed, even if its first
         // row is inside the scrolling region.
@@ -2431,10 +2443,13 @@ impl Grid {
         let default_colors = self.default_colors;
         let (scroll_on_input, baseline) = (self.scroll_on_input, self.cell_baseline);
         let visible = self.visible;
+        let (report_commands, image_cell_size) = (self.report_commands, self.image_cell_size);
         *self = Self::with_scrollback(self.cols, self.rows, self.max_scrollback);
         self.scroll_on_input = scroll_on_input;
         self.cell_baseline = baseline;
         self.visible = visible;
+        self.report_commands = report_commands;
+        self.image_cell_size = image_cell_size;
         self.ansi_palette = palette;
         self.default_colors = default_colors;
         self.edited_from = 0;
@@ -4423,14 +4438,7 @@ impl Grid {
                 if !p.is_sixel && (top > 0 || bottom + 1 < self.rows || self.alternate_screen.is_some()) {
                     return p.scroll_kitty(abs_top, abs_bottom + 1, n, true);
                 }
-                if p.row >= abs_top && p.row <= abs_bottom {
-                    removed.push((p.row, p.covered_rows()));
-                    if p.row < abs_top + n as u64 {
-                        return false; // scrolled out of region
-                    }
-                    p.row -= n as u64;
-                }
-                true
+                p.scroll_sixel(abs_top, abs_bottom + 1, n, true, &mut removed)
             });
             // A placement can extend past the region, below the rows redrawn here.
             self.mark_image_rows_dirty(&removed);
@@ -4899,6 +4907,18 @@ impl Grid {
         self.pen.underline_color = None;
     }
 
+    /// Sixel images move with inserted and deleted lines, as in foot. Kitty
+    /// images stay in place, as in kitty.
+    fn move_sixel_rows(&mut self, top: usize, bottom: usize, n: usize, up: bool) {
+        if self.image_placements.is_empty() { return; }
+        let (top, end) = (self.scrollback_total + top as u64, self.scrollback_total + bottom as u64 + 1);
+        let mut removed = Vec::new();
+        self.image_placements.retain_mut(|p| {
+            !p.is_sixel || p.screen_fixed || p.is_virtual || p.scroll_sixel(top, end, n, up, &mut removed)
+        });
+        self.mark_image_rows_dirty(&removed);
+    }
+
     /// Delete lines and scroll (CSI M)
     /// Operates within scroll region
     pub fn delete_lines(&mut self, n: usize) {
@@ -4918,6 +4938,7 @@ impl Grid {
         // Move rows from start+n to bottom to start
         self.discard_moved_output(start, bottom);
         self.rotate_rows(start, bottom, n);
+        self.move_sixel_rows(start, bottom, n, true);
 
         // Clear bottom (using current background)
         for row in (bottom + 1 - n)..=bottom {
@@ -5102,15 +5123,7 @@ impl Grid {
             if !p.is_sixel {
                 return p.scroll_kitty(abs_top, abs_bottom + 1, n, false);
             }
-            if p.row >= abs_top && p.row <= abs_bottom {
-                let new_row = p.row + n as u64;
-                if new_row + p.height_cells as u64 > abs_bottom + 1 {
-                    removed.push((p.row, p.covered_rows()));
-                    return false;
-                }
-                p.row = new_row;
-            }
-            true
+            p.scroll_sixel(abs_top, abs_bottom + 1, n, false, &mut removed)
         });
         self.mark_image_rows_dirty(&removed);
 
@@ -5808,6 +5821,7 @@ impl Grid {
         // Shift down
         self.discard_moved_output(self.cursor_row, bottom);
         self.rotate_rows(self.cursor_row, bottom, bottom + 1 - self.cursor_row - n);
+        self.move_sixel_rows(self.cursor_row, bottom, n, false);
 
         // Clear inserted rows (using current background)
         for row in self.cursor_row..(self.cursor_row + n) {
