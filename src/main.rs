@@ -4868,6 +4868,16 @@ Install seatd/logind or run as root (or set BCON_BACKEND=vt when root). Error: {
                     // Key input processing in copy mode
                     if term.copy_mode.is_some() && term.search.is_none() {
                         let before = (term.copy_mode, term.selection, term.scroll_offset);
+                        if let Some((forward, till)) = term.copy_mode.and_then(|cm| cm.pending_find) {
+                            if raw.action == input::KeyAction::Repeat || input::is_modifier_keysym(raw.keysym) { continue; }
+                            match raw.utf8.chars().next().filter(|ch| !ch.is_control()) {
+                                Some(ch) => term.copy_mode_find(terminal::CopyFind { ch, forward, till }, false),
+                                // Any other key gives up the search.
+                                None => term.copy_mode.as_mut().unwrap().pending_find = None,
+                            }
+                            needs_redraw = true;
+                            continue;
+                        }
                         match raw.keysym {
                             // Escape: Exit copy mode
                             xkbcommon::xkb::keysyms::KEY_Escape => {
@@ -4889,8 +4899,20 @@ Install seatd/logind or run as root (or set BCON_BACKEND=vt when root). Error: {
                             xkbcommon::xkb::keysyms::KEY_l | xkbcommon::xkb::keysyms::KEY_Right => {
                                 term.copy_mode_glyph(true);
                             }
-                            // v: Toggle selection, Ctrl+v: of a rectangle
-                            xkbcommon::xkb::keysyms::KEY_V if !ctrl => {}
+                            // f, F, t, T: Find a character in the line, then ; and ,
+                            key @ (xkbcommon::xkb::keysyms::KEY_f | xkbcommon::xkb::keysyms::KEY_F
+                                | xkbcommon::xkb::keysyms::KEY_t | xkbcommon::xkb::keysyms::KEY_T)
+                                if !ctrl && !raw.mods_alt && !raw.mods_super =>
+                            {
+                                let letter = key as u8;
+                                if let Some(cm) = &mut term.copy_mode {
+                                    cm.pending_find = Some((letter.is_ascii_lowercase(), letter.eq_ignore_ascii_case(&b't')));
+                                }
+                            }
+                            xkbcommon::xkb::keysyms::KEY_semicolon => term.copy_mode_find_again(false),
+                            xkbcommon::xkb::keysyms::KEY_comma => term.copy_mode_find_again(true),
+                            // v: Toggle selection, V: of lines, Ctrl+v: of a rectangle
+                            xkbcommon::xkb::keysyms::KEY_V if !ctrl => term.copy_mode_toggle_lines(),
                             xkbcommon::xkb::keysyms::KEY_v | xkbcommon::xkb::keysyms::KEY_V => {
                                 term.copy_mode_toggle_selection(ctrl);
                             }
@@ -8081,10 +8103,11 @@ Install seatd/logind or run as root (or set BCON_BACKEND=vt when root). Error: {
             // Text
             text_renderer.begin();
 
-            let status = match term.copy_mode.filter(|cm| cm.selecting).map(|cm| cm.block) {
-                Some(false) => "[VISUAL] v:end  ^V:block  y:yank  hjkl:move  /:search  Esc:exit",
-                Some(true) => "[VISUAL BLOCK] v:text  ^V:end  y:yank  hjkl:move  /:search  Esc:exit",
-                None => "[COPY] v:select  ^V:block  y:yank  hjkl:move  /:search  Esc:exit",
+            let status = match term.copy_mode.filter(|cm| cm.selecting).map(|cm| (cm.block, cm.lines)) {
+                Some((false, false)) => "[VISUAL] v:end  V:lines  ^V:block  y:yank  hjkl:move  /:search  Esc:exit",
+                Some((_, true)) => "[VISUAL LINE] v:text  V:end  ^V:block  y:yank  hjkl:move  /:search  Esc:exit",
+                Some((true, _)) => "[VISUAL BLOCK] v:text  V:lines  ^V:end  y:yank  hjkl:move  /:search  Esc:exit",
+                None => "[COPY] v:select  V:lines  ^V:block  y:yank  hjkl:move  /:search  Esc:exit",
             };
 
             // Background color for LCD compositing (matches ui_renderer bar)

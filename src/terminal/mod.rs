@@ -87,11 +87,25 @@ pub struct CopyModeState {
     pub selecting: bool,
     /// Select a rectangle instead of running text
     pub block: bool,
+    /// Select whole lines
+    pub lines: bool,
+    /// f, F, t or T (forward, till) waits for its character
+    pub pending_find: Option<(bool, bool)>,
+    last_find: Option<CopyFind>,
     /// Selection start (when selecting=true). The row is absolute
     /// (`scrollback_total - scroll_offset + display row`), so it stays on
     /// its line while copy mode scrolls.
     pub anchor_row: u64,
     pub anchor_col: usize,
+}
+
+/// A character to look for in copy mode
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct CopyFind {
+    pub ch: char,
+    pub forward: bool,
+    /// Stop next to the character
+    pub till: bool,
 }
 
 impl CopyModeState {
@@ -101,6 +115,9 @@ impl CopyModeState {
             cursor_col,
             selecting: false,
             block: false,
+            lines: false,
+            pending_find: None,
+            last_find: None,
             anchor_row: 0,
             anchor_col: 0,
         }
@@ -109,8 +126,12 @@ impl CopyModeState {
     /// Start or end a selection, or change its kind. `view_top` is the
     /// absolute row shown on display row 0.
     pub fn toggle_selection(&mut self, view_top: u64, block: bool) {
-        let change = self.selecting && self.block != block;
-        self.block = block;
+        self.toggle_kind(view_top, block, false);
+    }
+
+    fn toggle_kind(&mut self, view_top: u64, block: bool, lines: bool) {
+        let change = self.selecting && (self.block, self.lines) != (block, lines);
+        (self.block, self.lines) = (block, lines);
         if change { return; }
         if self.selecting {
             self.selecting = false;
@@ -121,7 +142,22 @@ impl CopyModeState {
         }
     }
 
-    /// Return current selection range in display coordinates. An anchor
+    /// Both ends of the selected text, with absolute rows. Whole lines
+    /// include the rows they wrap onto.
+    fn ends(&self, grid: &Grid, scroll_offset: usize) -> [(u64, usize); 2] {
+        let cursor = (copy_view_top(grid, scroll_offset) + self.cursor_row as u64, self.cursor_col);
+        let anchor = (self.anchor_row, self.anchor_col);
+        if !self.lines { return [anchor, cursor]; }
+        let oldest = grid.scrollback_total() - grid.scrollback_len() as u64;
+        let last = grid.scrollback_len() + grid.rows() - 1;
+        let line = |row: u64| (row.saturating_sub(oldest) as usize).min(last);
+        let (mut first, mut end) = (line(anchor.0.min(cursor.0)), line(anchor.0.max(cursor.0)));
+        while first > 0 && grid.line_wrapped(first - 1) { first -= 1; }
+        while end < last && grid.line_wrapped(end) { end += 1; }
+        [(oldest + first as u64, 0), (oldest + end as u64, grid.cols() - 1)]
+    }
+
+    /// Return current selection range in display coordinates. An end
     /// scrolled out of view is clamped to the nearest visible corner. A
     /// rectangle keeps its columns.
     pub fn get_selection(&self, grid: &Grid, scroll_offset: usize) -> Option<Selection> {
@@ -129,14 +165,16 @@ impl CopyModeState {
             return None;
         }
         let (view_top, rows, cols) = (copy_view_top(grid, scroll_offset), grid.rows(), grid.cols());
-        let (anchor_row, anchor_col) = if self.anchor_row < view_top {
-            (0, if self.block { self.anchor_col } else { 0 })
-        } else if self.anchor_row - view_top >= rows as u64 {
-            (rows.saturating_sub(1), if self.block { self.anchor_col } else { cols.saturating_sub(1) })
-        } else {
-            ((self.anchor_row - view_top) as usize, self.anchor_col)
-        };
-        Some(Selection { anchor_row, anchor_col, end_row: self.cursor_row, end_col: self.cursor_col, block: self.block })
+        let [(anchor_row, anchor_col), (end_row, end_col)] = self.ends(grid, scroll_offset).map(|(row, col)| {
+            if row < view_top {
+                (0, if self.block { col } else { 0 })
+            } else if row - view_top >= rows as u64 {
+                (rows.saturating_sub(1), if self.block { col } else { cols.saturating_sub(1) })
+            } else {
+                ((row - view_top) as usize, col)
+            }
+        });
+        Some(Selection { anchor_row, anchor_col, end_row, end_col, block: self.block })
     }
 }
 
@@ -1535,6 +1573,9 @@ impl Terminal {
         if new_cols != self.grid.cols() && self.selection.is_some_and(|s| s.block) { self.clear_selection(); }
         let block = self.selection.is_some_and(|s| s.block);
         let bounds = self.selection_bounds();
+        // Follow the place where a line selection began, not its first row.
+        let anchor = self.copy_mode.filter(|cm| cm.selecting).map(|cm| (cm.anchor_row, cm.anchor_col))
+            .or(bounds.map(|b| b[0]));
         let oldest = self.oldest_history_line();
         let position = |(row, col): (u64, usize)| {
             row.checked_sub(oldest).map_or((0, 0), |r| (r as usize, col))
@@ -1551,7 +1592,7 @@ impl Terminal {
         });
         let mut points = [
             (self.scroll_offset > 0).then_some((top, 0)),
-            bounds.map(|b| corner(b[0])),
+            anchor.map(corner),
             bounds.map(|b| corner(b[1])),
             target,
             // Before selection starts the copy cursor is independent of
@@ -3385,10 +3426,7 @@ impl Terminal {
         let top = copy_view_top(&self.grid, self.scroll_offset);
         // Copy mode clamps only the highlight, never the text to copy.
         if let Some(cm) = self.copy_mode.filter(|cm| cm.selecting) {
-            return Some([
-                (cm.anchor_row, cm.anchor_col),
-                (top + cm.cursor_row as u64, cm.cursor_col),
-            ]);
+            return Some(cm.ends(&self.grid, self.scroll_offset));
         }
         Some(self.drag_bounds.unwrap_or([
             (top + s.anchor_row as u64, s.anchor_col),
@@ -4859,8 +4897,17 @@ impl Terminal {
 
     /// Copy mode: toggle selection of running text or a rectangle
     pub fn copy_mode_toggle_selection(&mut self, block: bool) {
+        self.copy_mode_toggle(block, false);
+    }
+
+    /// Copy mode: toggle selection of whole lines
+    pub fn copy_mode_toggle_lines(&mut self) {
+        self.copy_mode_toggle(false, true);
+    }
+
+    fn copy_mode_toggle(&mut self, block: bool, lines: bool) {
         if let Some(ref mut cm) = self.copy_mode {
-            cm.toggle_selection(copy_view_top(&self.grid, self.scroll_offset), block);
+            cm.toggle_kind(copy_view_top(&self.grid, self.scroll_offset), block, lines);
             self.drag_bounds = None;
             if cm.selecting {
                 self.selection = cm.get_selection(&self.grid, self.scroll_offset);
@@ -4900,8 +4947,8 @@ impl Terminal {
 
     /// Step over continuation cells and wrap padding. Only word motions
     /// may cross a hard line break. Positions include scrollback.
-    fn copy_step(&self, (mut line, mut col): (usize, usize), forward: bool, words: bool,
-        read: &mut impl FnMut(usize, usize) -> Option<bool>)
+    fn copy_step<T>(&self, (mut line, mut col): (usize, usize), forward: bool, words: bool,
+        read: &mut impl FnMut(usize, usize) -> Option<T>)
         -> Option<(usize, usize)>
     {
         let cols = self.grid.cols();
@@ -4927,18 +4974,54 @@ impl Terminal {
         }
     }
 
+    /// Reads the character of a cell, or nothing for the rest of a wide one.
+    fn copy_reader(&self) -> impl FnMut(usize, usize) -> Option<char> + '_ {
+        let mut cached = (usize::MAX, None);
+        move |line, col| {
+            if line != cached.0 { cached = (line, self.temporary_history_cells(line)); }
+            let cell = cached.1.as_ref().map_or_else(|| self.line_cell(line, col), |cells| cells.get(col).unwrap_or_else(|| Cell::empty_ref()));
+            (cell.width != 0 && !cell.attrs.contains(grid::CellAttrs::WIDE_SPACER)).then(|| cell.ch())
+        }
+    }
+
+    /// Move to the next `find.ch` in the line, or next to it. A repeated
+    /// search passes the character it stopped at before.
+    pub fn copy_mode_find(&mut self, find: CopyFind, repeat: bool) {
+        let Some(cm) = &mut self.copy_mode else { return };
+        cm.pending_find = None;
+        if !repeat { cm.last_find = Some(find); }
+        let cm = *cm;
+        let first = self.grid.scrollback_len() - self.scroll_offset + cm.cursor_row;
+        let start = (first, cm.cursor_col);
+        let mut pos = start;
+        let mut read = self.copy_reader();
+        let target = loop {
+            let Some(next) = self.copy_step(pos, find.forward, false, &mut read) else { break None };
+            if read(next.0, next.1) == Some(find.ch) && !(find.till && repeat && pos == start) {
+                break Some(if find.till { pos } else { next });
+            }
+            pos = next;
+        };
+        drop(read);
+        if let Some((line, col)) = target {
+            self.copy_mode_move(line as isize - first as isize, col as isize - cm.cursor_col as isize);
+        }
+    }
+
+    /// Repeat the last f, F, t or T, optionally the other way.
+    pub fn copy_mode_find_again(&mut self, reverse: bool) {
+        if let Some(find) = self.copy_mode.and_then(|cm| cm.last_find) {
+            self.copy_mode_find(CopyFind { forward: find.forward != reverse, ..find }, true);
+        }
+    }
+
     /// h/l move one glyph. w/b seek the start of a whitespace-delimited word.
     fn copy_mode_horizontal(&mut self, forward: bool, words: bool) {
         let Some(cm) = self.copy_mode else { return };
         let first = self.grid.scrollback_len() - self.scroll_offset + cm.cursor_row;
         let mut pos = (first, cm.cursor_col);
-        let mut cached = (first, None);
-        let mut read = |line, col| {
-            if line != cached.0 { cached = (line, self.temporary_history_cells(line)); }
-            let cell = cached.1.as_ref().map_or_else(|| self.line_cell(line, col), |cells| cells.get(col).unwrap_or_else(|| Cell::empty_ref()));
-            (cell.width != 0 && !cell.attrs.contains(grid::CellAttrs::WIDE_SPACER))
-                .then(|| cell.ch().is_whitespace())
-        };
+        let mut reader = self.copy_reader();
+        let mut read = |line, col| reader(line, col).map(char::is_whitespace);
         let mut skipping_space = !forward || read(pos.0, pos.1).unwrap_or(true);
         while let Some(next) = self.copy_step(pos, forward, words, &mut read) {
             if !words {
@@ -4961,6 +5044,7 @@ impl Terminal {
             }
         }
         if words && read(pos.0, pos.1).unwrap_or(true) { return; }
+        drop(reader);
         self.copy_mode_move(pos.0 as isize - first as isize, pos.1 as isize - cm.cursor_col as isize);
     }
 
@@ -7786,6 +7870,78 @@ mod review_regression_tests {
         feed(&mut t, b"\x1b]66;w=3;abc\x07\x1b]66;s=2;X\x07");
         assert_eq!(t.grid.cell(0, 11).ch(), 'c');
         assert_eq!(t.grid.cell(1, 0).ch(), 'X');
+    }
+
+    #[test]
+    fn copy_mode_selects_whole_lines_with_their_wrapped_rows() {
+        let mut t = term(6, 4, b"");
+        feed(&mut t, b"first\r\nabcdefghij\r\nlast\r\nend");
+        // The first line is in the scrollback; the cursor starts on "end".
+        t.enter_copy_mode();
+        t.copy_mode_move(-2, 0);
+        t.copy_mode_toggle_lines();
+        assert_eq!(t.get_selection_text(), "abcdefghij");
+        let s = t.selection.unwrap();
+        assert_eq!((s.anchor_row, s.anchor_col, s.end_row, s.end_col), (0, 0, 1, 5));
+        t.copy_mode_move(1, 0);
+        assert_eq!(t.get_selection_text(), "abcdefghij\nlast");
+        // Upwards from the line where the selection started
+        t.copy_mode_move(-3, 0);
+        assert_eq!(t.get_selection_text(), "first\nabcdefghij");
+        t.copy_mode_toggle_selection(false);
+        assert!(t.copy_mode.unwrap().selecting && t.get_selection_text() != "first\nabcdefghij");
+        t.copy_mode_toggle_lines();
+        t.copy_mode_toggle_lines();
+        assert!(t.selection.is_none());
+        // Resizing keeps every line of a selection made upwards.
+        t.copy_mode_goto_bottom();
+        t.copy_mode_toggle_lines();
+        t.copy_mode_move(-2, 0);
+        for cols in [20, 6] {
+            t.resize(cols, 4);
+            assert_eq!(t.get_selection_text(), "abcdefghij\nlast\nend", "{cols} columns");
+        }
+        t.copy_mode_toggle_lines();
+        // Ends outside the view: only the highlight is clipped.
+        t.copy_mode_goto_top();
+        t.copy_mode_toggle_lines();
+        t.copy_mode_goto_bottom();
+        assert_eq!(t.get_selection_text(), "first\nabcdefghij\nlast\nend");
+        assert_eq!(t.selection.unwrap().anchor_row, 0);
+    }
+
+    #[test]
+    fn copy_mode_finds_characters_in_the_line() {
+        let mut t = term(8, 4, b"");
+        feed(&mut t, "a.b.c日本x.y\r\n....".as_bytes());
+        t.enter_copy_mode();
+        t.copy_mode_goto_top();
+        let at = |t: &Terminal| t.copy_mode.map(|cm| (cm.cursor_row, cm.cursor_col)).unwrap();
+        let find = |ch, forward, till| CopyFind { ch, forward, till };
+        t.copy_mode_find(find('.', true, false), false);
+        assert_eq!(at(&t), (0, 1));
+        t.copy_mode_find_again(false);
+        assert_eq!(at(&t), (0, 3));
+        // Across the wrap, but not into the next line
+        t.copy_mode_find_again(false);
+        let third = at(&t);
+        assert_eq!(third.0, 1);
+        t.copy_mode_find_again(false);
+        assert_eq!(at(&t), third);
+        t.copy_mode_find_again(true);
+        assert_eq!(at(&t), (0, 3));
+        t.copy_mode_find(find('本', true, true), false);
+        assert_eq!(at(&t), (0, 5));
+        // t stops before the character and its repetition passes it.
+        t.copy_mode_goto_top();
+        t.copy_mode_find(find('.', true, true), false);
+        assert_eq!(at(&t), (0, 0));
+        t.copy_mode_find_again(false);
+        assert_eq!(at(&t), (0, 2));
+        t.copy_mode_find(find('a', false, true), false);
+        assert_eq!(at(&t), (0, 1));
+        t.copy_mode_find(find('z', true, false), false);
+        assert_eq!(at(&t), (0, 1));
     }
 
     #[test]
@@ -10715,7 +10871,7 @@ mod review_regression_tests {
     fn select_word_and_line_clear_stale_drag_anchor() {
         let mut t = term(10, 3, b"one two\r\nthree four");
         let drag = CopyModeState {
-            cursor_row: 0, cursor_col: 2, selecting: true, block: false, anchor_row: 0, anchor_col: 0,
+            selecting: true, ..CopyModeState::new(0, 2)
         };
         t.project_drag(&drag);
         assert_eq!(t.get_selection_text(), "one");

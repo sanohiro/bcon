@@ -23,9 +23,11 @@ wait for its release.
 - Done: `appearance.scrollbar` (on) and `appearance.inactive_pane_opacity` (off),
   both drawn over the finished frame, and the unbound actions `equalize_splits`
   and `clear_history`.
+- Done: copy mode selects lines with `V` (`CopyModeState::lines`) and finds
+  characters with `f`, `F`, `t`, `T`, `;` and `,` (`CopyFind`).
 - Next: opening the history in a pager or editor, key tables
-  ([plan](research/keytables.ja.md)), `V`/`f`/`t` in copy mode and moving the
-  cursor by clicking in the prompt.
+  ([plan](research/keytables.ja.md)) and moving the cursor by clicking in the
+  prompt.
 
 ## How text looks (done)
 

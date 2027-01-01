@@ -15,6 +15,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `mouse.wheel_natural_scroll` reverses the wheel of mice.
 - [Settings for pointing devices](docs/configuration.md#mouse-and-touchpad-settings): acceleration, left-handed use, scrolling distance, button scrolling and middle button emulation in `[mouse]`, and click, tap and drag behavior in the new `[touchpad]` section. They apply as soon as you save the file.
 - `keyboard.numlock` turns Num Lock on or off at startup.
+- Copy mode selects whole lines with `V` and finds a character in the line with `f`, `F`, `t` and `T`, repeated by `;` and `,`.
 - A thin bar at the right edge shows the position while viewing scrollback. Set `appearance.scrollbar = false` to hide it.
 - `appearance.inactive_pane_opacity` fades the panes without keyboard focus.
 - Optional bindings `equalize_splits` and `clear_history` give panes equal sizes and erase the scrollback of a pane.

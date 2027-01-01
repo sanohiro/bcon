@@ -185,8 +185,12 @@ Enter copy mode with `Ctrl+Shift+Space` (default) to navigate and select text us
 | `0/$` or `Home/End` | Line start/end |
 | `g/G` | Top/bottom of buffer |
 | `Ctrl+U/D` | Half a page up/down |
+| `f`/`F` + character | Move to the next or previous occurrence of the character in the line |
+| `t`/`T` + character | The same, stopping next to the character |
+| `;`/`,` | Repeat the last `f`, `F`, `t` or `T` in the same or the opposite direction |
 | `v` | Start/end selection |
-| `Ctrl+V` | Start/end selection of a rectangle. During a selection, `v` and `Ctrl+V` switch between the two kinds. |
+| `V` | Start/end selection of whole lines, including the rows they wrap onto |
+| `Ctrl+V` | Start/end selection of a rectangle. During a selection, `v`, `V` and `Ctrl+V` switch between the kinds. |
 | `y` | Yank (copy) and exit |
 | `/` | Search |
 | `Esc` | Exit copy mode |
