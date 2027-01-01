@@ -1474,6 +1474,35 @@ fn copied_rows_stay_inside_their_pane() {
 
 #[test]
 #[ignore = "requires Mesa surfaceless EGL"]
+fn small_previews_include_every_line_of_a_large_image() {
+    with_gl(|gl| for (scale, line) in [(8, 7), (12, 5), (16, 0), (16, 8)] {
+        let size = 64 * scale;
+        let pixels = (0..size * size).flat_map(|i| [[0, 0, 0, 255], [255; 4]][(i % size % scale == line) as usize]).collect();
+        let mut term = crate::terminal::Terminal::for_test(8, 4);
+        term.images.insert(crate::terminal::TerminalImage::new(1, size, size, pixels));
+        let mut renderer = crate::gpu::ImageRenderer::new(gl).unwrap();
+        let mut draw = || {
+            renderer.sync_textures(gl, |_, _| Some(true));
+            renderer.begin();
+            renderer.draw_uv(crate::gpu::image_key(1, 1), [0., 0., 64., 64.], (0., 0., 1., 1.), None);
+            renderer.flush(gl, 256, 256, &term.images);
+            unsafe { gl.finish(); }
+        };
+        draw();
+        let start = Instant::now();
+        for _ in 0..8 { draw(); }
+        eprintln!("1/{scale} {size}x{size} {:?}", start.elapsed() / 8);
+        let gray = 255. / scale as f32;
+        let shown = read(gl);
+        for p in (0..64).flat_map(|y| (0..64).map(move |x| (y * 256 + x) * 4)) {
+            assert!((shown[p] as f32 - gray).abs() < gray * 0.2 + 1., "1/{scale}, line {line}: {} instead of {gray}", shown[p]);
+        }
+        renderer.destroy(gl);
+    });
+}
+
+#[test]
+#[ignore = "requires Mesa surfaceless EGL"]
 fn emoji_edges_do_not_darken() {
     use crate::font::emoji::{EmojiAtlas, EmojiGlyph};
     with_gl(|gl| {

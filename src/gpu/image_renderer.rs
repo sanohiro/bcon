@@ -72,8 +72,10 @@ vec4 filtered_image() {
 
     // Each linear tap covers two texels. Size each axis separately so a
     // narrow strip stays sharp. Ignore rounding noise at exact ratios.
-    ivec2 taps = ivec2(clamp(ceil((span - 0.001) * 0.5), 1.0, 4.0));
-    vec2 extent = clamp(span - 2.0, 0.0, 6.0) / size;
+    // Down to 1/16 every texel counts. Smaller previews spread the taps,
+    // so an image never costs more than it does at 1/8.
+    ivec2 taps = ivec2(clamp(ceil((span - 0.001) * 0.5), 1.0, 8.0));
+    vec2 extent = max(span - 2.0, 0.0) / size;
     vec2 stride = extent / max(vec2(taps) - 1.0, vec2(1.0));
     vec2 start = v_uv - extent * 0.5;
     vec4 sum = vec4(0.0);
