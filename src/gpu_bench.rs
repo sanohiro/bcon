@@ -1316,10 +1316,10 @@ fn check_pointer_restore(gl: &glow::Context, buffer: &crate::gpu::Fbo, w: u32, h
                     1 => (width - 1, height - 1),
                     _ => (width / 2, height / 2),
                 };
-                history.record(1, 0, 0, Some(shape.bounds(x, y)));
+                history.record(1, 0, 0, Some(shape.bounds(x, y, 1)));
                 gl.enable(glow::SCISSOR_TEST);
                 gl.clear_color(1., 0., 0., 1.);
-                shape.draw(|dx, dy, pw, ph, _| {
+                shape.draw(1, |dx, dy, pw, ph, _| {
                     gl.scissor(x + dx, height - y - dy - ph, pw, ph);
                     gl.clear(glow::COLOR_BUFFER_BIT);
                 });

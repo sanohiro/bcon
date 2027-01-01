@@ -109,9 +109,7 @@ pub struct HardwareCursor {
     size: u32,
     device_fd: std::fs::File,
     crtc_id: u32,
-    /// Hotspot offset (center of crosshair cursor)
-    hotspot: i32,
-    rotation: u32,
+    layout: CursorLayout,
 }
 
 use crate::terminal::pointer_shape::PointerShape;
@@ -120,7 +118,7 @@ impl HardwareCursor {
     /// Create a hardware cursor with a crosshair image.
     ///
     /// Returns `None` if the driver doesn't support hardware cursors.
-    pub fn new(device: &Device, crtc_handle: crtc::Handle, rotation: u32) -> Option<Self> {
+    pub fn new(device: &Device, crtc_handle: crtc::Handle, rotation: u32, scale: i32) -> Option<Self> {
         // Query cursor size from driver (fallback to 64x64)
         let size = [drm::DriverCapability::CursorWidth, drm::DriverCapability::CursorHeight]
             .into_iter().map(|cap| device.get_driver_capability(cap).ok()
@@ -134,11 +132,10 @@ impl HardwareCursor {
             size,
             device_fd,
             crtc_id: crtc_handle.into(),
-            hotspot: (size / 2) as i32,
-            rotation,
+            layout: CursorLayout::new(size, rotation, scale)?,
         };
         if !cursor.set_shape(cursor.shape) { return None; }
-        info!("Hardware cursor enabled ({}x{}, hotspot={})", size, size, cursor.hotspot);
+        info!("Hardware cursor enabled ({}x{}, hotspot={:?})", size, size, cursor.layout.hotspot);
         Some(cursor)
     }
 
@@ -233,7 +230,7 @@ impl HardwareCursor {
         // mapping size checked above cover all rows, including padding.
         let pixels =
             unsafe { std::slice::from_raw_parts_mut(ptr as *mut u32, stride * size as usize) };
-        render_shape(pixels, size, stride, shape, self.rotation);
+        render_shape(pixels, size, stride, shape, self.layout);
 
         // Unmap (data is already in the dumb buffer)
         unsafe {
@@ -265,8 +262,8 @@ impl HardwareCursor {
         let mut cursor = DrmModeCursor {
             flags: DRM_MODE_CURSOR_MOVE,
             crtc_id: self.crtc_id,
-            x: x.round() as i32 - self.hotspot,
-            y: y.round() as i32 - self.hotspot,
+            x: x.round() as i32 - self.layout.hotspot.0,
+            y: y.round() as i32 - self.layout.hotspot.1,
             width: 0,
             height: 0,
             handle: 0,
@@ -311,8 +308,8 @@ impl HardwareCursor {
             width: self.size,
             height: self.size,
             handle,
-            hot_x: self.hotspot,
-            hot_y: self.hotspot,
+            hot_x: self.layout.hotspot.0,
+            hot_y: self.layout.hotspot.1,
         };
         unsafe {
             libc::ioctl(
@@ -345,19 +342,51 @@ fn destroy_dumb(fd: i32, handle: u32) {
 // Cursor rendering
 // ============================================================================
 
-fn render_shape(pixels: &mut [u32], size: u32, stride: usize, shape: PointerShape, rotation: u32) {
+fn rotate_rect([x, y, w, h]: [i32; 4], rotation: u32) -> [i32; 4] {
+    // Rotate inclusive pixel bounds around the hotspot, including the outline.
+    match rotation {
+        90 => [1 - y - h, x, h, w],
+        180 => [1 - x - w, 1 - y - h, w, h],
+        270 => [y, 1 - x - w, h, w],
+        _ => [x, y, w, h],
+    }
+}
+
+#[derive(Clone, Copy)]
+struct CursorLayout {
+    rotation: u32,
+    scale: i32,
+    hotspot: (i32, i32),
+}
+
+impl CursorLayout {
+    fn new(size: u32, rotation: u32, scale: i32) -> Option<Self> {
+        // All cached shapes share one hotspot. A 2x hand reaches past the
+        // centre of a 64px plane, so shift the origin enough to fit it.
+        let size = size as i32;
+        let (mut min_x, mut min_y, mut max_x, mut max_y) = (0, 0, size - 1, size - 1);
+        for shape in PointerShape::ALL {
+            let [x, y, w, h] = rotate_rect(shape.bounds(0, 0, scale), rotation);
+            min_x = min_x.max(-x);
+            min_y = min_y.max(-y);
+            max_x = max_x.min(size - x - w);
+            max_y = max_y.min(size - y - h);
+        }
+        if min_x > max_x || min_y > max_y {
+            return None; // Use the software overlay instead of clipping.
+        }
+        let hotspot = ((size / 2).clamp(min_x, max_x), (size / 2).clamp(min_y, max_y));
+        Some(Self { rotation, scale, hotspot })
+    }
+}
+
+fn render_shape(pixels: &mut [u32], size: u32, stride: usize, shape: PointerShape, layout: CursorLayout) {
     let size = size as i32;
     pixels.fill(0);
-    shape.draw(|x, y, w, h, white| {
-        // Rotate inclusive pixel bounds around the hotspot, including the outline.
-        let (x, y, w, h) = match rotation {
-            90 => (1 - y - h, x, h, w),
-            180 => (1 - x - w, 1 - y - h, w, h),
-            270 => (y, 1 - x - w, h, w),
-            _ => (x, y, w, h),
-        };
-        let x = size / 2 + x;
-        let y = size / 2 + y;
+    shape.draw(layout.scale, |x, y, w, h, white| {
+        let [x, y, w, h] = rotate_rect([x, y, w, h], layout.rotation);
+        let x = layout.hotspot.0 + x;
+        let y = layout.hotspot.1 + y;
         for row in y.max(0)..(y + h).min(size) {
             for col in x.max(0)..(x + w).min(size) {
                 pixels[row as usize * stride + col as usize] = if white { 0xffffffff } else { 0xff000000 };
@@ -371,11 +400,11 @@ fn cursor_respects_padded_scanlines() {
     for shape in PointerShape::ALL {
         let mut tight = [0; 64 * 64];
         let mut padded = [0; 72 * 64];
-        render_shape(&mut tight, 64, 64, shape, 0);
-        render_shape(&mut padded, 64, 72, shape, 0);
+        render_shape(&mut tight, 64, 64, shape, CursorLayout::new(64, 0, 1).unwrap());
+        render_shape(&mut padded, 64, 72, shape, CursorLayout::new(64, 0, 1).unwrap());
         for rotation in [90, 180, 270] {
             let mut rotated = [0; 72 * 64];
-            render_shape(&mut rotated, 64, 72, shape, rotation);
+            render_shape(&mut rotated, 64, 72, shape, CursorLayout::new(64, rotation, 1).unwrap());
             for y in 0..64 {
                 for x in 0..64 {
                     let (px, py) = super::display::logical_to_physical_cursor(
@@ -388,6 +417,44 @@ fn cursor_respects_padded_scanlines() {
         for (row, reference) in padded.chunks_exact(72).zip(tight.chunks_exact(64)) {
             assert_eq!(&row[..64], reference);
             assert_eq!(&row[64..], &[0; 8]);
+        }
+    }
+}
+
+#[test]
+fn scaled_cursors_fit_or_fall_back_without_clipping() {
+    for rotation in [0, 90, 180, 270] {
+        assert!(CursorLayout::new(32, rotation, 2).is_none());
+        for (size, scale) in [(64, 2), (128, 3), (128, 4)] {
+            let layout = CursorLayout::new(size, rotation, scale).unwrap();
+            let (hx, hy) = layout.hotspot;
+            let stride = size as usize + 8;
+            for shape in PointerShape::ALL {
+                let mut pixels = vec![0; stride * size as usize];
+                render_shape(&mut pixels, size, stride, shape, layout);
+                let [x, y, w, h] = shape.bounds(0, 0, scale);
+                let [left, top, width, height] = rotate_rect([x, y, w, h], rotation);
+                assert!(hx + left >= 0 && hy + top >= 0);
+                assert!(hx + left + width <= size as i32 && hy + top + height <= size as i32);
+                // Map the software artwork one pixel at a time, independently
+                // of the hardware rectangle rotation and clipping code.
+                let mut expected = vec![0; pixels.len()];
+                shape.draw(scale, |dx, dy, w, h, white| {
+                    for j in dy..dy + h {
+                        for i in dx..dx + w {
+                            let (u, v) = match rotation {
+                                90 => (-j, i),
+                                180 => (-i, -j),
+                                270 => (j, -i),
+                                _ => (i, j),
+                            };
+                            expected[(hy + v) as usize * stride + (hx + u) as usize] =
+                                if white { 0xffffffff } else { 0xff000000 };
+                        }
+                    }
+                });
+                assert!(pixels == expected, "{shape:?} at {scale}x, {rotation} degrees");
+            }
         }
     }
 }

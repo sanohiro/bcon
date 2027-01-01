@@ -2798,15 +2798,15 @@ Install seatd/logind or run as root (or set BCON_BACKEND=vt when root). Error: {
 
     // Hardware cursor (DRM cursor plane — zero-latency, display controller composited)
     // A modeset can disable the cursor plane. Install it after the commit.
-    let create_cursor = |config: &drm::DisplayConfig| {
-        let cursor = drm::HardwareCursor::new(&drm_device, config.crtc_handle, config.rotation);
+    let create_cursor = |config: &drm::DisplayConfig, scale| {
+        let cursor = drm::HardwareCursor::new(&drm_device, config.crtc_handle, config.rotation, scale);
         if cursor.is_none() {
             warn!("Hardware cursor unavailable, falling back to software cursor");
         }
         cursor
     };
     let mut software_shape = terminal::pointer_shape::PointerShape::default();
-    let mut hw_cursor = if pending_initial_modeset { None } else { create_cursor(&display_config) };
+    let mut hw_cursor = if pending_initial_modeset { None } else { create_cursor(&display_config, cfg.mouse.pointer_scale) };
 
     // Bell flash
     let mut bell_flash_until: Option<std::time::Instant> = None;
@@ -3560,7 +3560,7 @@ Install seatd/logind or run as root (or set BCON_BACKEND=vt when root). Error: {
             mouse_hidden = !pointer_present;
             idle_hidden = false;
             last_pointer_activity = Instant::now();
-            if hw_cursor.is_none() { hw_cursor = drm::HardwareCursor::new(&drm_device, display_config.crtc_handle, display_config.rotation); }
+            if hw_cursor.is_none() { hw_cursor = create_cursor(&display_config, cfg.mouse.pointer_scale); }
             if pointer_present {
                 let pos = display_config.cursor_position(mouse_x, mouse_y);
                 if !drm::HardwareCursor::position(&mut hw_cursor, pos, true) { needs_redraw = true; }
@@ -3653,6 +3653,19 @@ Install seatd/logind or run as root (or set BCON_BACKEND=vt when root). Error: {
                 configure_text(&mut text_renderer, &new_cfg);
                 config_bg = new_cfg.appearance.background_rgb();
                 previous_background = None;
+                if new_cfg.mouse.pointer_scale != cfg.mouse.pointer_scale {
+                    // The cached cursor buffers contain the old scale.
+                    drop(hw_cursor.take());
+                    if restore.master && !pending_initial_modeset {
+                        hw_cursor = create_cursor(&display_config, new_cfg.mouse.pointer_scale);
+                        if mouse_hidden {
+                            if let Some(cursor) = &hw_cursor { cursor.hide(); }
+                        } else {
+                            let pos = display_config.cursor_position(mouse_x, mouse_y);
+                            drm::HardwareCursor::position(&mut hw_cursor, pos, false);
+                        }
+                    }
+                }
                 cfg = new_cfg;
                 ime_enabled = cfg.terminal.ime;
 
@@ -3940,7 +3953,7 @@ Install seatd/logind or run as root (or set BCON_BACKEND=vt when root). Error: {
                     mouse_hidden = !pointer_present;
                     idle_hidden = false;
                     last_pointer_activity = Instant::now();
-                    hw_cursor = drm::HardwareCursor::new(&drm_device, display_config.crtc_handle, display_config.rotation);
+                    hw_cursor = create_cursor(&display_config, cfg.mouse.pointer_scale);
                     if pointer_present {
                         let pos = display_config.cursor_position(mouse_x, mouse_y);
                         drm::HardwareCursor::position(&mut hw_cursor, pos, false);
@@ -6366,7 +6379,7 @@ Install seatd/logind or run as root (or set BCON_BACKEND=vt when root). Error: {
             let bit = |row: usize| 1u64 << (row / tiles).min(63);
             let dirty = grid.dirty_row_indices().fold(0, |mask, row| mask | bit(row));
             let pointer = (hw_cursor.is_none() && !mouse_hidden && !pending_initial_modeset)
-                .then(|| software_shape.bounds(mouse_x.round() as i32, mouse_y.round() as i32));
+                .then(|| software_shape.bounds(mouse_x.round() as i32, mouse_y.round() as i32, cfg.mouse.pointer_scale));
             let cursor = if grid.cursor_visible() { bit(grid.cursor_row) } else { 0 };
             next_history.record(egl_context.buffer_age(), dirty, cursor, pointer)
                 .map(|damage| (damage, margin_y, tiles as f32 * cell_h))
@@ -8974,7 +8987,7 @@ Install seatd/logind or run as root (or set BCON_BACKEND=vt when root). Error: {
         // Draw software mouse cursor (only when hardware cursor is unavailable)
         if hw_cursor.is_none() && !pending_initial_modeset && !mouse_hidden {
             text_renderer.begin();
-            software_shape.draw(|x, y, w, h, white| {
+            software_shape.draw(cfg.mouse.pointer_scale, |x, y, w, h, white| {
                 let color = if white { [1.0; 4] } else { [0.0, 0.0, 0.0, 1.0] };
                 text_renderer.push_rect(
                     mouse_x.round() as f32 + x as f32, mouse_y.round() as f32 + y as f32,
@@ -9081,7 +9094,7 @@ Install seatd/logind or run as root (or set BCON_BACKEND=vt when root). Error: {
                     info!("Phase 1 complete (display active)");
                     service.ready();
                     startup.mark("initial_cursor_start");
-                    hw_cursor = create_cursor(&display_config);
+                    hw_cursor = create_cursor(&display_config, cfg.mouse.pointer_scale);
                     startup.mark("initial_cursor_created");
                     if mouse_hidden {
                         if let Some(cursor) = &hw_cursor { cursor.hide(); }
