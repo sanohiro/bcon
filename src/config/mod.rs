@@ -45,6 +45,8 @@ pub struct Config {
     pub keyboard: KeyboardInputConfig,
     /// Mouse settings
     pub mouse: MouseConfig,
+    /// Touchpad settings
+    pub touchpad: TouchpadConfig,
     /// DRM settings
     pub drm: DrmConfig,
     /// Display settings
@@ -209,6 +211,9 @@ pub struct KeyboardInputConfig {
     pub repeat_delay: u64,
     /// Key repeat interval in milliseconds (default 30, zero disables repeat)
     pub repeat_rate: u64,
+    /// Num Lock state at startup. Unset keeps the state of the console.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub numlock: Option<bool>,
     /// XKB keyboard model (empty = default)
     pub xkb_model: String,
     /// XKB keyboard layout (e.g., "us", "jp", empty = default)
@@ -224,10 +229,86 @@ impl Default for KeyboardInputConfig {
         Self {
             repeat_delay: 400,
             repeat_rate: 30,
+            numlock: None,
             xkb_model: String::new(),
             xkb_layout: String::new(),
             xkb_variant: String::new(),
             xkb_options: String::new(),
+        }
+    }
+}
+
+/// How pointer motion maps to cursor motion.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AccelProfile { Adaptive, Flat }
+
+/// What makes a pointing device scroll.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ScrollMethod { None, TwoFinger, Edge, OnButtonDown }
+
+/// Mouse button held for `scroll_method = "on_button_down"`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ScrollButton { Left, Right, Middle, Side, Extra }
+
+/// How pressing a touchpad without separate buttons selects a button.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ClickMethod { ButtonAreas, Clickfinger }
+
+/// Buttons for taps with one, two and three fingers.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TapButtonMap { LeftRightMiddle, LeftMiddleRight }
+
+/// Touchpad settings. Unset options keep the default libinput has for the device.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
+pub struct TouchpadConfig {
+    /// Pointer acceleration from -1.0 (slowest) to 1.0 (fastest)
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub accel_speed: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub accel_profile: Option<AccelProfile>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub left_handed: Option<bool>,
+    /// Pressing the left and right buttons together acts as the middle button
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub middle_emulation: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub click_method: Option<ClickMethod>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub tap_button_map: Option<TapButtonMap>,
+    /// Tap, then touch again and move to drag
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub tap_and_drag: Option<bool>,
+    /// Continue a tap-and-drag after briefly lifting the finger
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub drag_lock: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub scroll_method: Option<ScrollMethod>,
+    /// Multiplies the scrolling distance
+    pub scroll_factor: f64,
+    /// Ignore the touchpad while a mouse is connected
+    pub disabled_on_external_mouse: bool,
+}
+
+impl Default for TouchpadConfig {
+    fn default() -> Self {
+        Self {
+            accel_speed: None,
+            accel_profile: None,
+            left_handed: None,
+            middle_emulation: None,
+            click_method: None,
+            tap_button_map: None,
+            tap_and_drag: None,
+            drag_lock: None,
+            scroll_method: None,
+            scroll_factor: 1.0,
+            disabled_on_external_mouse: false,
         }
     }
 }
@@ -256,6 +337,27 @@ pub struct MouseConfig {
     pub word_delimiters: String,
     pub select_quoted: bool,
     pub paste_on_middle_click: bool,
+    // The settings below apply to everything except touchpads. Unset options
+    // keep the default libinput has for the device.
+    /// Pointer acceleration from -1.0 (slowest) to 1.0 (fastest)
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub accel_speed: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub accel_profile: Option<AccelProfile>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub left_handed: Option<bool>,
+    /// Pressing the left and right buttons together acts as the middle button
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub middle_emulation: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub scroll_method: Option<ScrollMethod>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub scroll_button: Option<ScrollButton>,
+    /// Press the scroll button once to start scrolling and again to stop
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub scroll_button_lock: Option<bool>,
+    /// Multiplies the scrolling distance
+    pub scroll_factor: f64,
 }
 
 impl Default for MouseConfig {
@@ -272,6 +374,14 @@ impl Default for MouseConfig {
             word_delimiters: String::new(),
             select_quoted: false,
             paste_on_middle_click: true,
+            accel_speed: None,
+            accel_profile: None,
+            left_handed: None,
+            middle_emulation: None,
+            scroll_method: None,
+            scroll_button: None,
+            scroll_button_lock: None,
+            scroll_factor: 1.0,
         }
     }
 }
@@ -583,6 +693,7 @@ impl Default for Config {
             terminal: TerminalConfig::default(),
             keyboard: KeyboardInputConfig::default(),
             mouse: MouseConfig::default(),
+            touchpad: TouchpadConfig::default(),
             drm: DrmConfig::default(),
             display: DisplayOutputConfig::default(),
             notifications: NotificationConfig::default(),
@@ -1567,6 +1678,7 @@ impl Config {
 # [keyboard]
 # repeat_delay = 400        # Key repeat delay in milliseconds
 # repeat_rate = 30          # Key repeat interval in ms, 0 disables repeat
+# numlock = true            # Num Lock at startup. Unset keeps the console's state
 # xkb_layout = "us"         # XKB keyboard layout (e.g., "us", "jp", "de")
 # xkb_variant = ""          # XKB layout variant (e.g., "dvorak", "nodeadkeys")
 # xkb_options = ""          # XKB options (e.g., "ctrl:nocaps", "compose:ralt")
@@ -1583,6 +1695,29 @@ impl Config {
 # kinetic_scroll = true      # Coast through history after a touchpad flick
 # disable_while_typing = true # Disable touchpad while typing
 # hide_after_ms = 0          # Hide an idle pointer after N ms, 0 disables
+# The rest applies to mice, trackpoints and trackballs. Unset options keep the device default.
+# accel_speed = 0.0          # Pointer acceleration, -1.0 (slowest) to 1.0 (fastest)
+# accel_profile = "adaptive" # "flat" moves the same distance at any speed
+# left_handed = false        # Swap the left and right buttons
+# middle_emulation = false   # Left and right together act as the middle button
+# scroll_factor = 1.0        # Scrolling distance, 2.0 doubles it
+# scroll_method = "on_button_down" # Hold scroll_button and move to scroll, "none" disables this
+# scroll_button = "middle"   # "left", "right", "middle", "side" or "extra"
+# scroll_button_lock = false # Press once to start scrolling and again to stop
+
+# [touchpad]
+# Unset options keep the device default.
+# accel_speed = 0.0          # Pointer acceleration, -1.0 (slowest) to 1.0 (fastest)
+# accel_profile = "adaptive" # "flat" moves the same distance at any speed
+# left_handed = false        # Swap the left and right buttons
+# middle_emulation = false   # Left and right together act as the middle button
+# click_method = "button_areas" # "clickfinger": press with two fingers for a right click
+# tap_button_map = "left_right_middle" # Or "left_middle_right" for one, two and three fingers
+# tap_and_drag = true        # Tap, touch again and move to drag
+# drag_lock = false          # Keep dragging after briefly lifting the finger
+# scroll_factor = 1.0        # Scrolling distance, 2.0 doubles it
+# scroll_method = "two_finger" # Or "edge" or "none"
+# disabled_on_external_mouse = false # Ignore the touchpad while a mouse is connected
 
 # =============================================================================
 # Display Settings (Optional)
@@ -2621,6 +2756,43 @@ resolution = "auto"
         );
         assert_eq!(parsed.keybinds.copy, default.keybinds.copy);
         assert_eq!(parsed.display.resolution, None);
+    }
+
+    #[test]
+    fn pointing_device_examples_parse_and_bad_values_are_reported() {
+        // Uncomment every example of the two tables in the template.
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.toml");
+        Config::write_config_with_preset(&WriteTarget::Path(path.clone()), &[], true).unwrap();
+        let text = std::fs::read_to_string(path).unwrap();
+        let start = text.find("# [mouse]").unwrap();
+        let end = start + text[start..].find("# ====").unwrap();
+        let enabled: String = text[start..end].lines()
+            .map(|line| line.strip_prefix("# ").unwrap_or(line))
+            .filter(|line| line.starts_with('[') || line.split_once(" = ").is_some_and(|(key, _)|
+                key.chars().all(|c| c.is_ascii_lowercase() || c == '_')))
+            .map(|line| format!("{line}\n")).collect();
+        let config: Config = toml::from_str(&enabled).unwrap();
+        assert_eq!(config.mouse.scroll_method, Some(ScrollMethod::OnButtonDown));
+        assert_eq!(config.mouse.scroll_button, Some(ScrollButton::Middle));
+        assert_eq!(config.touchpad.accel_profile, Some(AccelProfile::Adaptive));
+        assert_eq!(config.touchpad.click_method, Some(ClickMethod::ButtonAreas));
+        assert_eq!(config.touchpad.tap_button_map, Some(TapButtonMap::LeftRightMiddle));
+        assert_eq!(config.touchpad.scroll_method, Some(ScrollMethod::TwoFinger));
+
+        let errors = |text: &str| {
+            let input: toml::Value = toml::from_str(text).unwrap();
+            let config: Config = toml::from_str(text).unwrap();
+            let mut report = Diagnostics::default();
+            report.check_fields(std::path::Path::new("test"), &input, &config);
+            report.finish(config).1.errors
+        };
+        assert!(errors(&enabled).is_empty(), "{:?}", errors(&enabled));
+        for bad in ["[mouse]\naccel_speed = 1.5", "[touchpad]\naccel_speed = nan",
+            "[touchpad]\nscroll_factor = 0", "[mouse]\nscroll_factor = inf", "[touchpad]\nscroll_button = 'left'"] {
+            assert_eq!(errors(bad).len(), 1, "{bad}");
+        }
+        assert!(toml::from_str::<Config>("[mouse]\naccel_profile = 'fast'").is_err());
     }
 
     #[test]

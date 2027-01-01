@@ -57,6 +57,17 @@ impl Diagnostics {
                 profile.rotation,
             );
         }
+        for (section, speed, factor) in [
+            ("mouse", cfg.mouse.accel_speed, cfg.mouse.scroll_factor),
+            ("touchpad", cfg.touchpad.accel_speed, cfg.touchpad.scroll_factor),
+        ] {
+            if speed.is_some_and(|speed| !(-1.0..=1.0).contains(&speed)) {
+                self.errors.push(format!("{section}.accel_speed must be between -1.0 and 1.0"));
+            }
+            if !(0.1..=10.0).contains(&factor) {
+                self.errors.push(format!("{section}.scroll_factor must be between 0.1 and 10.0"));
+            }
+        }
         if !self.errors.is_empty() {
             cfg.security.allow_kitty_remote = false;
         }

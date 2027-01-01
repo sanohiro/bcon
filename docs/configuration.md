@@ -166,6 +166,7 @@ smooth_scroll = true         # Animate half-page scrolling through history
 [keyboard]
 repeat_delay = 400           # Key repeat delay (ms)
 repeat_rate = 30             # Repeat interval in ms, 0 disables repeat
+# numlock = true             # Num Lock at startup. Unset keeps the state of the console
 xkb_layout = "us"            # XKB keyboard layout
 xkb_options = "ctrl:nocaps"  # XKB options (Caps Lock as Ctrl)
 
@@ -179,6 +180,7 @@ speed = 1.0                  # Cursor speed multiplier (default: 1.0)
 natural_scroll = false       # Reverse two-finger scrolling on touchpads
 wheel_natural_scroll = false # Reverse the wheel of mice
 kinetic_scroll = true        # Coast through history after a touchpad flick
+# See "Mouse and touchpad settings" for acceleration, left-handed use and scrolling
 
 [display]
 prefer_external = true       # Prefer external monitors (HDMI/DP) over internal
@@ -338,6 +340,41 @@ instance selected by Fontconfig for both shaping and rendering. To use
 Regular and Bold, specify the family name, for example `cjk = "Noto Serif JP"`.
 A direct file path starts at the font file's default weight, which can be
 as light as Thin.
+
+## Mouse and touchpad settings
+
+On a desktop, the compositor configures pointing devices. bcon reads them directly, so it has settings of its own. `[mouse]` applies to mice, trackpoints and trackballs, `[touchpad]` to touchpads. Options you leave out keep the default of each device. Changes take effect when you save the file, and removing a line restores the default.
+
+```toml
+[mouse]
+accel_speed = 0.3            # -1.0 (slowest) to 1.0 (fastest)
+accel_profile = "flat"       # Same distance at any speed. "adaptive" accelerates fast motion
+left_handed = true           # Swap the left and right buttons
+middle_emulation = true      # Left and right together act as the middle button
+scroll_factor = 1.5          # Scrolling distance, 0.1 to 10.0
+
+[touchpad]
+accel_speed = 0.3
+scroll_factor = 0.7
+click_method = "clickfinger" # Press with two fingers for a right click, three for a middle click
+disabled_on_external_mouse = true
+```
+
+| Option | Section | Values |
+|--------|---------|--------|
+| `accel_speed` | both | `-1.0` to `1.0` |
+| `accel_profile` | both | `"adaptive"`, `"flat"` |
+| `left_handed`, `middle_emulation` | both | `true`, `false` |
+| `scroll_factor` | both | `0.1` to `10.0`, default `1.0` |
+| `scroll_method` | both | `"none"`, `"two_finger"`, `"edge"`, `"on_button_down"`, as far as the device supports it |
+| `scroll_button` | `[mouse]` | `"left"`, `"right"`, `"middle"`, `"side"`, `"extra"`. Hold it and move to scroll with `"on_button_down"` |
+| `scroll_button_lock` | `[mouse]` | `true`: press once to start scrolling and again to stop |
+| `click_method` | `[touchpad]` | `"button_areas"`, `"clickfinger"` |
+| `tap_button_map` | `[touchpad]` | `"left_right_middle"`, `"left_middle_right"` for taps with one, two and three fingers |
+| `tap_and_drag`, `drag_lock` | `[touchpad]` | `true`, `false` |
+| `disabled_on_external_mouse` | `[touchpad]` | `true`, `false` (default) |
+
+`tap_to_click`, `natural_scroll` and `disable_while_typing` stay in `[mouse]` and apply to touchpads. `speed` in `[mouse]` multiplies the motion of every device after acceleration.
 
 ## Font Size
 

@@ -1,6 +1,21 @@
 # Agent Handoff
 
-## Active task: how text looks
+## Active task: features other terminals have
+
+On January 1, 2027 the user asked to work through the
+[feature survey](research/features-2x.ja.md) in order of effect, any field.
+Adopt what other terminals have, leave out what none has. Kitty 1.0.0 features
+wait for its release.
+
+- Done: pointing device settings (`[mouse]`, `[touchpad]`) and
+  `keyboard.numlock`. `apply_pointer_settings` in `src/input/evdev.rs` sets the
+  configured value or the device default, also on reload. Checked on Parallels
+  with uinput devices, every option except `tap_and_drag`, `drag_lock`,
+  `scroll_button_lock` and `"edge"`. No physical touchpad was available.
+- Next: rectangular selection, selecting and naming tabs, label hints,
+  notifications when a long command finishes, then the rest of the survey.
+
+## How text looks (done)
 
 Requested by the user on January 1, 2027: study how other terminals render
 text, adopt what looks better and repeat until nothing is left. Text should

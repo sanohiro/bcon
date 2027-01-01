@@ -13,6 +13,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Half-page scrolling with the keyboard shows the way to the new position. Set `terminal.smooth_scroll = false` to jump at once.
 - High-resolution wheels move the history by pixels.
 - `mouse.wheel_natural_scroll` reverses the wheel of mice.
+- [Settings for pointing devices](docs/configuration.md#mouse-and-touchpad-settings): acceleration, left-handed use, scrolling distance, button scrolling and middle button emulation in `[mouse]`, and click, tap and drag behavior in the new `[touchpad]` section. They apply as soon as you save the file.
+- `keyboard.numlock` turns Num Lock on or off at startup.
 - Kitty graphics accept Zstandard compressed pixels (`o=s`) and the planar filter (`o=p`), which upcoming versions of kitty's tools use. They decode faster than PNG.
 - Octants, separated blocks, diagonals and the other block symbols from Symbols for Legacy Computing (U+1CC21-1CEAF, U+1FB68-1FBEF) are drawn without a font, as in kitty and Ghostty. So are kitty's branch symbols for commit graphs (U+F5D0-F60D).
 

@@ -1,6 +1,6 @@
 # 他のターミナルにあって bcon にない機能
 
-2026-12-31 時点のソースで、操作の一覧と設定項目を突き合わせた。速度以外の候補を選ぶための記録で、試作はまだない。
+2026-12-31 時点のソースで、操作の一覧と設定項目を突き合わせた。速度以外の候補を選ぶための記録。2027-01-01 から順に実装している。
 
 比較したもの: [kitty](https://github.com/kovidgoyal/kitty/tree/2ce004b)、[Ghostty](https://github.com/ghostty-org/ghostty/tree/4ec11bd)、
 [WezTerm](https://github.com/wez/wezterm/tree/5bd1a6a)、[foot](https://codeberg.org/dnkl/foot/src/commit/0f97371)、
@@ -15,9 +15,9 @@
 
 | 候補 | 他の実装 | 今の bcon |
 | --- | --- | --- |
-| 入力機器の設定 | niri、Sway: `accel_profile`、`click_method`、`drag`、`drag_lock`、`tap_button_map`、`left_handed`、`middle_emulation`、`scroll_method`、`scroll_button`、`scroll_factor` | libinput に渡すのは tap、dwt、`natural_scroll` だけ。ほかは libinput の既定値から変えられない |
+| 入力機器の設定 | niri、Sway: `accel_profile`、`click_method`、`drag`、`drag_lock`、`tap_button_map`、`left_handed`、`middle_emulation`、`scroll_method`、`scroll_button`、`scroll_factor` | 2027-01-01 に対応。`[mouse]` と新しい `[touchpad]` で設定する。トラックポイントだけの設定、三本指ドラッグ（タブ切り替えと重なる）、タッチパッドの完全な無効化は見送った |
 | キーテーブル | Ghostty、WezTerm、kitty、tmux、Zellij | ない。[要望 #156 の調査計画](keytables.ja.md) |
-| 起動時の NumLock | niri、Sway | 設定がない |
+| 起動時の NumLock | niri、Sway | 2027-01-01 に対応。`keyboard.numlock` |
 | プロンプト内をクリックしてカーソルを動かす | Ghostty `cursor-click-to-move` | ない |
 
 Wayland のターミナルは入力機器の設定をコンポジターに任せられる。bcon は libinput を直接使うので、bcon に設定がなければ変える手段がない。

@@ -167,6 +167,7 @@ smooth_scroll = true         # 半画面スクロールを動きで見せる
 repeat_delay = 400           # キーリピート遅延 (ms)
 repeat_rate = 30             # キーリピート間隔 (ms)、0 で無効
 xkb_layout = "jp"            # XKB キーボードレイアウト
+# numlock = true             # 起動時の NumLock。省略するとコンソールの状態を引き継ぐ
 xkb_options = "ctrl:nocaps"  # XKB オプション (Caps Lock を Ctrl に)
 
 [mouse]
@@ -178,6 +179,7 @@ speed = 1.0                  # カーソル速度倍率 (デフォルト: 1.0、
 natural_scroll = false       # タッチパッドの 2 本指スクロールの向きを逆にする
 wheel_natural_scroll = false # マウスホイールの向きを逆にする
 kinetic_scroll = true        # はじいた後も履歴を動かし続ける
+# 加速、左利き、スクロール量などは「マウスとタッチパッドの設定」を参照
 
 [display]
 prefer_external = true       # 外部モニター優先 (HDMI/DP > 内蔵)
@@ -333,6 +335,41 @@ bcon はメインの等幅フォントと同じファミリーの太字・斜体
 太さ (`wght`) だけを変更できる可変フォントでは、Fontconfig が選んだ名前付きインスタンスの太さを組版と描画で共通に使います。
 Regular と Bold を使いたい場合は `cjk = "Noto Serif JP"` のようにファミリー名を指定してください。
 ファイルパスを直接指定すると、そのファイルの既定の太さが使われます。書体によっては Thin などの細い文字になります。
+
+## マウスとタッチパッドの設定
+
+デスクトップ環境では、ポインティングデバイスの設定はコンポジターが受け持ちます。bcon は機器を直接読むため、設定も bcon にあります。`[mouse]` はマウス、トラックポイント、トラックボール、`[touchpad]` はタッチパッドに適用します。書かなかった項目は機器ごとの既定値になります。ファイルを保存するとすぐに反映され、行を消すと既定値に戻ります。
+
+```toml
+[mouse]
+accel_speed = 0.3            # -1.0 (最も遅い) から 1.0 (最も速い)
+accel_profile = "flat"       # 動かす速さによらず同じ距離を動く。"adaptive" は速く動かすほど加速
+left_handed = true           # 左右のボタンを入れ替える
+middle_emulation = true      # 左右の同時押しを中ボタンとして扱う
+scroll_factor = 1.5          # スクロール量の倍率。0.1 から 10.0
+
+[touchpad]
+accel_speed = 0.3
+scroll_factor = 0.7
+click_method = "clickfinger" # 2 本指で押すと右クリック、3 本指で中クリック
+disabled_on_external_mouse = true
+```
+
+| 項目 | セクション | 値 |
+|------|------------|----|
+| `accel_speed` | 両方 | `-1.0` から `1.0` |
+| `accel_profile` | 両方 | `"adaptive"`、`"flat"` |
+| `left_handed`、`middle_emulation` | 両方 | `true`、`false` |
+| `scroll_factor` | 両方 | `0.1` から `10.0`。既定は `1.0` |
+| `scroll_method` | 両方 | `"none"`、`"two_finger"`、`"edge"`、`"on_button_down"`。使える方式は機器によります |
+| `scroll_button` | `[mouse]` | `"left"`、`"right"`、`"middle"`、`"side"`、`"extra"`。`"on_button_down"` のとき、押しながら動かすとスクロール |
+| `scroll_button_lock` | `[mouse]` | `true` にすると、一度押すとスクロールを始め、もう一度押すと終わる |
+| `click_method` | `[touchpad]` | `"button_areas"`、`"clickfinger"` |
+| `tap_button_map` | `[touchpad]` | `"left_right_middle"`、`"left_middle_right"`。1、2、3 本指のタップの割り当て |
+| `tap_and_drag`、`drag_lock` | `[touchpad]` | `true`、`false` |
+| `disabled_on_external_mouse` | `[touchpad]` | `true` にすると、マウスの接続中はタッチパッドを無効にする。既定は `false` |
+
+`tap_to_click`、`natural_scroll`、`disable_while_typing` は `[mouse]` に書き、タッチパッドに適用されます。`[mouse]` の `speed` は、加速を計算したあとの移動量にすべての機器で掛かります。
 
 ## フォントサイズ
 

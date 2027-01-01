@@ -2144,6 +2144,7 @@ Install seatd/logind or run as root (or set BCON_BACKEND=vt when root). Error: {
             display_config.height,
             &cfg.keyboard,
             &mouse_config,
+            &cfg.touchpad,
             #[cfg(all(target_os = "linux", feature = "seatd"))]
             seat_session.clone(),
             keymap,
@@ -2533,9 +2534,8 @@ Install seatd/logind or run as root (or set BCON_BACKEND=vt when root). Error: {
 
     let init_term = match early_terminal {
         Some(mut term) => {
-            if (grid_cols, grid_rows) != (term.grid.cols(), term.grid.rows()) {
-                term.resize_with_cells(grid_cols, grid_rows, cell_w as u32, cell_h as u32);
-            }
+            // The cells can change size while the grid stays the same.
+            term.resize_with_cells(grid_cols, grid_rows, cell_w as u32, cell_h as u32);
             term
         }
         None => {
@@ -3449,7 +3449,7 @@ Install seatd/logind or run as root (or set BCON_BACKEND=vt when root). Error: {
                 bindings = Bindings::new(&new_cfg.keybinds);
                 if let Some(kb) = &mut evdev_keyboard {
                     kb.display_keys.configure(&new_cfg.keybinds);
-                    kb.reload(&new_cfg.keyboard, &new_cfg.mouse);
+                    kb.reload(&new_cfg.keyboard, &new_cfg.mouse, &new_cfg.touchpad);
                 }
                 for tab in &mut tab_mgr.tabs {
                     for pane in tab.panes.values_mut() {

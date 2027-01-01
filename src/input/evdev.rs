@@ -30,7 +30,7 @@ use std::cell::RefCell;
 use std::rc::Rc;
 
 use super::glide::Trail;
-use crate::config::{KeyboardInputConfig, MouseConfig};
+use crate::config::{self, KeyboardInputConfig, MouseConfig, TouchpadConfig};
 
 // Borrow the already authorized descriptors only between libinput's open and
 // close callbacks on this thread. Never reopen a node or hold it across suspend.
@@ -560,7 +560,7 @@ fn device_name(device: &LibinputDevice) -> String {
 }
 
 /// Apply the user's libinput settings to a device
-fn configure_pointer(device: &mut LibinputDevice, mouse_config: &MouseConfig) {
+fn configure_pointer(device: &mut LibinputDevice, mouse_config: &MouseConfig, pad: &TouchpadConfig) {
     // Only touchpads can tap. libinput has no other test for them.
     let touchpad = device.config_tap_finger_count() > 0;
 
@@ -597,6 +597,118 @@ fn configure_pointer(device: &mut LibinputDevice, mouse_config: &MouseConfig) {
             info!("Touchpad '{}': disable_while_typing=true", name);
         }
     }
+
+    if device.has_capability(input::DeviceCapability::Pointer) {
+        for (setting, error) in apply_pointer_settings(device, mouse_config, pad, touchpad) {
+            let name = device_name(device);
+            if matches!(error, input::DeviceConfigError::Unsupported) {
+                info!("'{name}' has no setting for {setting}");
+            } else {
+                warn!("Cannot set {setting} on '{name}': {error:?}");
+            }
+        }
+    }
+}
+
+/// Apply the options a user can leave unset. Those return to the default of
+/// the device, so removing a line from the config file takes effect at once.
+/// Returns the configured options the device rejects.
+fn apply_pointer_settings(
+    device: &mut LibinputDevice, mouse: &MouseConfig, pad: &TouchpadConfig, touchpad: bool,
+) -> Vec<(&'static str, input::DeviceConfigError)> {
+    use input::{AccelProfile, ClickMethod, ScrollButtonLockState, ScrollMethod, SendEventsMode, TapButtonMap};
+    let mut failed = Vec::new();
+    let mut check = |setting, configured: bool, result: input::DeviceConfigResult| {
+        if let (true, Err(error)) = (configured, result) { failed.push((setting, error)); }
+    };
+    let (speed, profile, left_handed, middle, method) = if touchpad {
+        (pad.accel_speed, pad.accel_profile, pad.left_handed, pad.middle_emulation, pad.scroll_method)
+    } else {
+        (mouse.accel_speed, mouse.accel_profile, mouse.left_handed, mouse.middle_emulation, mouse.scroll_method)
+    };
+
+    if device.config_accel_is_available() {
+        let profile_set = profile.is_some();
+        let profile = profile.map(|profile| match profile {
+            config::AccelProfile::Adaptive => AccelProfile::Adaptive,
+            config::AccelProfile::Flat => AccelProfile::Flat,
+        }).or_else(|| device.config_accel_default_profile());
+        if let Some(profile) = profile {
+            check("accel_profile", profile_set, device.config_accel_set_profile(profile));
+        }
+        let wanted = speed.filter(|speed| speed.is_finite()).map(|speed| speed.clamp(-1.0, 1.0));
+        check("accel_speed", speed.is_some(),
+            device.config_accel_set_speed(wanted.unwrap_or_else(|| device.config_accel_default_speed())));
+    }
+    if device.config_left_handed_is_available() {
+        check("left_handed", left_handed.is_some(),
+            device.config_left_handed_set(left_handed.unwrap_or_else(|| device.config_left_handed_default())));
+    }
+    if device.config_middle_emulation_is_available() {
+        check("middle_emulation", middle.is_some(), device.config_middle_emulation_set_enabled(
+            middle.unwrap_or_else(|| device.config_middle_emulation_default_enabled())));
+    }
+
+    if !touchpad {
+        // Set the button first. A new method starts with the button it finds.
+        let button = mouse.scroll_button.map(|button| match button {
+            config::ScrollButton::Left => 0x110,
+            config::ScrollButton::Right => 0x111,
+            config::ScrollButton::Middle => 0x112,
+            config::ScrollButton::Side => 0x113,
+            config::ScrollButton::Extra => 0x114,
+        });
+        check("scroll_button", button.is_some(),
+            device.config_scroll_set_button(button.unwrap_or_else(|| device.config_scroll_default_button())));
+        let lock = match mouse.scroll_button_lock {
+            Some(true) => ScrollButtonLockState::Enabled,
+            Some(false) => ScrollButtonLockState::Disabled,
+            None => device.config_scroll_default_button_lock(),
+        };
+        check("scroll_button_lock", mouse.scroll_button_lock.is_some(), device.config_scroll_set_button_lock(lock));
+    }
+    let wanted = method.map(|method| match method {
+        config::ScrollMethod::None => ScrollMethod::NoScroll,
+        config::ScrollMethod::TwoFinger => ScrollMethod::TwoFinger,
+        config::ScrollMethod::Edge => ScrollMethod::Edge,
+        config::ScrollMethod::OnButtonDown => ScrollMethod::OnButtonDown,
+    }).or_else(|| device.config_scroll_default_method());
+    if let Some(wanted) = wanted {
+        check("scroll_method", method.is_some(), device.config_scroll_set_method(wanted));
+    }
+
+    if touchpad {
+        let click = pad.click_method.map(|method| match method {
+            config::ClickMethod::ButtonAreas => ClickMethod::ButtonAreas,
+            config::ClickMethod::Clickfinger => ClickMethod::Clickfinger,
+        }).or_else(|| device.config_click_default_method());
+        if let Some(click) = click {
+            check("click_method", pad.click_method.is_some(), device.config_click_set_method(click));
+        }
+        let map = pad.tap_button_map.map(|map| match map {
+            config::TapButtonMap::LeftRightMiddle => TapButtonMap::LeftRightMiddle,
+            config::TapButtonMap::LeftMiddleRight => TapButtonMap::LeftMiddleRight,
+        }).or_else(|| device.config_tap_default_button_map());
+        if let Some(map) = map {
+            check("tap_button_map", pad.tap_button_map.is_some(), device.config_tap_set_button_map(map));
+        }
+        let drag = pad.tap_and_drag.unwrap_or_else(|| device.config_tap_default_drag_enabled());
+        check("tap_and_drag", pad.tap_and_drag.is_some(), device.config_tap_set_drag_enabled(drag));
+        let lock = pad.drag_lock.unwrap_or_else(|| device.config_tap_default_drag_lock_enabled());
+        check("drag_lock", pad.drag_lock.is_some(), device.config_tap_set_drag_lock_enabled(lock));
+        check("disabled_on_external_mouse", pad.disabled_on_external_mouse,
+            device.config_send_events_set_mode(if pad.disabled_on_external_mouse {
+                SendEventsMode::DISABLED_ON_EXTERNAL_MOUSE
+            } else {
+                SendEventsMode::ENABLED
+            }));
+    }
+    failed
+}
+
+/// Multiplier for scrolling distances. Broken values keep the normal speed.
+fn scroll_factor(factor: f64) -> f64 {
+    if factor.is_finite() { factor.clamp(0.1, 10.0) } else { 1.0 }
 }
 
 /// evdev input management (keyboard + mouse)
@@ -635,12 +747,16 @@ pub struct EvdevKeyboard {
     // A device switch must not carry fractional scroll or click counts.
     stream: u64,
     source: Option<(LibinputDevice, PointerSource)>,
-    last_wheel_us: Option<u64>,
+    /// Time of the last wheel event and whether it was vertical
+    last_wheel: Option<(u64, bool)>,
     /// Vertical finger motion of the current two-finger scroll.
     trail: Trail,
     gesture: Option<(LibinputDevice, Gesture)>,
     /// Mouse/touchpad configuration, retained to apply to hotplugged devices
     mouse_config: MouseConfig,
+    touchpad_config: TouchpadConfig,
+    /// Configured Num Lock state until the first keyboard appears
+    initial_numlock: Option<bool>,
     pointing_devices: Vec<LibinputDevice>,
     /// Display rotation in clockwise degrees (0/90/180/270).
     /// `mouse_x`/`mouse_y` are kept in *physical* framebuffer coordinates
@@ -675,6 +791,7 @@ impl EvdevKeyboard {
         screen_height: u32,
         kb_config: &KeyboardInputConfig,
         mouse_config: &MouseConfig,
+        touchpad_config: &TouchpadConfig,
         #[cfg(all(target_os = "linux", feature = "seatd"))]
         session: Option<Rc<RefCell<SeatSession>>>,
         keymap: impl FnOnce() -> Result<xkb::Keymap>,
@@ -737,10 +854,12 @@ impl EvdevKeyboard {
             repeat_delay_ms: kb_config.repeat_delay,
             repeat_rate_ms: kb_config.repeat_rate,
             mouse_config: mouse_config.clone(),
+            touchpad_config: touchpad_config.clone(),
+            initial_numlock: kb_config.numlock,
             pointing_devices: Vec::new(),
             stream: 0,
             source: None,
-            last_wheel_us: None,
+            last_wheel: None,
             trail: Trail::default(),
             gesture: None,
             rotation: 0,
@@ -774,15 +893,16 @@ impl EvdevKeyboard {
         self.logical_mouse()
     }
 
-    pub fn reload(&mut self, keyboard: &KeyboardInputConfig, mouse: &MouseConfig) {
+    pub fn reload(&mut self, keyboard: &KeyboardInputConfig, mouse: &MouseConfig, touchpad: &TouchpadConfig) {
         if self.repeat_delay_ms != keyboard.repeat_delay || self.repeat_rate_ms != keyboard.repeat_rate {
             self.cancel_repeat();
             self.repeat_delay_ms = keyboard.repeat_delay;
             self.repeat_rate_ms = keyboard.repeat_rate;
         }
         self.mouse_config = mouse.clone();
+        self.touchpad_config = touchpad.clone();
         self.resize_display(self.screen_width as u32, self.screen_height as u32, mouse.speed);
-        for device in &mut self.pointing_devices { configure_pointer(device, mouse); }
+        for device in &mut self.pointing_devices { configure_pointer(device, mouse, touchpad); }
     }
 
     pub fn has_pointer(&self) -> bool {
@@ -1028,11 +1148,21 @@ impl EvdevKeyboard {
                                 _ => PointerSource::Continuous,
                             };
                             let finger = source == PointerSource::Finger;
+                            // Only touchpads report fingers, edge scrolling included.
+                            let factor = scroll_factor(if finger {
+                                self.touchpad_config.scroll_factor
+                            } else {
+                                self.mouse_config.scroll_factor
+                            });
                             // Unlike finger scrolling, a wheel has no stop event.
                             // Split bursts by device time, even in a delayed dispatch.
-                            if source == PointerSource::Wheel {
-                                let now = scroll.time_usec();
-                                if self.last_wheel_us.replace(now).is_some_and(|last| now.wrapping_sub(last) > 500_000) {
+                            if let PointerEvent::ScrollWheel(wheel) = &scroll {
+                                // With a scroll factor the rest of a notch is not a leftover:
+                                // dropping it would lose slow scrolling altogether.
+                                let (now, vertical) = (wheel.time_usec(), wheel.has_axis(Axis::Vertical));
+                                if self.last_wheel.replace((now, vertical)).is_some_and(|(at, axis)|
+                                    now.wrapping_sub(at) > 500_000 && (factor == 1.0 || axis != vertical))
+                                {
                                     self.source = None;
                                 }
                             }
@@ -1062,11 +1192,12 @@ impl EvdevKeyboard {
                                         // Rest and distance limits apply to libinput units.
                                         if notches == 0.0 {
                                             release = std::mem::take(&mut self.trail).release(scroll.time_usec())
-                                                .map(|(speed, rest)| (speed / 15.0, rest));
+                                                .map(|(speed, rest)| (speed / 15.0 * factor, rest));
                                         } else {
                                             self.trail.push(scroll.time_usec(), notches * 15.0);
                                         }
                                     }
+                                    let notches = notches * factor;
                                     events.push_back(InputEvent::Mouse(MouseEvent::Scroll {
                                         axis, finger, lines: notches * lines_per_notch, notches, release, x, y, stream,
                                     }));
@@ -1133,11 +1264,15 @@ impl EvdevKeyboard {
                             && device.keyboard_has_key(88) == Ok(true) {
                             self.confirm_keyboards += 1;
                         }
-                        configure_pointer(&mut device, &self.mouse_config);
+                        configure_pointer(&mut device, &self.mouse_config, &self.touchpad_config);
                         if device.has_capability(input::DeviceCapability::Keyboard) {
                             // Import before translating the first key in this batch.
                             if is_typing_keyboard(&device) && !self.keyboards.iter().any(is_typing_keyboard) {
-                                if let Some(flags) = kernel_flags() { self.mods.import_locks(flags); }
+                                let mut flags = kernel_flags();
+                                if let Some(on) = self.initial_numlock.take() {
+                                    flags = Some(flags.unwrap_or_else(|| self.keyboard_locks()) & !2 | u8::from(on) * 2);
+                                }
+                                if let Some(flags) = flags { self.mods.import_locks(flags); }
                             }
                             sync_leds = true;
                             self.keyboards.push(device);
