@@ -8,6 +8,8 @@ use crate::constants::{
 pub(crate) enum Shape {
     Powerline { right: bool },
     Wedge(u8),
+    Symbol(u32),
+    Branch(u32),
 }
 
 impl Shape {
@@ -17,6 +19,8 @@ impl Shape {
                 right: ch as u32 == 0xe0b1,
             }),
             WEDGE_START..=WEDGE_END => Some(Self::Wedge((ch as u32 - WEDGE_START) as u8)),
+            cp if super::blocks::is_shape(cp) => Some(Self::Symbol(cp)),
+            cp @ super::branch::START..=super::branch::END => Some(Self::Branch(cp)),
             _ => None,
         }
     }
@@ -25,6 +29,8 @@ impl Shape {
     pub fn coverage(self, w: u32, h: u32, x: u32, y: u32) -> f32 {
         match self {
             Self::Wedge(index) => wedge(index, w, h, x, y),
+            Self::Branch(cp) => super::branch::coverage(cp, w, h, x, y),
+            Self::Symbol(cp) => super::blocks::shape_coverage(cp, w, h, x, y),
             Self::Powerline { right } => {
                 use super::geometry::distance_to_segment;
                 let (far, bottom) = ((w - 1) as f32, (h - 1) as f32);

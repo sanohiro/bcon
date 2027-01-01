@@ -45,9 +45,6 @@ pub const XKB_MOD_SUPER: u32 = 0x40;
 /// Box drawing line thickness scale relative to cell height
 pub const LINE_THICKNESS_SCALE: f32 = 0.12;
 
-/// Anti-aliasing width for solid powerline shapes (triangles, semicircles)
-pub const AA_WIDTH_SOLID: f32 = 1.5;
-
 /// Anti-aliasing width for outline shapes
 pub const AA_WIDTH_OUTLINE: f32 = 0.7;
 
@@ -131,10 +128,10 @@ pub const fn is_powerline(cp: u32) -> bool {
 
 /// Check if a code point is a block element
 #[inline]
-pub const fn is_block_element(cp: u32) -> bool {
-    (cp >= BLOCK_ELEMENT_RANGE_START && cp <= BLOCK_ELEMENT_RANGE_END)
-        || (cp >= SEXTANT_START && cp <= SEXTANT_END)
-        || (cp >= WEDGE_START && cp <= WEDGE_END)
+pub fn is_block_element(cp: u32) -> bool {
+    crate::drawing::blocks::is_rects(cp) || crate::drawing::blocks::is_shape(cp)
+        || (WEDGE_START..=WEDGE_END).contains(&cp)
+        || (crate::drawing::branch::START..=crate::drawing::branch::END).contains(&cp)
 }
 
 /// Check if a code point is a box drawing character
@@ -152,7 +149,7 @@ pub const fn is_braille(cp: u32) -> bool {
 /// Check if character is a Powerline, block, or transition glyph
 /// These glyphs create visual transitions between background colors
 #[inline]
-pub const fn is_transition_char(cp: u32) -> bool {
+pub fn is_transition_char(cp: u32) -> bool {
     is_powerline(cp) || is_block_element(cp)
 }
 

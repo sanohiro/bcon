@@ -211,10 +211,10 @@ fn has_user_session() -> bool {
 
 // Import constants from the dedicated module
 use constants::{
-    rgb, AA_WIDTH_OUTLINE, AA_WIDTH_SOLID, ALPHA_THRESHOLD, ALPHA_THRESHOLD_OUTLINE,
+    rgb, ALPHA_THRESHOLD,
     BELL_FLASH_DURATION_MS, CURSOR_BLINK_INTERVAL_MS, ECHO_GRACE_MS,
     LINE_THICKNESS_SCALE, MAX_DISPLAY_SCALE, MAX_FONT_SIZE, MIN_DISPLAY_SCALE, MIN_FONT_SIZE,
-    OUTLINE_STROKE_HALF, PROGRESS_DEFAULT, PROGRESS_ERROR, PROGRESS_SUCCESS, PROGRESS_WARNING,
+    PROGRESS_DEFAULT, PROGRESS_ERROR, PROGRESS_SUCCESS, PROGRESS_WARNING,
     UI_CANDIDATE_BG, UI_CANDIDATE_SEL, UI_COPY_MODE_BG, UI_CORNER_RADIUS, UI_DIVIDER_COLOR,
     UI_HEADER_BG, UI_HIGHLIGHT_RADIUS, UI_PANEL_BG, UI_PROGRESS_BG, UI_SHADOW_COLOR,
     UI_SHADOW_OFFSET, UI_TAB_ACTIVE_BG, UI_TAB_BAR_BG, UI_TAB_INDICATOR, UI_TOAST_BG,
@@ -224,63 +224,6 @@ use constants::{
 // ============================================================================
 // Graphics Helper Functions
 // ============================================================================
-
-/// Smoothstep interpolation for anti-aliasing.
-/// Returns smooth transition from 0 to 1 as t goes from 0 to 1.
-/// Formula: 3t² - 2t³ (Hermite interpolation)
-#[inline]
-fn smoothstep(t: f32) -> f32 {
-    t * t * (3.0 - 2.0 * t)
-}
-
-/// Compute anti-aliased alpha from signed distance.
-/// d > 0: inside shape (alpha = 1.0)
-/// d < 0: outside shape, with smooth falloff
-#[inline]
-fn aa_alpha_from_distance(d: f32, aa_width: f32) -> f32 {
-    if d >= 0.0 {
-        1.0
-    } else {
-        let t = (d / aa_width + 1.0).clamp(0.0, 1.0);
-        smoothstep(t)
-    }
-}
-
-/// Compute approximate SDF (signed distance field) for an ellipse.
-///
-/// Returns signed distance: positive inside ellipse, negative outside.
-/// Uses gradient-based approximation rather than exact Newton iteration
-/// for better performance at acceptable visual quality.
-///
-/// # Algorithm
-/// For a point P at normalized coordinates (nx, ny):
-/// 1. len = sqrt(nx² + ny²) gives distance from center in normalized space
-/// 2. In normalized space, ellipse has implicit equation: x² + y² = 1
-/// 3. len - 1.0 gives approximate distance (exact for circles)
-/// 4. Scale by gradient correction factor k to account for non-uniform stretch
-///
-/// The gradient correction k = (rx * ry) / (rx * |ny| + ry * |nx|)
-/// approximates the local gradient magnitude of the implicit function.
-///
-/// # Arguments
-/// * `nx`, `ny` - Normalized coordinates (point / radius)
-/// * `rx`, `ry` - Ellipse radii (used for gradient correction)
-/// * `len` - Length of normalized vector sqrt(nx² + ny²), precomputed for efficiency
-///
-/// # Note
-/// This is an approximation. For exact ellipse SDF, iterative methods
-/// like Newton's method are needed, but this is fast and visually sufficient.
-#[inline]
-fn ellipse_sdf(nx: f32, ny: f32, rx: f32, ry: f32, len: f32) -> f32 {
-    if len <= 0.001 {
-        // Point at center: inside by the smaller radius
-        return -rx.min(ry);
-    }
-    // Gradient-based correction factor for non-circular ellipses
-    let k = (rx * ry) / (rx * ny.abs() + ry * nx.abs()).max(0.001);
-    // Distance in normalized space, scaled by gradient correction
-    (len - 1.0) * k.min(rx.min(ry))
-}
 
 /// sRGB to linear conversion (same calculation as shader)
 #[allow(dead_code)]
@@ -475,18 +418,9 @@ fn draw_block_text(
             }
             continue;
         }
-        if matches!(cell.ch() as u32, 0x2580..=0x2590 | 0x2594..=0x2595) {
+        if constants::is_block_element(cell.ch() as u32) {
             if col == cursor {
-                let (dx, dy, w, h) = drawing::geometry::block_strip(cell.ch() as u32, width, atlas.cell_height);
-                renderer.push_rect(x + dx, y + dy, w, h, fg, atlas);
-            }
-            continue;
-        }
-        if (constants::SEXTANT_START..=constants::SEXTANT_END).contains(&(cell.ch() as u32)) {
-            if col == cursor {
-                drawing::geometry::sextant(cell.ch() as u32, width, atlas.cell_height, |dx, dy, w, h| {
-                    renderer.push_rect(x + dx, y + dy, w, h, fg, atlas);
-                });
+                draw_block_element(cell.ch() as u32, [x, y, width, atlas.cell_height], fg, bg, atlas, renderer);
             }
             continue;
         }
@@ -544,6 +478,22 @@ fn draw_block_text(
             fit(renderer);
         }
     }
+}
+
+/// Shades mix the encoded colors, so the three steps look evenly spaced on
+/// dark and light backgrounds. Linear light made ░ too bright on black.
+fn draw_block_element(
+    cp: u32, [x, y, w, h]: [f32; 4], fg: [f32; 4], bg: [f32; 3],
+    atlas: &font::LcdGlyphAtlas, renderer: &mut gpu::LcdTextRendererInstanced,
+) {
+    drawing::blocks::rects(cp, w, h, |dx, dy, w, h, shade| {
+        if shade == 1. {
+            renderer.push_rect(x + dx, y + dy, w, h, fg, atlas);
+        } else {
+            let [r, g, b] = std::array::from_fn(|i| bg[i] + (fg[i] - bg[i]) * shade);
+            renderer.push_rect_with_bg(x + dx, y + dy, w, h, [r, g, b, fg[3]], bg, atlas);
+        }
+    });
 }
 
 fn progress_bar(cell: &terminal::grid::Cell, atlas: &mut font::LcdGlyphAtlas) -> Option<font::lcd_atlas::GlyphInfo> {
@@ -671,215 +621,6 @@ fn draw_coverage_row(
             }
             start = end;
             alpha = next;
-        }
-    }
-}
-
-/// Draw powerline triangle (E0B0/E0B2 solid, with anti-aliasing).
-///
-/// Renders a filled triangle glyph used for powerline status line separators
-/// in shells like fish, zsh, and starship themes.
-///
-/// # Glyph Mapping
-/// - U+E0B0 (▶): Right-pointing solid triangle
-/// - U+E0B2 (◀): Left-pointing solid triangle
-///
-/// # Algorithm
-/// Rasterizes the triangle row by row using scanline rendering:
-/// 1. For each row, calculate the edge position based on vertical distance from center
-/// 2. For each pixel in the row, compute signed distance to edge
-/// 3. Apply smoothstep anti-aliasing based on the signed distance
-///
-/// # Anti-aliasing
-/// Uses signed distance field (SDF) approach:
-/// - d > 0: Inside triangle, full alpha
-/// - d < 0: Outside triangle, smoothstep falloff
-/// - AA_WIDTH_SOLID controls the transition width
-///
-/// # Arguments
-/// * `x`, `y` - Cell top-left position in pixels
-/// * `cell_w`, `cell_h` - Cell dimensions in pixels
-/// * `fg` - Foreground color [r, g, b, a]
-/// * `bg` - Background color [r, g, b] for blending
-/// * `right` - true for right-pointing (▶), false for left-pointing (◀)
-/// * `width_scale` - 1.0 = full cell width, 0.5 = thin variant
-fn draw_powerline_triangle(
-    x: f32,
-    y: f32,
-    cell_w: f32,
-    cell_h: f32,
-    fg: [f32; 4],
-    bg: [f32; 3],
-    atlas: &crate::font::lcd_atlas::LcdGlyphAtlas,
-    tr: &mut crate::gpu::LcdTextRendererInstanced,
-    right: bool,
-    width_scale: f32,
-) {
-    let steps = cell_h as i32;
-    let half = cell_h / 2.0;
-    let max_w_px = (cell_w * width_scale - 1.0).max(1.0);
-    let draw_w = max_w_px.floor() + 1.0;
-    let start_x = if right && width_scale < 0.999 {
-        x + (cell_w - draw_w)
-    } else {
-        x
-    };
-    let max_w_i = max_w_px.floor() as i32;
-    let inv_half = if half > 0.0 { 1.0 / half } else { 0.0 };
-
-    for i in 0..steps {
-        let row_y = y + i as f32;
-        // Calculate edge position based on vertical position (triangle shape)
-        let dist = ((i as f32 + 0.5) - half).abs();
-        let edge = (max_w_px * (1.0 - dist * inv_half) + 0.5).clamp(0.5, max_w_px + 0.5);
-
-        draw_coverage_row(start_x, row_y, max_w_i + 1, fg, bg, atlas, tr, |px| {
-            let px_center = px as f32 + 0.5;
-            // Signed distance: positive inside triangle, negative outside
-            let d = if right {
-                edge - px_center
-            } else {
-                edge - (draw_w - px_center)
-            };
-            aa_alpha_from_distance(d, AA_WIDTH_SOLID)
-        });
-    }
-}
-
-/// Draw powerline semicircle (E0B4/E0B6 solid).
-///
-/// Renders a filled semicircle (half-ellipse) for rounded powerline separators.
-///
-/// # Glyph Mapping
-/// - U+E0B4: Right-pointing solid semicircle (bulge extends right)
-/// - U+E0B6: Left-pointing solid semicircle (bulge extends left)
-///
-/// # Algorithm
-/// Uses ellipse SDF (Signed Distance Field) for smooth rendering:
-/// 1. Compute normalized coordinates relative to ellipse center
-/// 2. Calculate approximate SDF using gradient-based method
-/// 3. Apply smoothstep for anti-aliased edge
-///
-/// # Ellipse Parameters
-/// - Horizontal radius (rx): cell width × width_scale
-/// - Vertical radius (ry): cell height / 2
-/// - Center: (0, cell_height/2) for right-pointing, (cell_width, cell_height/2) for left
-///
-/// # Arguments
-/// * `x`, `y` - Cell top-left position
-/// * `cell_w`, `cell_h` - Cell dimensions
-/// * `fg` - Foreground color for the semicircle
-/// * `bg` - Background color for blending
-/// * `right` - true for right-pointing, false for left-pointing
-/// * `width_scale` - 1.0 = full width, 0.5 = thin variant
-fn draw_powerline_semicircle(
-    x: f32,
-    y: f32,
-    cell_w: f32,
-    cell_h: f32,
-    fg: [f32; 4],
-    bg: [f32; 3],
-    atlas: &crate::font::lcd_atlas::LcdGlyphAtlas,
-    tr: &mut crate::gpu::LcdTextRendererInstanced,
-    right: bool,
-    width_scale: f32,
-) {
-    let steps = cell_h as i32;
-    let h_px = (cell_h - 1.0).max(1.0);
-    let cy = h_px * 0.5 + 0.5;
-    let ry = (h_px * 0.5).max(1.0);
-    let max_w_px = (cell_w * width_scale - 1.0).max(1.0);
-    let rx = max_w_px + 0.5;
-    let draw_w = max_w_px.floor() + 1.0;
-    let start_x = if right && width_scale < 0.999 {
-        x + (cell_w - draw_w)
-    } else {
-        x
-    };
-    let rx_i = max_w_px.floor() as i32;
-
-    for i in 0..steps {
-        let row_y = y + i as f32;
-        let py = (i as f32 + 0.5) - cy;
-
-        draw_coverage_row(start_x, row_y, rx_i + 1, fg, bg, atlas, tr, |px| {
-            let px_rel = px as f32 + 0.5;
-            let px_f = if right {
-                px_rel
-            } else {
-                (rx_i + 1) as f32 - px_rel
-            };
-
-            // Normalized ellipse coordinates
-            let nx = px_f / rx;
-            let ny = py / ry;
-            let len = (nx * nx + ny * ny).sqrt();
-
-            // SDF: negative inside ellipse, positive outside
-            let sdf = ellipse_sdf(nx, ny, rx, ry, len);
-            let d = -sdf; // Flip: positive inside for aa_alpha_from_distance
-
-            aa_alpha_from_distance(d, AA_WIDTH_SOLID)
-        });
-    }
-}
-
-/// Draw powerline semicircle outline (E0B5/E0B7).
-/// Renders only the curved edge of the semicircle.
-fn draw_powerline_semicircle_outline(
-    x: f32,
-    y: f32,
-    cell_w: f32,
-    cell_h: f32,
-    fg: [f32; 4],
-    bg: [f32; 3],
-    atlas: &crate::font::lcd_atlas::LcdGlyphAtlas,
-    tr: &mut crate::gpu::LcdTextRendererInstanced,
-    right: bool,
-) {
-    let steps = cell_h as i32;
-    let ry = (cell_h - 1.0).max(1.0) * 0.5;
-    let cy = ry + 0.5;
-    let max_w_px = (cell_w - 1.0).max(1.0);
-    let rx = max_w_px + 0.5;
-    let rx_i = max_w_px.floor() as i32;
-
-    for i in 0..steps {
-        let row_y = y + i as f32;
-        let py = (i as f32 + 0.5) - cy;
-
-        for px in 0..=rx_i {
-            let px_rel = px as f32 + 0.5;
-            let px_f = if right {
-                px_rel
-            } else {
-                (rx_i + 1) as f32 - px_rel
-            };
-
-            // Normalized ellipse coordinates
-            let nx = px_f / rx;
-            let ny = py / ry;
-            let len = (nx * nx + ny * ny).sqrt();
-
-            let sdf = ellipse_sdf(nx, ny, rx, ry, len);
-            let d = sdf.abs(); // Distance to ellipse edge
-
-            // Skip pixels far from the outline
-            if d > OUTLINE_STROKE_HALF + AA_WIDTH_OUTLINE {
-                continue;
-            }
-
-            // Linear falloff from stroke edge
-            let alpha = if d <= OUTLINE_STROKE_HALF {
-                1.0
-            } else {
-                1.0 - (d - OUTLINE_STROKE_HALF) / AA_WIDTH_OUTLINE
-            };
-
-            if alpha > ALPHA_THRESHOLD_OUTLINE {
-                let aa_fg = [fg[0], fg[1], fg[2], fg[3] * alpha];
-                tr.push_rect_with_bg(x + px as f32, row_y, 1.0, 1.0, aa_fg, bg, atlas);
-            }
         }
     }
 }
@@ -7289,288 +7030,9 @@ Install seatd/logind or run as root (or set BCON_BACKEND=vt when root). Error: {
 
                         // For transition characters: use programmatic draw or glyph fallback
                         match cp {
-                            constants::SEXTANT_START..=constants::SEXTANT_END => {
-                                drawing::geometry::sextant(cp, cell_pixel_w, cell_h, |dx, dy, w, h| {
-                                    text_renderer.push_rect(x + dx, y + dy, w, h, fg, &glyph_atlas);
-                                });
+                            _ if drawing::blocks::is_rects(cp) => {
+                                draw_block_element(cp, [x, y, cell_pixel_w, cell_h], fg, bg, &glyph_atlas, &mut text_renderer);
                             }
-                            0x2580..=0x2590 | 0x2594..=0x2595 => {
-                                let (dx, dy, w, h) = drawing::geometry::block_strip(cp, cell_pixel_w, cell_h);
-                                text_renderer.push_rect(x + dx, y + dy, w, h, fg, &glyph_atlas);
-                            }
-
-                            // Shade blocks
-                            0x2591 => {
-                                // ░ Light shade (25%) - draw with reduced alpha
-                                let shade_fg = [fg[0], fg[1], fg[2], 0.25];
-                                text_renderer.push_rect_with_bg(
-                                    x,
-                                    y,
-                                    cell_pixel_w,
-                                    cell_h,
-                                    shade_fg,
-                                    bg,
-                                    &glyph_atlas,
-                                );
-                            }
-                            0x2592 => {
-                                // ▒ Medium shade (50%)
-                                let shade_fg = [fg[0], fg[1], fg[2], 0.50];
-                                text_renderer.push_rect_with_bg(
-                                    x,
-                                    y,
-                                    cell_pixel_w,
-                                    cell_h,
-                                    shade_fg,
-                                    bg,
-                                    &glyph_atlas,
-                                );
-                            }
-                            0x2593 => {
-                                // ▓ Dark shade (75%)
-                                let shade_fg = [fg[0], fg[1], fg[2], 0.75];
-                                text_renderer.push_rect_with_bg(
-                                    x,
-                                    y,
-                                    cell_pixel_w,
-                                    cell_h,
-                                    shade_fg,
-                                    bg,
-                                    &glyph_atlas,
-                                );
-                            }
-
-                            // Quarter blocks (quadrants)
-                            0x2596 => {
-                                // ▖ Quadrant lower left
-                                let hw = (cell_pixel_w / 2.0).ceil();
-                                let hh = (cell_h / 2.0).ceil();
-                                text_renderer.push_rect(
-                                    x,
-                                    y + hh,
-                                    hw,
-                                    cell_h - hh,
-                                    fg,
-                                    &glyph_atlas,
-                                );
-                            }
-                            0x2597 => {
-                                // ▗ Quadrant lower right
-                                let hw = (cell_pixel_w / 2.0).floor();
-                                let hh = (cell_h / 2.0).ceil();
-                                text_renderer.push_rect(
-                                    x + cell_pixel_w - hw,
-                                    y + hh,
-                                    hw,
-                                    cell_h - hh,
-                                    fg,
-                                    &glyph_atlas,
-                                );
-                            }
-                            0x2598 => {
-                                // ▘ Quadrant upper left
-                                let hw = (cell_pixel_w / 2.0).ceil();
-                                let hh = (cell_h / 2.0).ceil();
-                                text_renderer.push_rect(x, y, hw, hh, fg, &glyph_atlas);
-                            }
-                            0x2599 => {
-                                // ▙ Quadrant upper left and lower left and lower right
-                                let hw = (cell_pixel_w / 2.0).ceil();
-                                let hh = (cell_h / 2.0).ceil();
-                                // Upper left
-                                text_renderer.push_rect(x, y, hw, hh, fg, &glyph_atlas);
-                                // Lower half
-                                text_renderer.push_rect(
-                                    x,
-                                    y + hh,
-                                    cell_pixel_w,
-                                    cell_h - hh,
-                                    fg,
-                                    &glyph_atlas,
-                                );
-                            }
-                            0x259A => {
-                                // ▚ Quadrant upper left and lower right (diagonal)
-                                let hw = (cell_pixel_w / 2.0).ceil();
-                                let hh = (cell_h / 2.0).ceil();
-                                // Upper left
-                                text_renderer.push_rect(x, y, hw, hh, fg, &glyph_atlas);
-                                // Lower right
-                                text_renderer.push_rect(
-                                    x + cell_pixel_w - (cell_pixel_w / 2.0).floor(),
-                                    y + hh,
-                                    (cell_pixel_w / 2.0).floor(),
-                                    cell_h - hh,
-                                    fg,
-                                    &glyph_atlas,
-                                );
-                            }
-                            0x259B => {
-                                // ▛ Quadrant upper left and upper right and lower left
-                                let hw = (cell_pixel_w / 2.0).ceil();
-                                let hh = (cell_h / 2.0).ceil();
-                                // Upper half
-                                text_renderer.push_rect(x, y, cell_pixel_w, hh, fg, &glyph_atlas);
-                                // Lower left
-                                text_renderer.push_rect(
-                                    x,
-                                    y + hh,
-                                    hw,
-                                    cell_h - hh,
-                                    fg,
-                                    &glyph_atlas,
-                                );
-                            }
-                            0x259C => {
-                                // ▜ Quadrant upper left and upper right and lower right
-                                let hw = (cell_pixel_w / 2.0).floor();
-                                let hh = (cell_h / 2.0).ceil();
-                                // Upper half
-                                text_renderer.push_rect(x, y, cell_pixel_w, hh, fg, &glyph_atlas);
-                                // Lower right
-                                text_renderer.push_rect(
-                                    x + cell_pixel_w - hw,
-                                    y + hh,
-                                    hw,
-                                    cell_h - hh,
-                                    fg,
-                                    &glyph_atlas,
-                                );
-                            }
-                            0x259D => {
-                                // ▝ Quadrant upper right
-                                let hw = (cell_pixel_w / 2.0).floor();
-                                let hh = (cell_h / 2.0).ceil();
-                                text_renderer.push_rect(
-                                    x + cell_pixel_w - hw,
-                                    y,
-                                    hw,
-                                    hh,
-                                    fg,
-                                    &glyph_atlas,
-                                );
-                            }
-                            0x259E => {
-                                // ▞ Quadrant upper right and lower left (diagonal)
-                                let hw_ceil = (cell_pixel_w / 2.0).ceil();
-                                let hw_floor = (cell_pixel_w / 2.0).floor();
-                                let hh = (cell_h / 2.0).ceil();
-                                // Upper right
-                                text_renderer.push_rect(
-                                    x + cell_pixel_w - hw_floor,
-                                    y,
-                                    hw_floor,
-                                    hh,
-                                    fg,
-                                    &glyph_atlas,
-                                );
-                                // Lower left
-                                text_renderer.push_rect(
-                                    x,
-                                    y + hh,
-                                    hw_ceil,
-                                    cell_h - hh,
-                                    fg,
-                                    &glyph_atlas,
-                                );
-                            }
-                            0x259F => {
-                                // ▟ Quadrant upper right and lower left and lower right
-                                let hw = (cell_pixel_w / 2.0).floor();
-                                let hh = (cell_h / 2.0).ceil();
-                                // Upper right
-                                text_renderer.push_rect(
-                                    x + cell_pixel_w - hw,
-                                    y,
-                                    hw,
-                                    hh,
-                                    fg,
-                                    &glyph_atlas,
-                                );
-                                // Lower half
-                                text_renderer.push_rect(
-                                    x,
-                                    y + hh,
-                                    cell_pixel_w,
-                                    cell_h - hh,
-                                    fg,
-                                    &glyph_atlas,
-                                );
-                            }
-                            // Powerline: draw programmatically with smoothstep AA
-                            // E0B0/E0B2: solid separators
-                            0xE0B0 => draw_powerline_triangle(
-                                x,
-                                y,
-                                cell_w,
-                                cell_h,
-                                fg,
-                                bg,
-                                &glyph_atlas,
-                                &mut text_renderer,
-                                true,
-                                1.0,
-                            ),
-                            0xE0B2 => draw_powerline_triangle(
-                                x,
-                                y,
-                                cell_w,
-                                cell_h,
-                                fg,
-                                bg,
-                                &glyph_atlas,
-                                &mut text_renderer,
-                                false,
-                                1.0,
-                            ),
-                            // E0B4/E0B6: solid semicircles
-                            0xE0B4 => draw_powerline_semicircle(
-                                x,
-                                y,
-                                cell_w,
-                                cell_h,
-                                fg,
-                                bg,
-                                &glyph_atlas,
-                                &mut text_renderer,
-                                true,
-                                1.0,
-                            ),
-                            0xE0B6 => draw_powerline_semicircle(
-                                x,
-                                y,
-                                cell_w,
-                                cell_h,
-                                fg,
-                                bg,
-                                &glyph_atlas,
-                                &mut text_renderer,
-                                false,
-                                1.0,
-                            ),
-                            // E0B5/E0B7: thin semicircles (outline only)
-                            0xE0B5 => draw_powerline_semicircle_outline(
-                                x,
-                                y,
-                                cell_w,
-                                cell_h,
-                                fg,
-                                bg,
-                                &glyph_atlas,
-                                &mut text_renderer,
-                                true,
-                            ),
-                            0xE0B7 => draw_powerline_semicircle_outline(
-                                x,
-                                y,
-                                cell_w,
-                                cell_h,
-                                fg,
-                                bg,
-                                &glyph_atlas,
-                                &mut text_renderer,
-                                false,
-                            ),
                             _ => if let Some(shape) = drawing::cell_mask::Shape::for_char(first_char) {
                                 text_renderer.push_cell_mask(
                                     shape, [x, y, cell_pixel_w, cell_h], fg, bg, &mut glyph_atlas,
