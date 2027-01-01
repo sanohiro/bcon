@@ -145,6 +145,8 @@ pub enum WheelTarget {
 #[derive(Default)]
 pub struct PointerState {
     pub drag: Option<Drag>,
+    /// The press was a plain click, which a shell prompt may take.
+    pub plain_click: bool,
     pub divider: Option<crate::pane::layout::DividerDrag>,
     pub tab: Option<crate::pane::tab_bar::TabDrag>,
     pub forced_local: u8,

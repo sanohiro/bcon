@@ -5400,6 +5400,9 @@ Install seatd/logind or run as root (or set BCON_BACKEND=vt when root). Error: {
                             let (click_count, (clamped_col, clamped_row)) = pointer.clicks.press(*stream, *time,
                                 (*x, *y), (col.min(last_col), row.min(last_row)), cell_h as f64 / 2.0);
 
+                            // A click that only removes a selection does nothing else.
+                            pointer.plain_click = click_count == 1 && term.selection.is_none()
+                                && !mouse_mods.ctrl && !mouse_mods.shift && !mouse_mods.alt;
                             term.clear_selection();
                             match click_count {
                                 2 if !block => {
@@ -5509,6 +5512,9 @@ Install seatd/logind or run as root (or set BCON_BACKEND=vt when root). Error: {
                                     if (cm.anchor_row, cm.anchor_col) == (end, cm.cursor_col) {
                                         term.clear_selection();
                                         needs_redraw = true;
+                                        if pointer.plain_click && cfg.mouse.click_to_move {
+                                            term.click_prompt(cm.cursor_row, cm.cursor_col);
+                                        }
                                     } else {
                                         term.copy_selection();
                                     }

@@ -18,7 +18,7 @@
 | 入力機器の設定 | niri、Sway: `accel_profile`、`click_method`、`drag`、`drag_lock`、`tap_button_map`、`left_handed`、`middle_emulation`、`scroll_method`、`scroll_button`、`scroll_factor` | 2027-01-01 に対応。`[mouse]` と新しい `[touchpad]` で設定する。トラックポイントだけの設定、三本指ドラッグ（タブ切り替えと重なる）、タッチパッドの完全な無効化は見送った |
 | キーテーブル | Ghostty、WezTerm、kitty、tmux、Zellij | ない。[要望 #156 の調査計画](keytables.ja.md) |
 | 起動時の NumLock | niri、Sway | 2027-01-01 に対応。`keyboard.numlock` |
-| プロンプト内をクリックしてカーソルを動かす | Ghostty `cursor-click-to-move` | ない |
+| プロンプト内をクリックしてカーソルを動かす | kitty、Ghostty `cursor-click-to-move` | 2027-01-01 に対応。`mouse.click_to_move`。`click_events` を宣言するシェルには位置を送り、ほかは矢印キーに直す |
 
 Wayland のターミナルは入力機器の設定をコンポジターに任せられる。bcon は libinput を直接使うので、bcon に設定がなければ変える手段がない。
 

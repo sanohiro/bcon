@@ -865,6 +865,11 @@ impl Pty {
         }
     }
 
+    /// Whether the program in front reads single keys, as a line editor does.
+    pub fn reads_keys(&self) -> bool {
+        self.settings().is_some_and(|s| s.c_lflag & libc::ICANON == 0)
+    }
+
     /// Line-oriented password prompts suppress echo. Full-screen TUIs also
     /// disable echo but normally select noncanonical input. A privileged
     /// foreground job must never receive keys through a user's input method.

@@ -341,6 +341,8 @@ pub struct MouseConfig {
     pub word_delimiters: String,
     pub select_quoted: bool,
     pub paste_on_middle_click: bool,
+    /// Move the cursor of a shell to a click in its command line (OSC 133)
+    pub click_to_move: bool,
     // The settings below apply to everything except touchpads. Unset options
     // keep the default libinput has for the device.
     /// Pointer acceleration from -1.0 (slowest) to 1.0 (fastest)
@@ -378,6 +380,7 @@ impl Default for MouseConfig {
             word_delimiters: String::new(),
             select_quoted: false,
             paste_on_middle_click: true,
+            click_to_move: true,
             accel_speed: None,
             accel_profile: None,
             left_handed: None,

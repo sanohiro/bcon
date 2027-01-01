@@ -3836,6 +3836,60 @@ impl Terminal {
         Ok(None)
     }
 
+    /// Move the cursor of the shell to a click in its command line.
+    pub fn click_prompt(&mut self, row: usize, col: usize) -> bool {
+        let Some(keys) = self.prompt_click_keys(row, col) else { return false };
+        self.pty.reads_keys() && self.pty.write_all(keys.as_bytes()).is_ok()
+    }
+
+    fn prompt_click_keys(&self, row: usize, col: usize) -> Option<String> {
+        let click = self.grid.shell.click.filter(|_| !self.grid.is_alternate_screen())?;
+        let row = row.checked_sub(self.scroll_offset)?;
+        if let grid::PromptClick::Event { relative } = click {
+            let prompt = self.grid.shell.pending_prompt?.0;
+            let below = (self.grid.scrollback_total() + row as u64).checked_sub(prompt)?;
+            let y = if relative { below } else { row as u64 };
+            return Some(format!("\x1b[<0;{};{}M", col + 1, y + 1));
+        }
+        let (row_of_input, input_col) = self.grid.shell.input?;
+        let input = (row_of_input.checked_sub(self.oldest_history_line())? as usize, input_col);
+        let history = self.grid.scrollback_len();
+        let mut target = (history + row, col.min(self.grid.cols() - 1));
+        if target.0 < input.0 { return None; }
+        let mut read = self.copy_reader();
+        while target.1 > 0 && read(target.0, target.1).is_none() { target.1 -= 1; }
+        target = target.max(input);
+        let mut pos = (history + self.grid.cursor_row, self.grid.cursor_col.min(self.grid.cols() - 1));
+        let forward = target > pos;
+        // One key per glyph, and none past the end of the text, where a
+        // shell would ring the bell. Text set apart at the right edge is a
+        // second prompt.
+        let (mut steps, mut text_end, mut blanks) = (0, 0, 0);
+        while pos != target {
+            if forward {
+                if read(pos.0, pos.1).is_none_or(char::is_whitespace) {
+                    blanks += 1;
+                    let edge = self.grid.cols().saturating_sub(2);
+                    if blanks == 3 && !self.grid.line_wrapped(pos.0) && (edge..self.grid.cols()).any(|c| read(pos.0, c).is_some_and(|ch| !ch.is_whitespace())) {
+                        break;
+                    }
+                } else {
+                    (text_end, blanks) = (steps + 1, 0);
+                }
+            }
+            pos = self.copy_step(pos, forward, false, &mut read)?;
+            steps += 1;
+        }
+        let count = if !forward { steps } else if read(pos.0, pos.1).is_some_and(|ch| !ch.is_whitespace()) { steps } else { text_end };
+        let key = match (self.grid.application_cursor_keys(), forward) {
+            (false, true) => "\x1b[C",
+            (false, false) => "\x1b[D",
+            (true, true) => "\x1bOC",
+            (true, false) => "\x1bOD",
+        };
+        (count > 0).then(|| key.repeat(count))
+    }
+
     /// Insert text at the prompt, as a paste would.
     pub fn insert_text(&mut self, text: &str) -> Result<()> {
         self.follow_input();
@@ -7957,6 +8011,60 @@ mod review_regression_tests {
         assert_eq!(at(&t), (0, 1));
         t.copy_mode_find(find('z', true, false), false);
         assert_eq!(at(&t), (0, 1));
+    }
+
+    #[test]
+    fn a_click_in_the_command_line_becomes_cursor_keys() {
+        let keys = |t: &Terminal, row, col| t.prompt_click_keys(row, col).map(|k| {
+            let n = k.len() as i32 / 3;
+            if k.starts_with("\x1b[C") || k.starts_with("\x1bOC") { n } else { -n }
+        });
+        let mut t = term(20, 5, b"");
+        feed(&mut t, "above\r\n\x1b]133;A\x07日$ \x1b]133;B\x07ls 日本 ab".as_bytes());
+        // The cursor is at column 14, after the text.
+        for (col, expected) in [(14, None), (19, None), (13, Some(-1)), (12, Some(-2)), (9, Some(-4)), (10, Some(-4)),
+            (7, Some(-5)), (4, Some(-8)), (0, Some(-8))]
+        {
+            assert_eq!(keys(&t, 1, col), expected, "column {col}");
+        }
+        assert_eq!(keys(&t, 0, 2), None, "above the prompt");
+        assert_eq!(keys(&t, 2, 2), None, "below the command line");
+        // To the right, stopping after the last character
+        feed(&mut t, b"\x1b[2;5H");
+        for (col, expected) in [(4, None), (5, Some(1)), (8, Some(3)), (14, Some(8)), (19, Some(8))] {
+            assert_eq!(keys(&t, 1, col), expected, "column {col}");
+        }
+        feed(&mut t, b"\x1b[?1h");
+        assert_eq!(t.prompt_click_keys(1, 5).unwrap(), "\x1bOC");
+        // The command runs.
+        feed(&mut t, b"\x1b]133;C\x07");
+        assert_eq!(keys(&t, 1, 5), None);
+
+        // Over a wrap, also after the width changed, and not into a right prompt
+        let mut t = term(10, 5, b"");
+        feed(&mut t, b"\x1b]133;A\x07$ \x1b]133;B\x07echo abcdefgh");
+        assert_eq!(keys(&t, 0, 2), Some(-13));
+        t.resize(8, 5);
+        assert_eq!(keys(&t, 0, 2), Some(-13));
+        let mut t = term(30, 5, b"");
+        feed(&mut t, b"\x1b]133;A\x07$ \x1b]133;B\x07ls a b\x1b[27G~/x\x1b[3G");
+        assert_eq!(keys(&t, 0, 28), Some(6));
+        let mut t = term(10, 5, b"");
+        feed(&mut t, b"\x1b]133;A\x07$ \x1b]133;B\x07a    bcdefgh\x1b[1;3H");
+        assert_eq!(keys(&t, 1, 1), Some(9), "a gap in a wrapped line");
+    }
+
+    #[test]
+    fn a_shell_that_asks_for_click_events_gets_the_position() {
+        let mut t = term(20, 4, b"");
+        feed(&mut t, b"one\r\ntwo\r\n\x1b]133;A;click_events=1\x07$ ls");
+        assert_eq!(t.prompt_click_keys(2, 3).unwrap(), "\x1b[<0;4;3M");
+        assert_eq!(t.prompt_click_keys(1, 3), None);
+        feed(&mut t, b"\r\x1b]133;A;click_events=2\x07$ ls\r\n\x1b]133;A;k=s\x07> ");
+        assert_eq!(t.prompt_click_keys(2, 3).unwrap(), "\x1b[<0;4;1M");
+        assert_eq!(t.prompt_click_keys(3, 0).unwrap(), "\x1b[<0;1;2M");
+        feed(&mut t, b"\x1b[?1049h");
+        assert_eq!(t.prompt_click_keys(3, 0), None);
     }
 
     #[test]

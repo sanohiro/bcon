@@ -1830,11 +1830,22 @@ impl<'a> Performer<'a> {
                         && cursor != (self.grid.cursor_row, self.grid.cursor_col);
                 }
             }
+            // The prompt of a continued line belongs to the first one.
+            "A" if params[2..].contains(&&b"k=s"[..]) => {}
             "A" => {
                 // Prompt started (fresh line)
                 trace!("Shell integration: prompt started");
                 if self.grid.shell.output[1].is_none() { self.grid.shell.output[0] = None; }
                 self.grid.mark_prompt();
+                let option = |name: &[u8]| params[2..].contains(&name);
+                self.grid.shell.input = None;
+                self.grid.shell.click = Some(if option(b"click_events=1") {
+                    super::grid::PromptClick::Event { relative: false }
+                } else if option(b"click_events=2") {
+                    super::grid::PromptClick::Event { relative: true }
+                } else {
+                    super::grid::PromptClick::Arrows
+                });
                 let prompt = self.grid.shell.pending_prompt;
                 self.grid.shell.commands.retain(|cmd| Some(cmd[0]) != prompt);
             }
@@ -1848,7 +1859,9 @@ impl<'a> Performer<'a> {
                 trace!("Shell integration: command execution started");
                 let reported = params[2..].iter().find_map(|param| param.strip_prefix(b"cmdline_url="))
                     .and_then(|url| String::from_utf8(percent_decode(url)).ok());
-                let command = reported.or_else(|| self.typed_command()).unwrap_or_default();
+                let typed = self.typed_command();
+                let command = reported.or(typed).unwrap_or_default();
+                self.grid.shell.click = None;
                 let command = command.lines().next().unwrap_or_default().trim()
                     .chars().filter(|c| !c.is_control()).take(200).collect();
                 self.grid.shell.running = Some((command, std::time::Instant::now()));

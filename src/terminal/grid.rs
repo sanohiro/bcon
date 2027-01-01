@@ -1976,6 +1976,15 @@ pub struct CursorAppearance {
     pub blink: bool,
 }
 
+/// What moves the cursor of a shell to a click in its command line
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum PromptClick {
+    Arrows,
+    /// The shell takes an SGR mouse press (`click_events`), with rows
+    /// counted from the screen or from the prompt
+    Event { relative: bool },
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub struct FinishedCommand {
     pub command: String,
@@ -1992,6 +2001,8 @@ pub struct ShellState {
     pub command_row: Option<usize>,
     /// Last command exit code
     pub last_exit_code: Option<i32>,
+    /// How the prompt on screen takes clicks, until its command starts
+    pub(super) click: Option<PromptClick>,
     /// Where the prompt ended (OSC 133 B)
     pub(super) input: Option<(u64, usize)>,
     /// Command line and start time of the running command
@@ -2912,6 +2923,7 @@ impl Grid {
         if self.shell.pending_prompt.is_some_and(|(r, _)| (first..after).contains(&r)) {
             self.shell.pending_prompt = None;
         }
+        if self.shell.input.is_some_and(|(r, _)| (first..after).contains(&r)) { self.shell.input = None; }
         if let [Some((start, _)), end] = self.shell.output {
             let last = end.map_or(u64::MAX, |(row, col)| row.saturating_sub(u64::from(col == 0)));
             if start <= self.scrollback_total + bottom as u64 && last >= self.scrollback_total + top as u64 {
@@ -6219,7 +6231,7 @@ impl Grid {
             if !self.is_alternate_screen() {
                 let limit = self.scrollback_total + new_rows as u64;
                 self.shell.commands.retain(|cmd| cmd.iter().all(|&(r, c)| r < limit && c <= new_cols));
-                for pos in self.shell.output.iter_mut().chain([&mut self.shell.pending_prompt]) {
+                for pos in self.shell.output.iter_mut().chain([&mut self.shell.pending_prompt, &mut self.shell.input]) {
                     if pos.is_some_and(|(r, c)| r >= self.scrollback_total + new_rows as u64 || c > new_cols) {
                         *pos = None;
                     }
@@ -6341,7 +6353,7 @@ impl Grid {
         let mut new_marks = marks.map(|_| None);
         // Visit historical endpoints once, even with a long scrollback.
         let mut history = self.shell.commands.iter().flatten().copied().map(Some)
-            .chain([self.shell.pending_prompt]).collect::<Vec<_>>();
+            .chain([self.shell.pending_prompt, self.shell.input]).collect::<Vec<_>>();
         let mut ordered = Vec::new();
         for (index, mark) in history.iter_mut().enumerate() {
             if let Some((row, col)) = mark.take() {
@@ -6527,6 +6539,7 @@ impl Grid {
         for pos in &mut history {
             *pos = pos.filter(|&(r, _)| (lost..screen_start + new_rows).contains(&((r - oldest_line) as usize)));
         }
+        self.shell.input = history.pop().flatten();
         self.shell.pending_prompt = history.pop().flatten();
         self.shell.commands = history.chunks_exact(3).filter_map(|cmd| match cmd {
             &[Some(prompt), Some(start), Some(end)] => Some([prompt, start, end]),

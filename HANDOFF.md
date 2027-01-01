@@ -28,8 +28,11 @@ wait for its release.
 - Done: the unbound `history_file` action (`src/history_file.rs`) writes the
   history as the session user, through the same helper as screenshots, and
   inserts the path, as Ghostty does.
-- Next: key tables ([plan](research/keytables.ja.md)) and moving the cursor by
-  clicking in the prompt.
+- Done: a click in a command line moves the cursor (`Terminal::click_prompt`),
+  by `click_events` or arrow keys. Checked with bash. Fish and zsh were not
+  available on the VM.
+- Next: key tables ([plan](research/keytables.ja.md)), the last item of the
+  survey.
 
 ## How text looks (done)
 
