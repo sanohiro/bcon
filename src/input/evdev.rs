@@ -216,6 +216,13 @@ impl RawKeyEvent {
         named.into_iter().chain((!moved && named != Some(self.keycode)).then_some(self.keycode))
     }
 
+    /// Lowercase Latin letter of this key. Other scripts use the US position.
+    pub fn latin_letter(&self) -> Option<char> {
+        let physical = self.alternate.and_then(|keys| keys.physical);
+        [Some(self.keysym), physical].into_iter().flatten().filter_map(char::from_u32)
+            .find(char::is_ascii_alphabetic).map(|c| c.to_ascii_lowercase())
+    }
+
     /// Hide on printable input, including shifted text, while leaving
     /// navigation keys and modified shortcuts usable with the pointer.
     pub fn is_typing(&self) -> bool {

@@ -16,8 +16,9 @@ wait for its release.
   in copy mode. Changing the column count drops a rectangle.
 - Done: `Alt+1` to `Alt+9` select tabs (`keybinds.select_tab`) and
   `Ctrl+Shift+Alt+T` names one (`SearchState::naming`, `Tab::name`).
-- Next: label hints,
-  notifications when a long command finishes, then the rest of the survey.
+- Done: `Ctrl+Shift+O` labels paths, links, hashes and numbers
+  (`src/hints.rs`, `Terminal::visible_targets`).
+- Next: notifications when a long command finishes, then the rest of the survey.
 
 ## How text looks (done)
 

@@ -60,7 +60,7 @@ TOML の構文や型の誤り、存在しない設定項目、未対応のキー
 
 ## 直前または履歴のコマンド出力をコピーする
 
-使う場合は `[keybinds]` に `copy_last_output = "ctrl+shift+o"` などを追加します。全プリセットで既定は未割り当てです。`bcon --check-config` で割り当ての重複を確認できます。
+使う場合は `[keybinds]` に `copy_last_output = "ctrl+shift+alt+o"` などを追加します。全プリセットで既定は未割り当てです。`bcon --check-config` で割り当ての重複を確認できます。
 
 `[keybinds]` で `copy_url = "ctrl+shift+g"` のように指定すると、現在のペインで見えている URL の一覧を開けます。既定では未割り当てです。数字の 1〜9 でコピー、左右キーまたはホイールでページ切り替え、Esc でキャンセルします。OSC 8 のリンクは表示名よりリンク先を優先します。外部アプリは起動しません。 通常のテキストでは HTTP、HTTPS、FTP、FTPS、SFTP、file の大文字・小文字を区別せず、コピー時は元の表記を保ちます。
 
@@ -149,7 +149,7 @@ render_mode = "grayscale"           # 既定値。サブピクセル描画には
 # OSC 133 のプロンプトと SetMark の目印を移動。既定では割り当てなし
 previous_prompt = "ctrl+shift+pageup"
 next_prompt = "ctrl+shift+pagedown"
-# copy_last_output = "ctrl+shift+o"
+# copy_last_output = "ctrl+shift+alt+o"
 # copy_url = "ctrl+shift+g"
 copy = ["ctrl+shift+c", "ctrl+insert"]
 paste = ["ctrl+shift+v", "shift+insert"]

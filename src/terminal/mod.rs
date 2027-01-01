@@ -4014,9 +4014,17 @@ impl Terminal {
     }
 
     pub fn visible_urls(&self) -> Vec<String> {
-        let mut urls = Vec::new();
         let mut seen = std::collections::HashSet::new();
+        self.visible_targets(false).into_iter().map(|target| target.text)
+            .filter(|url| seen.insert(url.clone())).collect()
+    }
+
+    /// Links on screen in display order. `hints` adds paths, hashes and numbers.
+    pub fn visible_targets(&self, hints: bool) -> Vec<crate::hints::Target> {
+        let mut found = Vec::new();
         let mut text = String::new();
+        // Byte offset, line and columns of each visible cell in `text`
+        let mut cells: Vec<(usize, usize, usize, usize)> = Vec::new();
         let first = self.grid.scrollback_len() - self.scroll_offset;
         let end = first + self.grid.rows();
         // Include the rest of a wrapped URL crossing the viewport. Bound the
@@ -4032,7 +4040,7 @@ impl Terminal {
             limit += 1;
         }
         let (mut left, mut right) = (0, 0);
-        let mut targets = Vec::new();
+        let mut targets: Vec<(std::ops::Range<usize>, &str)> = Vec::new();
         for line in start..limit {
             let visible = (first..end).contains(&line);
             if line == first { left = text.len(); }
@@ -4040,11 +4048,14 @@ impl Terminal {
             for col in 0..self.grid.cols() {
                 let cell = temporary.as_ref().map_or_else(|| self.line_cell(line, col), |cells| cells.get(col).unwrap_or_else(|| Cell::empty_ref()));
                 if cell.width == 0 || cell.attrs.contains(grid::CellAttrs::WIDE_SPACER) { continue; }
+                if visible { cells.push((text.len(), line - first, col, col + usize::from(cell.width))); }
                 if cell.hyperlink.is_some() {
                     // Only visible links become targets. Borrow their URLs from the grid.
                     if let Some(link) = visible.then(|| self.line_cell(line, col).hyperlink.as_ref()).flatten() {
-                        if targets.last().is_none_or(|&(_, url)| url != link.url.as_str()) {
-                            targets.push((text.len(), link.url.as_str()));
+                        let at = text.len();
+                        match targets.last_mut() {
+                            Some((range, url)) if *url == link.url.as_str() && range.end == at => range.end += 1,
+                            _ => targets.push((at..at + 1, link.url.as_str())),
                         }
                     }
                     text.push(' ');
@@ -4057,22 +4068,30 @@ impl Terminal {
             if visible { right = text.len(); }
             if line + 1 < limit && self.grid.line_wrapped(line) { continue; }
             let mut links = std::mem::take(&mut targets);
-            for range in Self::url_ranges(&text) {
+            let mut ranges = Self::url_ranges(&text);
+            if hints { ranges = crate::hints::ranges(&text, ranges); }
+            for range in ranges {
                 if range.start < right && range.end > left {
-                    links.push((range.start, &text[range]));
+                    links.push((range.clone(), &text[range]));
                 }
             }
-            links.sort_by_key(|&(pos, _)| pos);
-            for (_, url) in links {
-                if !seen.contains(url) {
-                    seen.insert(url.to_owned());
-                    urls.push(url.to_owned());
+            links.sort_by_key(|(range, _)| range.start);
+            for (range, target) in links {
+                let mut spans: Vec<(usize, usize, usize)> = Vec::new();
+                let from = cells.partition_point(|cell| cell.0 < range.start);
+                for &(_, row, start, end) in cells[from..].iter().take_while(|cell| cell.0 < range.end) {
+                    match spans.last_mut() {
+                        Some(span) if span.0 == row => span.2 = end,
+                        _ => spans.push((row, start, end)),
+                    }
                 }
+                found.push(crate::hints::Target { text: target.to_owned(), spans });
             }
             left = 0;
             text.clear();
+            cells.clear();
         }
-        urls
+        found
     }
 
     fn url_ranges(line_text: &str) -> Vec<std::ops::Range<usize>> {
@@ -7725,6 +7744,22 @@ mod review_regression_tests {
         feed(&mut t, b"\x1b]66;w=3;abc\x07\x1b]66;s=2;X\x07");
         assert_eq!(t.grid.cell(0, 11).ch(), 'c');
         assert_eq!(t.grid.cell(1, 0).ch(), 'X');
+    }
+
+    #[test]
+    fn hints_follow_wraps_wide_characters_and_links() {
+        let mut t = term(12, 6, "日本 src/a/long.rs\r\n\x1b]8;;https://x.y/z\x1b\\link\x1b]8;;\x1b\\ 54321\r\n/a/b".as_bytes());
+        let targets = t.visible_targets(true);
+        let found: Vec<_> = targets.iter().map(|t| (t.text.as_str(), t.spans.as_slice())).collect();
+        assert_eq!(found, [
+            ("src/a/long.rs", &[(0, 5, 12), (1, 0, 6)][..]),
+            ("https://x.y/z", &[(2, 0, 4)]), ("54321", &[(2, 5, 10)]), ("/a/b", &[(3, 0, 4)]),
+        ]);
+        assert_eq!(t.visible_urls(), ["https://x.y/z"]);
+        // The part above the view has no cells to mark.
+        t.resize(12, 3);
+        let first = &t.visible_targets(true)[0];
+        assert_eq!((first.text.as_str(), first.spans.as_slice()), ("src/a/long.rs", &[(0, 0, 6)][..]));
     }
 
     #[test]

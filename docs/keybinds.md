@@ -16,6 +16,7 @@ start a different configured shortcut.
 | Paste | `Ctrl+Shift+V` | same | `Ctrl+Shift+Y` | Paste from clipboard |
 | Screenshot | `PrintScreen` or `Ctrl+Shift+S` | same | `PrintScreen` | Save screenshot as PNG |
 | Search | `Ctrl+Shift+F` | same | `Ctrl+Shift+S` | Search in scrollback |
+| Labels | `Ctrl+Shift+O` | same | same | [Copy a path, link or hash](#copy-with-labels) by typing its label |
 | Copy Mode | `Ctrl+Shift+Space` | same | `Ctrl+Shift+M` | Enter vim-like copy mode |
 | IME | `Ctrl+Shift+J` | `Ctrl+Shift+I` | `Ctrl+Shift+J` | Toggle bcon’s Fcitx5 integration |
 | Font + | `Ctrl+Plus` | same | same | Increase font size |
@@ -63,6 +64,15 @@ search starts with case-sensitive literal matching.
 Regular expressions run on logical lines joined across soft wraps.
 They skip trailing spaces and zero-length matches. Regex and case-insensitive
 searches report an error if a logical line exceeds 1 MiB of UTF-8.
+
+## Copy with labels
+
+`Ctrl+Shift+O` puts a label on each path, link, commit hash, address and
+number of four or more digits in the focused pane. Type the label to copy
+the text. Hold `Shift` on the last letter to paste it at the prompt too.
+`Backspace` takes a letter back, `Esc` cancels. Links that wrap are copied
+whole, and OSC 8 links by their target. Change the key with `hints` in
+`[keybinds]`.
 
 ## Swap panes
 

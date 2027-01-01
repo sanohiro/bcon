@@ -483,6 +483,10 @@ pub struct KeybindConfig {
     pub copy_url: Vec<String>,
     #[serde(deserialize_with = "deserialize_keybind")]
     pub copy_path: Vec<String>,
+    /// Label the paths, links, hashes and numbers on screen for copying
+    /// (default: "ctrl+shift+o")
+    #[serde(deserialize_with = "deserialize_keybind")]
+    pub hints: Vec<String>,
     /// Paste (default: "ctrl+shift+v")
     #[serde(deserialize_with = "deserialize_keybind")]
     pub paste: Vec<String>,
@@ -954,6 +958,7 @@ impl KeybindConfig {
             copy_last_output: Vec::new(),
             copy_url: Vec::new(),
             copy_path: Vec::new(),
+            hints: vec!["ctrl+shift+o".to_string()],
             paste: vec!["ctrl+shift+v".to_string()],
             paste_single_line: Vec::new(),
             display_next: vec!["ctrl+alt+shift+p".into()],
@@ -1023,6 +1028,7 @@ impl KeybindConfig {
             copy_last_output: Vec::new(),
             copy_url: Vec::new(),
             copy_path: Vec::new(),
+            hints: vec!["ctrl+shift+o".to_string()],
             paste: vec!["ctrl+shift+y".to_string()],
             paste_single_line: Vec::new(),
             display_next: vec!["ctrl+alt+shift+p".into()],
@@ -1090,6 +1096,7 @@ impl KeybindConfig {
             copy_last_output: Vec::new(),
             copy_url: Vec::new(),
             copy_path: Vec::new(),
+            hints: vec!["ctrl+shift+o".to_string()],
             paste: vec!["ctrl+shift+v".to_string()],
             paste_single_line: Vec::new(),
             display_next: vec!["ctrl+alt+shift+p".into()],

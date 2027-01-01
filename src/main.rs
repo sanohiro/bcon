@@ -20,6 +20,7 @@ mod drawing;
 mod drm;
 mod font;
 mod gpu;
+mod hints;
 #[cfg(test)]
 mod gpu_bench;
 mod input;
@@ -1001,7 +1002,7 @@ macro_rules! bindings {
 }
 
 bindings! {
-    copy, copy_last_output, copy_url, copy_path, paste, paste_single_line, screenshot, search,
+    copy, copy_last_output, copy_url, copy_path, hints, paste, paste_single_line, screenshot, search,
     copy_mode, font_increase, font_decrease, font_reset, previous_prompt,
     next_prompt, scroll_up, scroll_down, select_left, select_right,
     select_up, select_down, select_home, select_end, reset_terminal,
@@ -1426,6 +1427,15 @@ fn redraw_for_focus_change(tab: &mut pane::tab::Tab) {
             pane.terminal.mark_all_dirty();
         }
     }
+}
+
+/// Takes the keyboard until a link is chosen: from a numbered list, or by
+/// the labels on screen.
+struct LinkPicker {
+    owner: pane::PaneId,
+    urls: Vec<String>,
+    offset: usize,
+    hints: Option<hints::Hints>,
 }
 
 /// Direction for a configurable text-selection keybind.
@@ -2667,7 +2677,7 @@ Install seatd/logind or run as root (or set BCON_BACKEND=vt when root). Error: {
     let mut idle_hidden = false;
     let mut last_pointer_activity = Instant::now();
     let mut pointer_present = false;
-    let mut url_menu: Option<(pane::PaneId, Vec<String>, usize)> = None;
+    let mut url_menu: Option<LinkPicker> = None;
     // Notification panel state
     let mut notification_panel_open = false;
     let mut notification_panel_scroll: usize = 0;
@@ -2830,7 +2840,7 @@ Install seatd/logind or run as root (or set BCON_BACKEND=vt when root). Error: {
             pane_hit_rects.extend_from_slice(&tab_mgr.active_tab().layout.tiles);
         }
         let current_active_pid = tab_mgr.active_pane_id();
-        if url_menu.as_ref().is_some_and(|(id, _, _)| *id != current_active_pid) {
+        if url_menu.as_ref().is_some_and(|menu| menu.owner != current_active_pid) {
             url_menu = None;
             needs_redraw = true;
         }
@@ -3829,7 +3839,7 @@ Install seatd/logind or run as root (or set BCON_BACKEND=vt when root). Error: {
         let tab_bar_y = screen_h as f32 - (cell_h + 6.0);
         let content_bottom = if tab_bar_visible { tab_bar_y.max(0.0) } else { screen_h as f32 };
         let url_page = ((content_bottom / cell_h) as usize).saturating_sub(1).clamp(1, 9);
-        if let Some((_, _, offset)) = &mut url_menu {
+        if let Some(LinkPicker { offset, .. }) = &mut url_menu {
             // Keep the previously first link visible after a display change.
             *offset -= *offset % url_page;
         }
@@ -4284,9 +4294,25 @@ Install seatd/logind or run as root (or set BCON_BACKEND=vt when root). Error: {
                             if let Some(cursor) = &hw_cursor { cursor.hide(); } else { needs_redraw = true; }
                         }
                     }
-                    if let Some((owner, urls, offset)) = &mut url_menu {
+                    if let Some(LinkPicker { owner, urls, offset, hints }) = &mut url_menu {
                         if *owner != current_active_pid {
                             url_menu = None;
+                        } else if let Some(hints) = hints {
+                            if input::is_modifier_keysym(raw.keysym) || raw.action == input::KeyAction::Repeat {
+                                continue;
+                            }
+                            needs_redraw = true;
+                            let letter = raw.latin_letter().filter(|_| !raw.mods_ctrl && !raw.mods_alt && !raw.mods_super);
+                            if let Some(text) = letter.and_then(|letter| hints.press(letter)) {
+                                term.copy_url_to_clipboard(text);
+                                url_menu = None;
+                                if raw.mods_shift { needs_redraw |= paste(term, false, &mut pending_paste, &mut toast_notifications); }
+                            } else if raw.keysym == xkbcommon::xkb::keysyms::KEY_BackSpace {
+                                hints.erase();
+                            } else if letter.is_none() {
+                                url_menu = None;
+                            }
+                            continue;
                         } else {
                             if input::is_modifier_keysym(raw.keysym) || raw.action == input::KeyAction::Repeat {
                                 continue;
@@ -4456,7 +4482,7 @@ Install seatd/logind or run as root (or set BCON_BACKEND=vt when root). Error: {
                         if !urls.is_empty() {
                             pointer.cancel(term);
                             evdev_kb.cancel_gesture();
-                            url_menu = Some((current_active_pid, urls, 0));
+                            url_menu = Some(LinkPicker { owner: current_active_pid, urls, offset: 0, hints: None });
                             needs_redraw = true;
                         }
                         continue;
@@ -4968,6 +4994,21 @@ Install seatd/logind or run as root (or set BCON_BACKEND=vt when root). Error: {
                         continue 'main_loop;
                     }
 
+                    // Last of the shortcuts: its key used to be free, so a configuration
+                    // may have given it to another action.
+                    if raw.matches_binding(&bindings.hints) {
+                        if raw.action == input::KeyAction::Repeat { continue; }
+                        if let Some(hints) = hints::Hints::new(term.visible_targets(true)) {
+                            pointer.cancel(term);
+                            evdev_kb.cancel_gesture();
+                            url_menu = Some(LinkPicker {
+                                owner: current_active_pid, urls: Vec::new(), offset: 0, hints: Some(hints),
+                            });
+                            needs_redraw = true;
+                        }
+                        continue;
+                    }
+
                     // Text selection keybinds (configurable, default: Shift+Arrow/Home/End).
                     // Full-screen apps (Neovim, Emacs, less, ...) run on the
                     // alternate screen and use these keys for their own selection,
@@ -5129,7 +5170,7 @@ Install seatd/logind or run as root (or set BCON_BACKEND=vt when root). Error: {
                 };
                 // Keep motion, wheel reports and gestures out of the application
                 // while the URL picker owns input. A click still dismisses it.
-                if let Some((_, urls, offset)) = &mut url_menu {
+                if let Some(LinkPicker { urls, offset, .. }) = &mut url_menu {
                     match mouse {
                         input::MouseEvent::ButtonPress { .. } => {
                             url_menu = None;
@@ -8720,7 +8761,29 @@ Install seatd/logind or run as root (or set BCON_BACKEND=vt when root). Error: {
             text_renderer.flush(gl, &glyph_atlas, screen_w, screen_h);
         }
 
-        if let Some((_, urls, offset)) = &url_menu {
+        // Close the picker once nothing is left to choose.
+        url_menu.take_if(|menu| menu.hints.as_mut().is_some_and(|hints| !hints.refresh(term.visible_targets(true))));
+        if let Some(hints) = url_menu.as_ref().and_then(|menu| menu.hints.as_ref()) {
+            let (mark, ink) = ([1.0, 0.8, 0.2, 1.0], [0.08, 0.07, 0.04, 1.0]);
+            let cell = |row: usize, col: usize| (margin_x + col as f32 * cell_w, margin_y + row as f32 * cell_h);
+            text_renderer.begin();
+            for (target, label) in hints.visible() {
+                for &(row, start, end) in &target.spans {
+                    let (x, y) = cell(row, start);
+                    let line = (cell_h / 12.0).round().max(1.0);
+                    text_renderer.push_rect(x, y + cell_h - line, (end - start) as f32 * cell_w, line, mark, &glyph_atlas);
+                }
+                let Some(&(row, start, _)) = target.spans.first() else { continue };
+                // The letters still to type cover the start of the target.
+                let rest = &label[hints.typed()..];
+                let (x, y) = cell(row, start);
+                for ch in rest.chars() { glyph_atlas.ensure_glyph(ch); }
+                text_renderer.push_rect(x, y, rest.len() as f32 * cell_w, cell_h, mark, &glyph_atlas);
+                text_renderer.push_text_with_bg(rest, x, y + ascent, ink, [mark[0], mark[1], mark[2]], &glyph_atlas);
+            }
+            glyph_atlas.upload_if_dirty(gl);
+            text_renderer.flush(gl, &glyph_atlas, screen_w, screen_h);
+        } else if let Some(LinkPicker { urls, offset, .. }) = &url_menu {
             let bg = [0.06, 0.08, 0.12, 1.0];
             let lines = urls.iter().skip(*offset).take(url_page);
             text_renderer.begin();

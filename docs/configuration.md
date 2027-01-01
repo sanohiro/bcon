@@ -60,7 +60,7 @@ When a watched file changes, a brief notice reports success, warnings or failure
 
 ## Copy recent or historical command output
 
-Set `copy_last_output = "ctrl+shift+o"` under `[keybinds]` to try it. All presets leave this action unbound. Check the chosen combination with `bcon --check-config`.
+Set `copy_last_output = "ctrl+shift+alt+o"` under `[keybinds]` to try it. All presets leave this action unbound. Check the chosen combination with `bcon --check-config`.
 
 Set `copy_url = "ctrl+shift+g"` under `[keybinds]` to list visible links in the focused pane. This action is unbound by default. Press 1–9 to copy, Left, Right or the scroll wheel to change pages, or Esc to cancel. An OSC 8 target takes precedence over its displayed label. No external application is launched. Plain text links support HTTP, HTTPS, FTP, FTPS, SFTP and file schemes in any letter case. Copying preserves the original spelling.
 
@@ -149,7 +149,7 @@ render_mode = "grayscale"           # Default. Use "lcd" for subpixel rendering.
 # Optional OSC 133 prompt and SetMark navigation, unbound by default
 previous_prompt = "ctrl+shift+pageup"
 next_prompt = "ctrl+shift+pagedown"
-# copy_last_output = "ctrl+shift+o"
+# copy_last_output = "ctrl+shift+alt+o"
 # copy_url = "ctrl+shift+g"
 copy = ["ctrl+shift+c", "ctrl+insert"]
 paste = ["ctrl+shift+v", "shift+insert"]
