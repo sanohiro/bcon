@@ -41,8 +41,6 @@ start a different configured shortcut.
 | Close Tab | `Ctrl+Shift+Q` | same | same | Close the active tab and return to the most recently used open tab. Press it twice to close several panes. In the only tab, it closes just the active pane |
 | Next Tab | `Ctrl+PageDown` | same | same | Switch to next tab. Hold to stop at the last tab, press again to wrap |
 | Prev Tab | `Ctrl+PageUp` | same | same | Switch to previous tab. Hold to stop at the first tab, press again to wrap |
-| Select Tab 1-9 | `Alt+1` to `Alt+9` | same | | Switch to the tab with that number. Emacs uses these keys for numeric arguments. If there is no such tab, the application receives the key. In `[keybinds]`, the first entry of `select_tab` selects tab 1, the second tab 2 and so on |
-| Name Tab | `Ctrl+Shift+Alt+T` | same | same | Type a name and press `Enter`. `Ctrl+U` clears the line, an empty name restores the title, `Esc` cancels |
 
 Choose a column with `preset` in `[keybinds]`, and a key for [any other action](configuration.md#actions-without-a-default-key) there too.
 
@@ -59,7 +57,8 @@ Choose a column with `preset` in `[keybinds]`, and a key for [any other action](
 | `X` | Close the pane |
 | `C` | New tab |
 | `N` / `P` | Next / previous tab |
-| `,` | Name the tab |
+| `1` to `9` | Switch to the tab with that number |
+| `,` | Name the tab. `Enter` applies the name, `Ctrl+U` clears the line, an empty name restores the title, `Esc` cancels |
 
 Press `Ctrl+Shift+P` twice to send it to the application. [Key tables](configuration.md#key-tables) explains how to change the prefix, add keys or turn the table off.
 

@@ -79,7 +79,7 @@ Existing files keep working. `bcon --check-config` lists the settings that have 
 | `copy_url` in `[keybinds]` | `hints`. Its [labels](keybinds.md#copy-with-labels) include links |
 | `scale` in `[appearance]` | `size` in `[font]` |
 
-`--init-config` of 1.x wrote every shortcut into the file, so later changes to the defaults do not reach it. To follow them, replace the lines under `[keybinds]` that you never changed with one line, for example `preset = "default"`. `Ctrl+Shift+P` and an arrow still swap panes. The same prefix now also offers [more keys for panes and tabs](keybinds.md#panes-and-tabs-with-single-keys), unless the file contains a line for `swap_pane` with this key. Emacs users should write `preset = "emacs"`, which also leaves `Alt` with digits to applications.
+`--init-config` of 1.x wrote every shortcut into the file, so later changes to the defaults do not reach it. To follow them, replace the lines under `[keybinds]` that you never changed with one line, for example `preset = "default"`. `Ctrl+Shift+P` and an arrow still swap panes. The same prefix now also offers [more keys for panes and tabs](keybinds.md#panes-and-tabs-with-single-keys), unless the file contains a line for `swap_pane` with this key.
 
 These defaults changed. Each line restores the behavior of 1.x:
 
@@ -97,7 +97,6 @@ command_finish = false
 [keybinds]
 previous_prompt = []
 next_prompt = []
-select_tab = []
 swap_pane = "ctrl+shift+p"   # Only swap panes, without the other keys
 ```
 
@@ -143,7 +142,7 @@ paste_on_middle_click = false
 
 ## Actions without a default key
 
-No preset binds these actions. They are mainly building blocks for [key tables](#key-tables). You can also give them a key in `[keybinds]`.
+No preset gives these actions a key of their own. They are mainly building blocks for [key tables](#key-tables). You can also give them a key in `[keybinds]`.
 
 | Example | Action |
 |---|---|
@@ -152,6 +151,8 @@ No preset binds these actions. They are mainly building blocks for [key tables](
 | `paste_single_line = "ctrl+shift+e"` | Collapse consecutive line breaks and tabs to one space, dropping leading and trailing breaks or tabs and other control characters. |
 | `toggle_last_tab = "ctrl+shift+a"` | Switch back and forth between two tabs. Closing the previous tab clears the target. |
 | `toggle_last_pane = "ctrl+shift+r"` | Return to the most recently focused surviving pane in this tab. Press again to switch back. Zoom follows focus. With one pane, the application receives the key. |
+| `select_tab = ["f1", "f2", "f3"]` | Switch to a tab by its number. The first entry selects tab 1, the second tab 2 and so on. Without that tab, the application receives the key. |
+| `rename_tab = "ctrl+shift+alt+t"` | [Name the tab](keybinds.md#panes-and-tabs-with-single-keys). |
 | `move_tab_left = "ctrl+alt+pageup"` | Move the active tab one position left. |
 | `move_tab_right = "ctrl+alt+pagedown"` | Move the active tab one position right. Neither move wraps at the edge. |
 | `toggle_split_orientation = "ctrl+alt+o"` | Switch the nearest split around the focused pane between side by side and stacked, keeping its ratio. Does nothing while zoomed. |

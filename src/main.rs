@@ -1040,7 +1040,9 @@ impl KeyTable {
             let entries = keys.entries();
             let help = table.actions().filter_map(|action| {
                 let keys: Vec<_> = entries[action].iter().map(String::as_str).filter(|key| !key.is_empty()).collect();
-                (!keys.is_empty()).then(|| format!("{}:{}", keys.join("/"), action.replace('_', " ")))
+                let digits = keys.len() > 2 && keys.iter().zip('1'..='9').filter(|(key, digit)| key.starts_with(*digit) && key.len() == 1).count() == keys.len();
+                let keys = if digits { format!("1-{}", keys.len()) } else { keys.join("/") };
+                (!keys.is_empty()).then(|| format!("{keys}:{}", action.replace('_', " ")))
             });
             Some(Self {
                 enter: config::ParsedKeybinds::parse(&table.enter),
@@ -1088,6 +1090,8 @@ fn a_key_table_accepts_keys_while_the_prefix_is_held() {
     assert_eq!(press(25, held), (false, true), "the prefix again, not p");
     assert_eq!(press(19, (true, false, false)), (false, false), "Ctrl+R");
     assert_eq!(press(16, held), (false, false), "q is not in the table");
+    assert_eq!(press(6, held), (true, false), "5 selects a tab");
+    assert!(tables[0].help.iter().any(|entry| entry == "1-9:select tab"));
 }
 
 /// `Ctrl+Shift+P` and a direction swap panes as in 1.x.

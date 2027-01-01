@@ -14,8 +14,8 @@ wait for its release.
   `scroll_button_lock` and `"edge"`. No physical touchpad was available.
 - Done: rectangular selection (`Selection::block`), `Ctrl+Alt`+drag and `Ctrl+V`
   in copy mode. Changing the column count drops a rectangle.
-- Done: `Alt+1` to `Alt+9` select tabs (`keybinds.select_tab`) and
-  `Ctrl+Shift+Alt+T` names one (`SearchState::naming`, `Tab::name`).
+- Done: in the built-in key table, `1` to `9` select tabs (`select_tab`) and
+  `,` names one. `Alt` with digits conflicts with shells and chat clients (`SearchState::naming`, `Tab::name`).
 - Done: `Ctrl+Shift+O` labels paths, links, hashes and numbers
   (`src/hints.rs`, `Terminal::visible_targets`).
 - Done: `notifications.command_finish` reports long commands that finish out of

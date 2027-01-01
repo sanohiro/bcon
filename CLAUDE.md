@@ -44,7 +44,9 @@ passthrough. Users who need persistent sessions can run tmux or screen.
   they still need maintenance, and a long list of options does not make users
   happier. bcon should be pleasant to use without any configuration.
 - Keep the keys of released versions working as they did, also in a major
-  release. New features use keys that were free.
+  release. Put a new action into the built-in key table (`Ctrl+Shift+P`). Give
+  it a key of its own only if people use it all the time and no major shell,
+  editor, multiplexer, chat client or AI tool binds that key by default.
 - Give users control over features they may want to enable or disable.
 - Make normal startup fast without tuning. Choose optimizations automatically
   based on the environment. Do not add CLI flags, environment variables or

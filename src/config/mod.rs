@@ -642,10 +642,10 @@ pub struct KeybindConfig {
     #[serde(deserialize_with = "deserialize_keybind")]
     pub prev_tab: Vec<String>,
     /// Select a tab by its number. The first entry selects tab 1, the
-    /// second tab 2 and so on (default: "alt+1" to "alt+9").
+    /// second tab 2 and so on.
     #[serde(deserialize_with = "deserialize_keybind")]
     pub select_tab: Vec<String>,
-    /// Name the tab (default: "ctrl+shift+alt+t")
+    /// Name the tab
     #[serde(deserialize_with = "deserialize_keybind")]
     pub rename_tab: Vec<String>,
     #[serde(deserialize_with = "deserialize_keybind")]
@@ -706,6 +706,7 @@ impl KeyTable {
             new_tab = "c"
             next_tab = "n"
             prev_tab = "p"
+            select_tab = ["1", "2", "3", "4", "5", "6", "7", "8", "9"]
             rename_tab = ","
         "#).expect("the built-in key table is valid")
     }
@@ -1039,8 +1040,8 @@ impl KeybindConfig {
             close_tab: keys(&["ctrl+shift+q"]),
             next_tab: keys(&["ctrl+pagedown"]),
             prev_tab: keys(&["ctrl+pageup"]),
-            select_tab: (1..10).map(|n| format!("alt+{n}")).collect(),
-            rename_tab: keys(&["ctrl+shift+alt+t"]),
+            select_tab: Vec::new(),
+            rename_tab: Vec::new(),
             toggle_last_tab: Vec::new(),
             toggle_last_pane: Vec::new(),
             move_tab_left: Vec::new(),
@@ -1069,8 +1070,6 @@ impl KeybindConfig {
             notification_mute: keys("alt+shift+m"),
             // The default, Ctrl+Shift+W, copies here
             close_pane: keys("alt+shift+w"),
-            // Emacs takes Alt+digit as a numeric argument
-            select_tab: Vec::new(),
             ..Self::default_preset()
         }
     }

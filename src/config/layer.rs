@@ -272,10 +272,11 @@ mod tests {
     #[test]
     fn a_configured_key_leaves_the_action_that_had_it_by_default() {
         let files = files();
-        let (cfg, notes) = files.load("", "[keybinds]\nnext_tab = 'Alt+2'\ncopy_last_output = ['shift+ctrl+o']\n\
+        let (cfg, notes) = files.load("[keybinds]\nselect_tab = ['alt+1', 'alt+2', 'alt+3']\nrename_tab = 'ctrl+shift+alt+t'\n",
+            "[keybinds]\nnext_tab = 'Alt+2'\ncopy_last_output = ['shift+ctrl+o']\n\
             search = 'ctrl+shift+alt+t'\n[key_tables.panes]\nenter = 'ctrl+shift+p'\npane_left = 'h'\n");
         let keys = &cfg.keybinds;
-        assert_eq!(keys.select_tab[..3], ["alt+1", "", "alt+3"], "tab 3 keeps its number");
+        assert_eq!(keys.select_tab, ["alt+1", "", "alt+3"], "tab 3 keeps its number");
         assert!(keys.hints.is_empty() && keys.rename_tab.is_empty());
         assert!(cfg.key_tables.keys().eq(["panes"]), "the built-in table had the same prefix");
         assert!(notes.len() == 3 && notes.iter().any(|note| note.starts_with("hints has no key left")), "{notes:?}");

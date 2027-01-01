@@ -27,7 +27,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - A notification reports commands that ran for five seconds or more in another pane, tab or console, with their result and time. The shell must support OSC 133. Set `notifications.command_finish = false` to turn it off.
 - `keybinds.preset` selects the `default`, `vim` or `emacs` shortcuts, or `none`. A generated file contains this line instead of every shortcut, so it follows later changes to the defaults.
 - `Ctrl+Shift+O` [labels the paths, links, hashes and numbers](docs/keybinds.md#copy-with-labels) on screen. Type a label to copy the text, with `Shift` to paste it too.
-- `Alt+1` to `Alt+9` switch to a tab by its number, and `Ctrl+Shift+Alt+T` names the tab. The Emacs preset leaves `Alt` with digits to applications. Set `keybinds.select_tab = []` to turn the keys off.
+- Tabs can have a name of their own. Press `Ctrl+Shift+P`, then `,`. A digit in place of the comma switches to the tab with that number.
 - Rectangular selection: drag with `Ctrl+Alt` held, or press `Ctrl+V` in copy mode.
 - Kitty graphics accept Zstandard compressed pixels (`o=s`) and the planar filter (`o=p`), which upcoming versions of kitty's tools use. They decode faster than PNG.
 - Octants, separated blocks, diagonals and the other block symbols from Symbols for Legacy Computing (U+1CC21-1CEAF, U+1FB68-1FBEF) are drawn without a font, as in kitty and Ghostty. So are kitty's branch symbols for commit graphs (U+F5D0-F60D).
