@@ -1298,6 +1298,30 @@ fn advance_vte(parser: &mut vte::Parser, performer: &mut Performer, byte: u8) {
     }
 }
 
+/// Borrow the fields a command handler needs. The parsers stay free.
+macro_rules! performer {
+    ($terminal:ident) => {
+        Performer::new(
+            &mut $terminal.grid,
+            &mut $terminal.clipboard,
+            &$terminal.pty,
+            &mut $terminal.dcs_handler,
+            &mut $terminal.images,
+            &mut $terminal.dirty_image_ids,
+            $terminal.cell_width,
+            $terminal.cell_height,
+            &mut $terminal.current_directory,
+            $terminal.allow_clipboard_read,
+            &mut $terminal.pty_response,
+            &mut $terminal.notifications,
+            &mut $terminal.notification_seq,
+            &mut $terminal.progress,
+            &mut $terminal.pending_notifications,
+            &$terminal.notifications_enabled,
+        )
+    };
+}
+
 impl Terminal {
     /// Initialize terminal and spawn shell
     #[cfg(test)]
@@ -1847,24 +1871,7 @@ impl Terminal {
     fn process_vte_range(&mut self, range: std::ops::Range<usize>) -> usize {
         self.pty_response.clear();
 
-        let mut performer = Performer::new(
-            &mut self.grid,
-            &mut self.clipboard,
-            &self.pty,
-            &mut self.dcs_handler,
-            &mut self.images,
-            &mut self.dirty_image_ids,
-            self.cell_width,
-            self.cell_height,
-            &mut self.current_directory,
-            self.allow_clipboard_read,
-            &mut self.pty_response,
-            &mut self.notifications,
-            &mut self.notification_seq,
-            &mut self.progress,
-            &mut self.pending_notifications,
-            &self.notifications_enabled,
-        );
+        let mut performer = performer!(self);
 
         let mut next = range.start;
         while next < range.end {
@@ -1920,6 +1927,8 @@ impl Terminal {
                     next += len;
                     continue;
                 }
+                // Only ST completes a DCS.
+                if bytes[1] != b'\\' { *performer.dcs_handler = None; }
             }
             // vte calls unhook before executing CAN/SUB.
             if matches!(byte, 0x18 | 0x1a) { *performer.dcs_handler = None; }
@@ -2079,7 +2088,10 @@ impl Terminal {
                     } else if byte == 0x1B {
                         // A second ESC restarts the escape sequence. Keep it
                         // here so `ESC ESC ]` reaches the OSC handling below
-                        // instead of vte, which truncates OSC at 1 KiB.
+                        // instead of vte, which truncates OSC at 1 KiB. The
+                        // first one cancels a DCS and ends a partial character.
+                        self.dcs_handler = None;
+                        self.process_byte_with_vte(0x1B);
                     } else {
                         self.apc_state = ApcState::Normal;
                         // Only ST completes a DCS.
@@ -2266,24 +2278,7 @@ impl Terminal {
     fn process_byte_with_vte(&mut self, byte: u8) {
         self.pty_response.clear();
 
-        let mut performer = Performer::new(
-            &mut self.grid,
-            &mut self.clipboard,
-            &self.pty,
-            &mut self.dcs_handler,
-            &mut self.images,
-            &mut self.dirty_image_ids,
-            self.cell_width,
-            self.cell_height,
-            &mut self.current_directory,
-            self.allow_clipboard_read,
-            &mut self.pty_response,
-            &mut self.notifications,
-            &mut self.notification_seq,
-            &mut self.progress,
-            &mut self.pending_notifications,
-            &self.notifications_enabled,
-        );
+        let mut performer = performer!(self);
         advance_vte(&mut self.vt_parser, &mut performer, byte);
 
         self.flush_pty_response();
@@ -2291,24 +2286,7 @@ impl Terminal {
 
     fn finish_string(&mut self, command: StringCommand, bell: bool) {
         self.pty_response.clear();
-        let mut performer = Performer::new(
-            &mut self.grid,
-            &mut self.clipboard,
-            &self.pty,
-            &mut self.dcs_handler,
-            &mut self.images,
-            &mut self.dirty_image_ids,
-            self.cell_width,
-            self.cell_height,
-            &mut self.current_directory,
-            self.allow_clipboard_read,
-            &mut self.pty_response,
-            &mut self.notifications,
-            &mut self.notification_seq,
-            &mut self.progress,
-            &mut self.pending_notifications,
-            &self.notifications_enabled,
-        );
+        let mut performer = performer!(self);
         match command {
             StringCommand::Osc => performer.dispatch_osc_bytes(&self.apc_buffer, bell),
             StringCommand::Status => performer.handle_decrqss(&self.apc_buffer),
@@ -5201,24 +5179,7 @@ impl Terminal {
         // APC sequences are not expected in /etc/issue
         self.pty_response.clear();
 
-        let mut performer = Performer::new(
-            &mut self.grid,
-            &mut self.clipboard,
-            &self.pty,
-            &mut self.dcs_handler,
-            &mut self.images,
-            &mut self.dirty_image_ids,
-            self.cell_width,
-            self.cell_height,
-            &mut self.current_directory,
-            self.allow_clipboard_read,
-            &mut self.pty_response,
-            &mut self.notifications,
-            &mut self.notification_seq,
-            &mut self.progress,
-            &mut self.pending_notifications,
-            &self.notifications_enabled,
-        );
+        let mut performer = performer!(self);
 
         for &byte in data {
             // vte calls unhook before executing CAN/SUB.

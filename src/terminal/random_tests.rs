@@ -193,3 +193,17 @@ fn random_programs_resizes_and_actions_stay_consistent() {
     }
     assert!(failures.is_empty(), "{}", failures.join("\n"));
 }
+
+/// Found by the test above: these ended differently when split.
+#[test]
+fn damaged_sequences_do_not_depend_on_splits() {
+    for data in [&b"\x1b\x84Pq!9~\x1b\xf7ab"[..], b"a\xec\x1b\x1b"] {
+        let [whole, split] = [data.len(), 1].map(|size| {
+            let mut t = Terminal::test_with_scrollback(20, 4, 15);
+            t.resize_with_cells(20, 4, 8, 16);
+            for part in data.chunks(size) { feed(&mut t, part, &mut Rng::new(1), part.len().max(4096)); }
+            state(&t)
+        });
+        assert!(whole == split, "{}", data.escape_ascii());
+    }
+}

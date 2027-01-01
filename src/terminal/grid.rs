@@ -1304,6 +1304,7 @@ impl Row {
             if let Some(Span::Styled { end, pen, .. }) = self.spans.last_mut() {
                 if usize::from(*end) == self.ascii.len() && self.ascii.last() == Some(&b' ')
                     && *pen == (Pen { bg: pen.bg, ..Pen::default() })
+                    && self.links.as_ref().and_then(|links| links.last()).is_none_or(|l| usize::from(l.1) < self.ascii.len())
                 {
                     *end = cols as u16;
                 }
@@ -7022,6 +7023,18 @@ mod tests {
         assert_eq!(g.cell(0, 12).ch(), '二');
         assert_eq!(g.cell(0, 13).width, 0);
         assert_eq!(g.cell(0, 14).ch(), ' ');
+    }
+
+    #[test]
+    fn widening_a_row_extends_only_plain_background() {
+        for (link, fill) in [(None, Color::Rgb(1, 2, 3)), (Some(Hyperlink { id: None, url: "http://a.b/c".into() }), Color::Default)] {
+            let mut cells = vec![Cell { bg: Color::Rgb(1, 2, 3), ..Cell::default() }; 6];
+            cells[0].grapheme = "a".into();
+            for cell in &mut cells { cell.hyperlink = link.clone().map(Into::into); }
+            let mut rows = [Row::from_cells(&cells).unwrap(), Row::dense(cells)];
+            for row in &mut rows { row.resize_columns(9); }
+            assert!(rows.iter().all(|row| row[8].bg == fill && row[8].hyperlink.is_none()), "{link:?}");
+        }
     }
 
     #[test]

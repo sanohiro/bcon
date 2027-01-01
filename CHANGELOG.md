@@ -77,6 +77,7 @@ Files from 1.x keep working. See [Upgrading from 1.x](docs/configuration.md#upgr
 - Emoji fonts with bitmaps in several sizes use a sharper one, and fonts whose first palette is not at the start of the color table show the right colors.
 - On displays with a variable refresh rate, drivers that cannot turn it on while running keep the separate layer for images and video.
 - Kitty graphics: `q` in a later chunk silences the replies.
+- Widening a pane no longer extends the background of a link at the end of a line.
 - Kitty graphics: images with a pixel offset (`X`, `Y`) stay inside the cells given by `c` and `r`. A source rectangle outside the image draws nothing. Temporary files outside `/tmp` are shown, as with another `TMPDIR`.
 - Kitty animations: a frame number past the end adds a frame and the reply names it. Successful `a=a` commands no longer send a reply that could end up in the shell.
 - An unknown `--backend` value is reported in the log.
