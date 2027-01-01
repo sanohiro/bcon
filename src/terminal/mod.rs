@@ -176,6 +176,8 @@ struct SearchWork {
 pub struct SearchState {
     work: Option<Box<SearchWork>>,
     pub generation: u64,
+    /// The bar takes a name for the tab instead of a query
+    pub naming: bool,
     /// Search query
     pub query: String,
     pub ignore_case: bool,
@@ -209,6 +211,7 @@ impl SearchState {
                 static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
                 NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
             },
+            naming: false,
             query: String::new(),
             ignore_case: false,
             regex: false,
@@ -1128,6 +1131,8 @@ pub struct Terminal {
     cell_height: u32,
     /// Search state (None = search mode OFF)
     pub search: Option<SearchState>,
+    /// Name entered for the tab, until the tab manager takes it
+    pub tab_name: Option<String>,
     search_history: VecDeque<SearchEntry>,
     /// Copy mode state (None = normal mode)
     pub copy_mode: Option<CopyModeState>,
@@ -1343,6 +1348,7 @@ impl Terminal {
             cell_width,
             cell_height,
             search: None,
+            tab_name: None,
             search_history: VecDeque::new(),
             copy_mode: None,
             allow_clipboard_read: crate::config::SecurityConfig::default().allow_clipboard_read,
@@ -4123,6 +4129,11 @@ impl Terminal {
     /// Start search mode
     pub fn start_search(&mut self) {
         self.search = Some(SearchState::new());
+    }
+
+    /// Edit the name of the tab in the search bar.
+    pub fn start_naming(&mut self, name: &str) {
+        self.search = Some(SearchState { naming: true, query: name.to_string(), ..SearchState::new() });
     }
 
     pub fn recall_search(&mut self, older: bool) {

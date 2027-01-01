@@ -17,6 +17,8 @@ pub struct Tab {
     focus_serial: u64,
     pub zoomed_pane: Option<PaneId>,
     pub(crate) bell: bool,
+    /// Name given by the user, shown instead of the window title
+    pub name: Option<String>,
 }
 
 impl Tab {
@@ -34,6 +36,7 @@ impl Tab {
             focus_serial: 0,
             zoomed_pane: None,
             bell: false,
+            name: None,
         }
     }
 
@@ -417,6 +420,16 @@ impl TabManager {
         self.tabs.insert(target, tab);
         self.active_tab = target;
         true
+    }
+
+    /// Store names entered since the last call. An empty one restores the title.
+    pub fn take_names(&mut self) {
+        for tab in &mut self.tabs {
+            if let Some(name) = tab.panes.values_mut().find_map(|pane| pane.terminal.tab_name.take()) {
+                let name = name.trim();
+                tab.name = (!name.is_empty()).then(|| name.to_string());
+            }
+        }
     }
 
     pub fn toggle_last_tab(&mut self) -> bool {

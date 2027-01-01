@@ -1009,7 +1009,7 @@ bindings! {
     detach_pane, join_tab_right, join_tab_down,
     close_pane, swap_pane, toggle_split_orientation, pane_left, pane_right, pane_up,
     pane_down, resize_left, resize_right, resize_up, resize_down,
-    zoom_pane, new_tab, close_tab, next_tab, prev_tab, toggle_last_tab, toggle_last_pane, move_tab_left, move_tab_right,
+    zoom_pane, new_tab, close_tab, next_tab, prev_tab, select_tab, rename_tab, toggle_last_tab, toggle_last_pane, move_tab_left, move_tab_right,
 }
 
 impl Bindings {
@@ -1176,6 +1176,14 @@ fn search_key(term: &mut terminal::Terminal, keysym: u32, utf8: &str, ctrl: bool
         let submitted = search.submitted;
 
         match keysym {
+            xkbcommon::xkb::keysyms::KEY_Return | xkbcommon::xkb::keysyms::KEY_KP_Enter if search.naming => {
+                term.tab_name = term.search.take().map(|search| search.query);
+            }
+            xkbcommon::xkb::keysyms::KEY_u | xkbcommon::xkb::keysyms::KEY_U if ctrl && search.naming => search.query.clear(),
+            xkbcommon::xkb::keysyms::KEY_BackSpace if search.naming => { search.query.pop(); }
+            _ if search.naming && (ctrl || keysym != xkbcommon::xkb::keysyms::KEY_Escape) => {
+                if !ctrl { term.append_search_text(utf8); }
+            }
             // Escape: End search
             xkbcommon::xkb::keysyms::KEY_Escape => {
                 term.end_search();
@@ -1220,6 +1228,27 @@ fn search_key(term: &mut terminal::Terminal, keysym: u32, utf8: &str, ctrl: bool
             }
         }
     }
+}
+
+#[test]
+fn tab_names_are_edited_in_the_search_bar() {
+    use xkbcommon::xkb::keysyms;
+    let mut term = terminal::Terminal::for_test(20, 3);
+    term.start_naming("old");
+    search_key(&mut term, keysyms::KEY_BackSpace, "", false, false);
+    search_key(&mut term, keysyms::KEY_n, "n", false, false);
+    // Search shortcuts do nothing here.
+    for key in [keysyms::KEY_r, keysyms::KEY_i, keysyms::KEY_w] { search_key(&mut term, key, "", true, false); }
+    for key in [keysyms::KEY_Up, keysyms::KEY_Down] { search_key(&mut term, key, "", false, false); }
+    assert_eq!(term.search.as_ref().unwrap().query, "oln");
+    search_key(&mut term, keysyms::KEY_U, "", true, false);
+    term.append_search_text("作業");
+    search_key(&mut term, keysyms::KEY_Return, "\r", false, false);
+    assert!(term.search.is_none());
+    assert_eq!(term.tab_name.take().as_deref(), Some("作業"));
+    term.start_naming("作業");
+    search_key(&mut term, keysyms::KEY_Escape, "\x1b", false, false);
+    assert!(term.search.is_none() && term.tab_name.is_none());
 }
 
 fn dispatch_key(
@@ -3398,7 +3427,9 @@ Install seatd/logind or run as root (or set BCON_BACKEND=vt when root). Error: {
             }
         }
 
-        let has_tabs = tab_mgr.tab_count() > 1;
+        let tab_count = tab_mgr.tab_count();
+        let has_tabs = tab_count > 1;
+        let tab_name = tab_mgr.active_tab().name.clone();
         if pointer.tab.take_if(|drag| !drag.valid(&tab_mgr)).is_some() {
             needs_redraw = true;
         }
@@ -4747,6 +4778,22 @@ Install seatd/logind or run as root (or set BCON_BACKEND=vt when root). Error: {
                         needs_redraw |= tab_mgr.toggle_last_tab();
                         continue 'main_loop;
                     }
+                    // Without that tab the application receives the key.
+                    if let Some(index) = raw.binding_index(&bindings.select_tab)
+                        .filter(|&index| has_tabs && index < tab_count)
+                    {
+                        let _ = term;
+                        needs_redraw |= tab_mgr.select_tab(index);
+                        continue 'main_loop;
+                    }
+                    if raw.matches_binding(&bindings.rename_tab) {
+                        if raw.action == input::KeyAction::Press {
+                            term.start_naming(tab_name.as_deref().unwrap_or_default());
+                            needs_redraw = true;
+                            break;
+                        }
+                        continue;
+                    }
                     if raw.matches_binding(&bindings.next_tab) {
                         let _ = term;
                         needs_redraw |= tab_mgr.next_tab(raw.action == input::KeyAction::Press);
@@ -4802,7 +4849,8 @@ Install seatd/logind or run as root (or set BCON_BACKEND=vt when root). Error: {
                                 term.copy_mode_glyph(true);
                             }
                             // v: Toggle selection, Ctrl+v: of a rectangle
-                            xkbcommon::xkb::keysyms::KEY_v => {
+                            xkbcommon::xkb::keysyms::KEY_V if !ctrl => {}
+                            xkbcommon::xkb::keysyms::KEY_v | xkbcommon::xkb::keysyms::KEY_V => {
                                 term.copy_mode_toggle_selection(ctrl);
                             }
                             // y: Yank (copy and exit)
@@ -5612,6 +5660,7 @@ Install seatd/logind or run as root (or set BCON_BACKEND=vt when root). Error: {
             needs_redraw = true;
             bell_flash_until = Some(Instant::now() + Duration::from_millis(BELL_FLASH_DURATION_MS));
         }
+        tab_mgr.take_names();
         needs_redraw |= tab_bar.update(&tab_mgr, screen_w, cell_w);
         let same_pane = tab_mgr.active_pane_id() == current_active_pid;
         let term = tab_mgr.active_terminal_mut();
@@ -7611,8 +7660,7 @@ Install seatd/logind or run as root (or set BCON_BACKEND=vt when root). Error: {
             // Background color for LCD compositing (matches ui_renderer bar)
             let search_bar_bg = rgb(UI_HEADER_BG);
 
-            // Prompt "/"
-            let prompt = "/";
+            let prompt = if search.naming { "Tab name: " } else { "/" };
             for ch in prompt.chars() {
                 glyph_atlas.ensure_glyph(ch);
             }
@@ -7629,7 +7677,8 @@ Install seatd/logind or run as root (or set BCON_BACKEND=vt when root). Error: {
             // composition and result count. Never split a grapheme cluster.
             use unicode_segmentation::UnicodeSegmentation;
             use unicode_width::UnicodeWidthStr;
-            let query_x = padding + cell_w;
+            let prompt_cols = prompt.width();
+            let query_x = padding + prompt_cols as f32 * cell_w;
             let cols = ((screen_w as f32 - padding * 2.0) / cell_w) as usize;
             let mut status = Vec::new();
             if search.ignore_case { status.push("Ignore case".to_string()); }
@@ -7646,7 +7695,7 @@ Install seatd/logind or run as root (or set BCON_BACKEND=vt when root). Error: {
                 .filter(|label| label.width() + preedit.text().width() + 3 <= cols);
             let reserved = count.as_ref().map_or(0, |text| text.width() + 1)
                 + preedit.text().width();
-            let budget = cols.saturating_sub(reserved + 2);
+            let budget = cols.saturating_sub(reserved + prompt_cols + 1);
             let mut query_cols = 0;
             let mut start = search.query.len();
             for (index, cluster) in search.query.grapheme_indices(true).rev() {
@@ -7659,7 +7708,7 @@ Install seatd/logind or run as root (or set BCON_BACKEND=vt when root). Error: {
             push_ui_text(&mut text_renderer, &mut glyph_atlas, &mut emoji_renderer, &mut emoji_atlas,
                 query, query_x, bar_y + 4.0, [1.0, 1.0, 1.0, 1.0], search_bar_bg);
 
-            search_column = Some(query_cols + 1);
+            search_column = Some(query_cols + prompt_cols);
             if preedit.is_empty() {
                 text_renderer.push_rect(
                     query_x + query_cols as f32 * cell_w, bar_y + 4.0,

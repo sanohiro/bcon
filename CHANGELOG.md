@@ -15,6 +15,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `mouse.wheel_natural_scroll` reverses the wheel of mice.
 - [Settings for pointing devices](docs/configuration.md#mouse-and-touchpad-settings): acceleration, left-handed use, scrolling distance, button scrolling and middle button emulation in `[mouse]`, and click, tap and drag behavior in the new `[touchpad]` section. They apply as soon as you save the file.
 - `keyboard.numlock` turns Num Lock on or off at startup.
+- `Alt+1` to `Alt+9` switch to a tab by its number, and `Ctrl+Shift+Alt+T` names the tab. The Emacs preset leaves `Alt` with digits to applications. Set `keybinds.select_tab = []` to turn the keys off.
 - Rectangular selection: drag with `Ctrl+Alt` held, or press `Ctrl+V` in copy mode.
 - Kitty graphics accept Zstandard compressed pixels (`o=s`) and the planar filter (`o=p`), which upcoming versions of kitty's tools use. They decode faster than PNG.
 - Octants, separated blocks, diagonals and the other block symbols from Symbols for Legacy Computing (U+1CC21-1CEAF, U+1FB68-1FBEF) are drawn without a font, as in kitty and Ghostty. So are kitty's branch symbols for commit graphs (U+F5D0-F60D).

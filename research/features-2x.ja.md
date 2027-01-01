@@ -35,8 +35,8 @@ Wayland のターミナルは入力機器の設定をコンポジターに任せ
 
 | 候補 | 他の実装 | 今の bcon |
 | --- | --- | --- |
-| 番号でタブを選ぶ | kitty、Ghostty、WezTerm、tmux、Zellij、Alacritty | 前後の移動と直前のタブだけ |
-| タブの名前を付ける | kitty、Ghostty、tmux、Zellij | ない |
+| 番号でタブを選ぶ | kitty、Ghostty、WezTerm、tmux、Zellij、Alacritty | 2027-01-01 に対応。`Alt+1`〜`Alt+9`（Ghostty、GNOME Terminal と同じ）。該当するタブがなければアプリに渡す |
+| タブの名前を付ける | kitty、Ghostty、tmux、Zellij | 2027-01-01 に対応。`Ctrl+Shift+Alt+T`（kitty と同じ）。入力欄は検索バーと共用なので日本語入力も使える |
 | 長いコマンドの終了を知らせる | kitty、Ghostty、foot | OSC 133 は読むが、通知しない |
 | 選んでいないペインを暗くする | kitty、Ghostty、WezTerm、tmux | ない |
 | 分割をまとめて均等にする | Ghostty、tmux、Zellij | 分割線のダブルクリックで一つずつ |

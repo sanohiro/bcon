@@ -89,7 +89,7 @@ impl TabBar {
         }
         self.titles.resize_with(shown, String::new);
         for (cached, tab) in self.titles.iter_mut().zip(&tabs.tabs[first..first + shown]) {
-            let title = tab.active_pane().terminal.grid.window_title.as_deref().unwrap_or_default();
+            let title = tab.name.as_deref().or(tab.active_pane().terminal.grid.window_title.as_deref()).unwrap_or_default();
             if cached != title {
                 title.clone_into(cached);
                 changed = true;
@@ -238,6 +238,21 @@ mod tests {
         tabs.close_active_tab();
         bar.update(&tabs, 204, 10.);
         assert_eq!(bar.hit(203.), Some(8));
+    }
+
+    #[test]
+    fn a_name_replaces_the_window_title_until_it_is_cleared() {
+        let mut tabs = tabs(2, "shell");
+        let mut bar = TabBar::default();
+        bar.update(&tabs, 1920, 10.);
+        assert_eq!(bar.items[0].0, "1:shell");
+        for (name, label) in [(" 作業用 ", "1:作業用"), ("", "1:shell")] {
+            tabs.tabs[0].active_pane_mut().terminal.tab_name = Some(name.into());
+            tabs.take_names();
+            assert!(bar.update(&tabs, 1920, 10.));
+            assert_eq!(bar.items[0].0, label);
+            assert_eq!(bar.items[1].0, "2:shell");
+        }
     }
 
     #[test]

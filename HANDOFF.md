@@ -14,7 +14,9 @@ wait for its release.
   `scroll_button_lock` and `"edge"`. No physical touchpad was available.
 - Done: rectangular selection (`Selection::block`), `Ctrl+Alt`+drag and `Ctrl+V`
   in copy mode. Changing the column count drops a rectangle.
-- Next: selecting and naming tabs, label hints,
+- Done: `Alt+1` to `Alt+9` select tabs (`keybinds.select_tab`) and
+  `Ctrl+Shift+Alt+T` names one (`SearchState::naming`, `Tab::name`).
+- Next: label hints,
   notifications when a long command finishes, then the rest of the survey.
 
 ## How text looks (done)

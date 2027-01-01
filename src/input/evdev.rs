@@ -185,8 +185,14 @@ impl RawKeyEvent {
     /// Configured bindings use Ctrl, Shift and Alt only. A repeat must
     /// still match the original press, even though PTY text follows XKB.
     pub fn matches_binding(&self, keys: &crate::config::ParsedKeybinds) -> bool {
-        !self.mods_super && !self.repeat_chord_changed && self.binding_codes().any(|code|
-            keys.matches(self.mods_ctrl, self.mods_shift, self.mods_alt, code, self.keysym))
+        self.binding_index(keys).is_some()
+    }
+
+    /// Position of the matching key in the configured list
+    pub fn binding_index(&self, keys: &crate::config::ParsedKeybinds) -> Option<usize> {
+        if self.mods_super || self.repeat_chord_changed { return None; }
+        keys.bindings.iter().position(|key| self.binding_codes().any(|code|
+            key.matches(self.mods_ctrl, self.mods_shift, self.mods_alt, code, self.keysym)))
     }
 
     /// US positions this key stands for in a binding. Punctuation moves

@@ -626,6 +626,13 @@ pub struct KeybindConfig {
     /// Previous tab (default: "ctrl+pageup")
     #[serde(deserialize_with = "deserialize_keybind")]
     pub prev_tab: Vec<String>,
+    /// Select a tab by its number. The first entry selects tab 1, the
+    /// second tab 2 and so on (default: "alt+1" to "alt+9").
+    #[serde(deserialize_with = "deserialize_keybind")]
+    pub select_tab: Vec<String>,
+    /// Name the tab (default: "ctrl+shift+alt+t")
+    #[serde(deserialize_with = "deserialize_keybind")]
+    pub rename_tab: Vec<String>,
     #[serde(deserialize_with = "deserialize_keybind")]
     pub toggle_last_tab: Vec<String>,
     #[serde(deserialize_with = "deserialize_keybind")]
@@ -993,6 +1000,8 @@ impl KeybindConfig {
             close_tab: pane.close_tab,
             next_tab: pane.next_tab,
             prev_tab: pane.prev_tab,
+            select_tab: (1..10).map(|n| format!("alt+{n}")).collect(),
+            rename_tab: vec!["ctrl+shift+alt+t".to_string()],
             toggle_last_tab: Vec::new(),
             toggle_last_pane: Vec::new(),
             move_tab_left: Vec::new(),
@@ -1060,6 +1069,8 @@ impl KeybindConfig {
             close_tab: pane.close_tab,
             next_tab: pane.next_tab,
             prev_tab: pane.prev_tab,
+            select_tab: Vec::new(),
+            rename_tab: vec!["ctrl+shift+alt+t".to_string()],
             toggle_last_tab: Vec::new(),
             toggle_last_pane: Vec::new(),
             move_tab_left: Vec::new(),
@@ -1125,6 +1136,8 @@ impl KeybindConfig {
             close_tab: pane.close_tab,
             next_tab: pane.next_tab,
             prev_tab: pane.prev_tab,
+            select_tab: (1..10).map(|n| format!("alt+{n}")).collect(),
+            rename_tab: vec!["ctrl+shift+alt+t".to_string()],
             toggle_last_tab: Vec::new(),
             toggle_last_pane: Vec::new(),
             move_tab_left: Vec::new(),
