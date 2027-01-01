@@ -342,37 +342,6 @@ impl Fbo {
         }
     }
 
-    /// Resize FBO
-    #[allow(dead_code)]
-    pub fn resize(&mut self, gl: &glow::Context, width: u32, height: u32) -> Result<()> {
-        if width == self.width && height == self.height {
-            return Ok(());
-        }
-
-        unsafe {
-            // Resize texture
-            gl.bind_texture(glow::TEXTURE_2D, Some(self.texture));
-            gl.tex_image_2d(
-                glow::TEXTURE_2D,
-                0,
-                glow::RGBA8 as i32,
-                width as i32,
-                height as i32,
-                0,
-                glow::RGBA,
-                glow::UNSIGNED_BYTE,
-                None,
-            );
-            gl.bind_texture(glow::TEXTURE_2D, None);
-        }
-
-        self.width = width;
-        self.height = height;
-        info!("FBO resized: {}x{}", width, height);
-
-        Ok(())
-    }
-
     /// Get FBO size
     pub fn size(&self) -> (u32, u32) {
         (self.width, self.height)

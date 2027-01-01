@@ -3,8 +3,6 @@
 //! Consolidates timing, rendering, and Unicode range constants
 //! to eliminate magic numbers throughout the codebase.
 
-#![allow(dead_code)]
-
 // ============================================================================
 // Timing Constants
 // ============================================================================
@@ -76,18 +74,6 @@ pub const MAX_DISPLAY_SCALE: f32 = 4.0;
 // Underline Style Constants
 // ============================================================================
 
-/// Dotted underline: dot size in pixels
-pub const DOTTED_LINE_DOT_SIZE: f32 = 1.0;
-
-/// Dotted underline: gap between dots in pixels
-pub const DOTTED_LINE_GAP: f32 = 2.0;
-
-/// Dashed underline: dash length in pixels
-pub const DASHED_LINE_DASH_SIZE: f32 = 4.0;
-
-/// Dashed underline: gap between dashes in pixels
-pub const DASHED_LINE_GAP: f32 = 2.0;
-
 // ============================================================================
 // Unicode Ranges for Special Character Rendering
 // ============================================================================
@@ -97,11 +83,6 @@ pub const DASHED_LINE_GAP: f32 = 2.0;
 pub const POWERLINE_RANGE_START: u32 = 0xE0B0;
 pub const POWERLINE_RANGE_END: u32 = 0xE0D4;
 
-/// Block elements range (U+2580 - U+259F)
-/// Full block, half blocks, eighth blocks, quarter blocks, shade characters
-pub const BLOCK_ELEMENT_RANGE_START: u32 = 0x2580;
-pub const BLOCK_ELEMENT_RANGE_END: u32 = 0x259F;
-
 /// Sextants in Symbols for Legacy Computing
 pub const SEXTANT_START: u32 = 0x1FB00;
 pub const SEXTANT_END: u32 = 0x1FB3B;
@@ -109,15 +90,6 @@ pub const SEXTANT_END: u32 = 0x1FB3B;
 /// Diagonal blocks in Symbols for Legacy Computing
 pub const WEDGE_START: u32 = 0x1FB3C;
 pub const WEDGE_END: u32 = 0x1FB67;
-
-/// Box drawing characters range (U+2500 - U+257F)
-/// Light and heavy lines, corners, T-junctions, crosses
-pub const BOX_DRAWING_RANGE_START: u32 = 0x2500;
-pub const BOX_DRAWING_RANGE_END: u32 = 0x257F;
-
-/// Braille patterns range (U+2800 - U+28FF)
-pub const BRAILLE_RANGE_START: u32 = 0x2800;
-pub const BRAILLE_RANGE_END: u32 = 0x28FF;
 
 // ============================================================================
 // Helper Functions for Unicode Range Checks
@@ -135,18 +107,6 @@ pub fn is_block_element(cp: u32) -> bool {
     crate::drawing::blocks::is_rects(cp) || crate::drawing::blocks::is_shape(cp)
         || (WEDGE_START..=WEDGE_END).contains(&cp)
         || (crate::drawing::branch::START..=crate::drawing::branch::END).contains(&cp)
-}
-
-/// Check if a code point is a box drawing character
-#[inline]
-pub const fn is_box_drawing(cp: u32) -> bool {
-    cp >= BOX_DRAWING_RANGE_START && cp <= BOX_DRAWING_RANGE_END
-}
-
-/// Check if a code point is a Braille pattern
-#[inline]
-pub const fn is_braille(cp: u32) -> bool {
-    cp >= BRAILLE_RANGE_START && cp <= BRAILLE_RANGE_END
 }
 
 /// Check if character is a Powerline, block, or transition glyph

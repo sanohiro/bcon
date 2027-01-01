@@ -2,8 +2,6 @@
 //!
 //! Consolidates hex color parsing from config and terminal modules.
 
-#![allow(dead_code)]
-
 /// Parse 6-digit hex color (e.g., "ff0000" -> (255, 0, 0))
 /// Also supports 3-digit short format (e.g., "f00" -> (255, 0, 0))
 /// Returns None on invalid input.
@@ -118,24 +116,6 @@ mod osc_color_tests {
         assert_eq!(p("rgb:+f/0/0"), None);
         assert_eq!(p("red"), None);
     }
-}
-
-/// Blend two colors with alpha compositing.
-///
-/// # Arguments
-/// * `base` - Background color [r, g, b, a]
-/// * `overlay` - Foreground color [r, g, b, a]
-/// * `alpha` - Blend factor (0.0 = all base, 1.0 = all overlay)
-///
-/// # Returns
-/// Blended color with base alpha preserved.
-pub fn blend_colors(base: [f32; 4], overlay: [f32; 4], alpha: f32) -> [f32; 4] {
-    [
-        overlay[0] * alpha + base[0] * (1.0 - alpha),
-        overlay[1] * alpha + base[1] * (1.0 - alpha),
-        overlay[2] * alpha + base[2] * (1.0 - alpha),
-        base[3],
-    ]
 }
 
 #[cfg(test)]

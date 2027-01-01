@@ -239,7 +239,6 @@ pub enum ImeEvent {
 }
 
 /// Candidate state
-#[allow(dead_code)]
 #[derive(PartialEq, Eq)]
 pub struct CandidateState {
     /// Candidate list (label, text)

@@ -3,8 +3,6 @@
 //! Loads TOML configuration files and provides application settings.
 //! Default config path: ~/.config/bcon/config.toml
 
-#![allow(dead_code)]
-
 mod diagnostics;
 mod layer;
 use diagnostics::Diagnostics;
@@ -1231,36 +1229,6 @@ impl Config {
     /// System-wide config path
     const SYSTEM_CONFIG_PATH: &'static str = "/etc/bcon/config.toml";
 
-    /// Load configuration file
-    ///
-    /// Get the path that would be used for loading config
-    /// Returns None if using built-in defaults
-    pub fn config_path() -> Option<std::path::PathBuf> {
-        // 1. BCON_CONFIG environment variable
-        if let Ok(path) = std::env::var("BCON_CONFIG") {
-            let p = std::path::Path::new(&path);
-            if p.exists() {
-                return Some(p.to_path_buf());
-            }
-        }
-
-        // 2. User config: ~/.config/bcon/config.toml
-        if let Some(config_dir) = dirs::config_dir() {
-            let config_path = config_dir.join("bcon").join("config.toml");
-            if config_path.exists() {
-                return Some(config_path);
-            }
-        }
-
-        // 3. System config: /etc/bcon/config.toml
-        let system_config = std::path::Path::new(Self::SYSTEM_CONFIG_PATH);
-        if system_config.exists() {
-            return Some(system_config.to_path_buf());
-        }
-
-        None
-    }
-
     /// Load configuration using the layered XDG model.
     ///
     /// Resolution order:
@@ -1358,6 +1326,7 @@ impl Config {
     /// CI in distribution repositories should assert
     /// `Config::default_template()` round-trips through `toml::from_str`
     /// back into the committed template file.
+    #[cfg(test)]
     pub fn default_template() -> String {
         toml::to_string_pretty(&Self::default())
             .expect("Config::default must serialize")
@@ -1711,12 +1680,6 @@ preset = "{key_preset}"  # "default", "vim", "emacs" or "none"
         Ok(config_path)
     }
 
-    /// Write default config to file
-    #[allow(dead_code)]
-    pub fn write_default_config() -> Result<PathBuf> {
-        Self::write_config_with_preset(&WriteTarget::User, &[], false)
-    }
-
     /// Get the config file path for a given write target (without writing).
     pub fn path_for_target(target: &WriteTarget) -> Result<PathBuf> {
         match target {
@@ -1731,41 +1694,8 @@ preset = "{key_preset}"  # "default", "vim", "emacs" or "none"
     }
 }
 
-/// Fix f32 serialization precision issues
-/// Round floating point in TOML output to 2 decimal places
-fn fix_float_precision(content: &str) -> String {
-    let mut result = content.to_string();
-
-    // Simple replacement without regex
-    // Replace common f32 imprecise values with correct values
-    let replacements = [
-        // 1.15 variants
-        ("1.149999976158142", "1.15"),
-        ("1.1499999761581421", "1.15"),
-        // 1.1 variants
-        ("1.100000023841858", "1.1"),
-        ("1.1000000238418579", "1.1"),
-        // 0.15 variants
-        ("0.15000000596046448", "0.15"),
-        ("0.1500000059604645", "0.15"),
-        // 0.1 variants
-        ("0.10000000149011612", "0.1"),
-        ("0.1000000014901161", "0.1"),
-        // 0.5 variants
-        ("0.5", "0.5"),
-        // 18.0 variants
-        ("18.0", "18.0"),
-    ];
-
-    for (from, to) in replacements {
-        result = result.replace(from, to);
-    }
-
-    result
-}
-
 /// Convert color string (RGB or RRGGBB) to [f32; 4]
-#[allow(dead_code)]
+#[cfg(test)]
 pub fn parse_color(hex: &str) -> [f32; 4] {
     crate::utils::color::parse_hex_color_to_rgba(color_digits(hex))
 }
@@ -1785,6 +1715,7 @@ impl ParsedKeybinds {
     }
 
     /// Check if any keybind matches
+    #[cfg(test)]
     pub fn matches(&self, ctrl: bool, shift: bool, alt: bool, keycode: u32, keysym: u32) -> bool {
         self.bindings
             .iter()

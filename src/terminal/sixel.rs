@@ -189,7 +189,6 @@ fn decimal(text: &str) -> u32 {
 
 impl SixelDecoder {
     /// Create new decoder with default parameters (P2 = 0)
-    #[allow(dead_code)]
     pub fn new() -> Self {
         Self::with_params(&[])
     }

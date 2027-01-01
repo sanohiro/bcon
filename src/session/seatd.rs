@@ -36,7 +36,6 @@ pub struct SeatSession {
     /// libseat handle
     seat: Seat,
     /// Shared state (kept for callback lifetime)
-    #[allow(dead_code)]
     state: Rc<RefCell<SeatState>>,
     /// Event receiver
     event_rx: mpsc::Receiver<SessionEvent>,
@@ -108,19 +107,16 @@ impl SeatSession {
     }
 
     /// Get the seat name
-    #[allow(dead_code)]
     pub fn name(&mut self) -> &str {
         self.seat.name()
     }
 
     /// Check if session is currently active
-    #[allow(dead_code)]
     pub fn is_active(&self) -> bool {
         self.state.borrow().active
     }
 
     /// Get pollable file descriptor for event loop integration
-    #[allow(dead_code)]
     pub fn get_fd(&mut self) -> Result<RawFd> {
         let borrowed_fd = self.seat.get_fd().context("Failed to get seat fd")?;
         Ok(borrowed_fd.as_raw_fd())
@@ -211,7 +207,6 @@ impl SeatSession {
     }
 
     /// Request VT switch to another session
-    #[allow(dead_code)]
     pub fn switch_session(&mut self, session: i32) -> Result<()> {
         self.seat
             .switch_session(session)

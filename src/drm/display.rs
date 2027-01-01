@@ -2,8 +2,6 @@
 //!
 //! Mode setting and page flip handling
 
-#![allow(dead_code)]
-
 use anyhow::{anyhow, Context, Result};
 use drm::control::{connector, crtc, framebuffer, Device as ControlDevice, Mode};
 use std::os::fd::AsRawFd;
@@ -85,8 +83,6 @@ pub struct DisplayConfig {
     /// Physical framebuffer dimensions (selected mode before rotation).
     pub width: u32,
     pub height: u32,
-    /// HDR capabilities detected from display EDID
-    pub hdr: HdrCapabilities,
     /// Rotation applied to user-facing content in clockwise degrees: 0/90/180/270.
     /// Set from the configured `display.rotation`. Does NOT change the framebuffer
     /// or DRM mode — it only affects the projection matrix and input coordinates.
@@ -136,31 +132,14 @@ pub(crate) fn logical_to_physical_cursor(
 }
 
 impl DisplayConfig {
-    /// Auto-detect connected display and get configuration
+    /// The first connected display, for tests on a virtual device.
+    #[cfg(test)]
     pub fn auto_detect(device: &Device) -> Result<Self> {
-        Self::detect_with_preference(device, false, "auto", false)
-    }
-
-    /// Detect display with external monitor preference
-    ///
-    /// When prefer_external is true, external connectors (HDMI, DP, etc.)
-    /// are prioritized over internal displays (eDP, LVDS).
-    pub fn detect_with_preference(
-        device: &Device,
-        prefer_external: bool,
-        resolution: &str,
-        prefer_active: bool,
-    ) -> Result<Self> {
-        let (connector_handle, connector_info) =
-            device.find_preferred_connector(prefer_external, prefer_active)?;
-
-        info!(
-            "Connector: {:?}, type: {:?}",
-            connector_handle,
-            connector_info.interface()
-        );
-
-        Self::from_connector(device, connector_handle, &connector_info, resolution)
+        let connector = device.resource_handles()?.connectors().iter()
+            .filter_map(|&handle| device.get_connector(handle).ok())
+            .find(|info| info.state() == connector::State::Connected)
+            .context("no connected display")?;
+        Self::from_connector(device, connector.handle(), &connector, "auto")
     }
 
     /// Create DisplayConfig from a specific connector
@@ -190,8 +169,7 @@ impl DisplayConfig {
         info!("Display mode: {}x{} @ {}Hz", width, height, mode.vrefresh());
 
         // Detect HDR capabilities from EDID
-        let hdr = detect_hdr_capabilities(device, connector_handle);
-        hdr.log();
+        detect_hdr_capabilities(device, connector_handle).log();
 
         Ok(Self {
             connector_handle,
@@ -199,7 +177,6 @@ impl DisplayConfig {
             mode,
             width: width as u32,
             height: height as u32,
-            hdr,
             rotation: 0,
         })
     }

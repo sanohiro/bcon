@@ -22,6 +22,11 @@ pub struct Tab {
 }
 
 impl Tab {
+    /// Redraw every pane in full.
+    pub fn mark_all_dirty(&mut self) {
+        for pane in self.panes.values_mut() { pane.terminal.mark_all_dirty(); }
+    }
+
     /// Create a new tab with a single pane
     pub fn new(pane_id: PaneId, terminal: Terminal, rect: PaneRect) -> Self {
         let tree = SplitTree::new(pane_id);
@@ -250,7 +255,6 @@ impl Tab {
     }
 
     /// Find which pane contains the given pixel coordinate
-    #[allow(dead_code)]
     pub fn pane_at(&self, px: f32, py: f32) -> Option<PaneId> {
         for (id, pane) in &self.panes {
             if pane.rect.contains(px, py) {
@@ -258,16 +262,6 @@ impl Tab {
             }
         }
         None
-    }
-
-    /// Check if any pane's terminal has died
-    #[allow(dead_code)]
-    pub fn dead_panes(&self) -> Vec<PaneId> {
-        self.panes
-            .iter()
-            .filter(|(_, p)| !p.terminal.is_alive())
-            .map(|(id, _)| *id)
-            .collect()
     }
 
     /// Number of panes
@@ -729,7 +723,6 @@ impl TabManager {
     }
 
     /// Relayout all panes in the active tab
-    #[allow(dead_code)]
     pub fn relayout_active(&mut self, available: PaneRect) {
         self.active_tab_mut().relayout(available);
     }

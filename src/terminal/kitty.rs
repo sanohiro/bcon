@@ -55,31 +55,6 @@ pub const FILE_READ_ERROR: &str = "EBADF:Failed to read image file";
 /// Allows 8K RGBA images (7680x4320x4 = 132MB raw)
 const MAX_IMAGE_DATA_SIZE: usize = 256 * 1024 * 1024;
 
-/// Animation frame
-#[derive(Debug, Clone)]
-pub struct KittyFrame {
-    /// Frame ID (1 = root frame)
-    pub id: u32,
-    /// Frame width
-    pub width: u32,
-    /// Frame height
-    pub height: u32,
-    /// X offset within image
-    pub x: u32,
-    /// Y offset within image
-    pub y: u32,
-    /// Gap to next frame in milliseconds
-    pub gap: u32,
-    /// Frame data (RGBA)
-    pub data: Vec<u8>,
-    /// Base frame ID (for delta frames, 0 = none)
-    pub base_frame_id: u32,
-    /// Background color for composition
-    pub bgcolor: u32,
-    /// Alpha blend mode (false = overwrite)
-    pub alpha_blend: bool,
-}
-
 /// Kitty graphics image (with animation support)
 #[derive(Debug)]
 pub struct KittyImage {
@@ -88,23 +63,6 @@ pub struct KittyImage {
     pub width: u32,
     pub height: u32,
     pub data: Vec<u8>, // RGBA - root frame data (frame 1)
-    /// Do not move cursor after display (C=1)
-    pub do_not_move_cursor: bool,
-    /// Display columns (c= parameter, 0 = auto-calculate from pixel size)
-    pub display_cols: u32,
-    /// Display rows (r= parameter, 0 = auto-calculate from pixel size)
-    pub display_rows: u32,
-    /// Z-index for layering
-    pub z_index: i32,
-    /// Source rect (x, y, w, h)
-    pub src_x: u32,
-    pub src_y: u32,
-    pub src_w: u32,
-    pub src_h: u32,
-    /// Unicode virtual placement (U=1)
-    pub unicode_placement: bool,
-    /// Placement ID (p)
-    pub placement_id: u32,
     /// `Some(has_alpha)` when `data` holds palette indices (f=8/16)
     /// instead of RGBA; the terminal colors them with its palette.
     pub indexed: Option<bool>,
@@ -194,10 +152,11 @@ pub enum KittyDecodeResult {
 }
 
 /// Kitty command action
-#[derive(Debug, Clone, Copy, PartialEq)]
+#[derive(Debug, Clone, Copy, PartialEq, Default)]
 pub enum KittyAction {
     Unsupported,
     /// Transmit only (a=t)
+    #[default]
     Transmit,
     /// Transmit and display (a=T, default)
     TransmitAndDisplay,
@@ -215,18 +174,13 @@ pub enum KittyAction {
     Animation,
 }
 
-impl Default for KittyAction {
-    fn default() -> Self {
-        KittyAction::Transmit
-    }
-}
-
 /// Image format
-#[derive(Debug, Clone, Copy, PartialEq)]
+#[derive(Debug, Clone, Copy, PartialEq, Default)]
 pub enum KittyFormat {
     /// RGB (f=24)
     Rgb,
     /// RGBA (f=32)
+    #[default]
     Rgba,
     /// PNG (f=100)
     Png,
@@ -238,16 +192,11 @@ pub enum KittyFormat {
     Unsupported,
 }
 
-impl Default for KittyFormat {
-    fn default() -> Self {
-        KittyFormat::Rgba
-    }
-}
-
 /// Transmission medium
-#[derive(Debug, Clone, Copy, PartialEq)]
+#[derive(Debug, Clone, Copy, PartialEq, Default)]
 pub enum KittyTransmission {
     /// Direct (t=d)
+    #[default]
     Direct,
     /// File (t=f)
     File,
@@ -257,12 +206,6 @@ pub enum KittyTransmission {
     TempFile,
     /// An unrecognized t value must not fall back to direct transfer.
     Unsupported,
-}
-
-impl Default for KittyTransmission {
-    fn default() -> Self {
-        KittyTransmission::Direct
-    }
 }
 
 /// Kitty command parameters
@@ -908,16 +851,6 @@ impl KittyDecoder {
             width,
             height,
             data: rgba,
-            do_not_move_cursor: params.do_not_move_cursor,
-            display_cols: params.cols,
-            display_rows: params.rows,
-            z_index: params.z_index,
-            src_x: params.x,
-            src_y: params.y,
-            src_w: params.src_w,
-            src_h: params.src_h,
-            unicode_placement: params.unicode_placement,
-            placement_id: params.placement_id,
             indexed: match params.format {
                 KittyFormat::Indexed => Some(false),
                 KittyFormat::IndexedAlpha => Some(true),
@@ -2224,7 +2157,6 @@ mod tests {
         assert!(decode("a=t,f=8,s=2,v=1;AQ==").is_err());
         assert!(decode("a=t,f=7,s=1,v=1;/wAA").unwrap_err().starts_with("EINVAL"));
     }
-
 
     #[test]
     fn shared_frames_can_have_unused_capacity_but_not_missing_pixels() {

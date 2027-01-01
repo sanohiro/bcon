@@ -3,8 +3,6 @@
 //! Parses EDID for HDR capabilities and provides HDR metadata structures
 //! for DRM HDR_OUTPUT_METADATA property.
 
-#![allow(dead_code)]
-
 use log::{debug, info, trace};
 
 /// HDR capabilities detected from display EDID
@@ -32,11 +30,6 @@ impl HdrCapabilities {
     /// Returns true if any HDR format is supported
     pub fn supports_hdr(&self) -> bool {
         self.hdr10 || self.hlg || self.hdr10_plus
-    }
-
-    /// Returns true if wide color gamut is supported
-    pub fn supports_wide_gamut(&self) -> bool {
-        self.rec2020 || self.dci_p3
     }
 
     /// Log detected capabilities
@@ -242,62 +235,6 @@ fn parse_colorimetry(data: &[u8], caps: &mut HdrCapabilities) {
         "Colorimetry: Rec2020={}, DCI-P3={}",
         caps.rec2020, caps.dci_p3
     );
-}
-
-/// HDR output metadata for DRM (matches kernel struct hdr_output_metadata)
-#[repr(C)]
-#[derive(Debug, Clone, Default)]
-pub struct HdrOutputMetadata {
-    /// Metadata type (0 = HDMI_STATIC_METADATA_TYPE1)
-    pub metadata_type: u32,
-    /// HDMI metadata type 1
-    pub hdmi_type1: HdmiMetadataType1,
-}
-
-/// HDMI Static Metadata Type 1 (for HDR10)
-#[repr(C)]
-#[derive(Debug, Clone, Default)]
-pub struct HdmiMetadataType1 {
-    /// EOTF (0=SDR, 2=PQ, 3=HLG)
-    pub eotf: u8,
-    /// Static Metadata Descriptor ID
-    pub metadata_type: u8,
-    /// Display primaries (x0, y0, x1, y1, x2, y2) in 0.00002 units
-    pub display_primaries: [[u16; 2]; 3],
-    /// White point (x, y) in 0.00002 units
-    pub white_point: [u16; 2],
-    /// Max display mastering luminance (cd/m2)
-    pub max_display_mastering_luminance: u16,
-    /// Min display mastering luminance (0.0001 cd/m2)
-    pub min_display_mastering_luminance: u16,
-    /// Max content light level (nits)
-    pub max_cll: u16,
-    /// Max frame-average light level (nits)
-    pub max_fall: u16,
-}
-
-impl HdrOutputMetadata {
-    /// Create HDR10 metadata for typical content
-    pub fn hdr10_default() -> Self {
-        Self {
-            metadata_type: 0, // HDMI_STATIC_METADATA_TYPE1
-            hdmi_type1: HdmiMetadataType1 {
-                eotf: 2, // SMPTE ST 2084 (PQ)
-                metadata_type: 0,
-                // Rec. 2020 primaries (in 0.00002 units)
-                display_primaries: [
-                    [35400, 14600], // Red
-                    [8500, 39850],  // Green
-                    [6550, 2300],   // Blue
-                ],
-                white_point: [15635, 16450], // D65
-                max_display_mastering_luminance: 1000,
-                min_display_mastering_luminance: 1,
-                max_cll: 1000,
-                max_fall: 400,
-            },
-        }
-    }
 }
 
 #[cfg(test)]

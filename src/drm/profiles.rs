@@ -606,7 +606,7 @@ mod tests {
             connector_handle: original.handle,
             crtc_handle: std::num::NonZeroU32::new(3).unwrap().into(),
             mode: mode(1920, 1080),
-            width: 1920, height: 1080, rotation: 90, hdr: Default::default(),
+            width: 1920, height: 1080, rotation: 90,
         };
         let mut target = RestoreTarget::new(&config, false);
         for serial in [78, 77] {

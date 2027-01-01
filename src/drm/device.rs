@@ -4,12 +4,11 @@
 //! enumerates available connectors, CRTCs, and encoders
 //!
 
-#![allow(dead_code)]
 //! VT switching is handled via VT_SETMODE with VT_PROCESS mode.
 //! The kernel sends SIGUSR1/SIGUSR2 signals for VT switch requests.
 
 use anyhow::{anyhow, Context, Result};
-use drm::control::{connector, crtc, encoder, Device as ControlDevice, ResourceHandles};
+use drm::control::{connector, crtc, encoder, Device as ControlDevice};
 use drm::Device as BasicDevice;
 use log::{debug, info, warn};
 use nix::sys::signal::{SigSet, Signal};
@@ -144,19 +143,18 @@ fn take_pending_vt_event() -> Option<VtEvent> {
 /// DRM device wrapper
 pub struct Device {
     file: File,
-    resources: ResourceHandles,
     seat_managed: bool,
 }
 
 // Trait implementations required by drm crate
+impl BasicDevice for Device {}
+impl ControlDevice for Device {}
+
 impl AsFd for Device {
     fn as_fd(&self) -> BorrowedFd<'_> {
         self.file.as_fd()
     }
 }
-
-impl BasicDevice for Device {}
-impl ControlDevice for Device {}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum DisplayAvailability {
@@ -201,23 +199,15 @@ impl Device {
             .open(path)
             .with_context(|| format!("Cannot open DRM device {}", path.display()))?;
 
-        // Create temporary device wrapper to get resources
-        struct TempDevice<'a>(&'a File);
-        impl AsFd for TempDevice<'_> {
-            fn as_fd(&self) -> BorrowedFd<'_> {
-                self.0.as_fd()
-            }
-        }
-        impl BasicDevice for TempDevice<'_> {}
-        impl ControlDevice for TempDevice<'_> {}
-
-        let temp = TempDevice(&file);
-
         // The first opener can become master implicitly. The VT owner
         // relinquishes that grant if it must wait in the background.
+        Self::from_file(file, false)
+    }
 
-        // Get resources
-        let resources = temp
+    fn from_file(file: File, seat_managed: bool) -> Result<Self> {
+        let device = Self { file, seat_managed };
+        // Nodes without displays fail here.
+        let resources = device
             .resource_handles()
             .context("Failed to get DRM resources")?;
 
@@ -229,7 +219,7 @@ impl Device {
             resources.framebuffers().len()
         );
 
-        Ok(Self { file, resources, seat_managed: false })
+        Ok(device)
     }
 
     /// Create Device from a pre-opened file descriptor
@@ -246,41 +236,8 @@ impl Device {
         use std::os::fd::FromRawFd;
         let file = unsafe { File::from_raw_fd(dup_fd) };
 
-        // Create temporary device wrapper to get resources
-        struct TempDevice<'a>(&'a File);
-        impl AsFd for TempDevice<'_> {
-            fn as_fd(&self) -> BorrowedFd<'_> {
-                self.0.as_fd()
-            }
-        }
-        impl BasicDevice for TempDevice<'_> {}
-        impl ControlDevice for TempDevice<'_> {}
-
-        let temp = TempDevice(&file);
-
-        // Note: When using libseat, we don't need to call SET_MASTER
-        // libseat handles DRM master privileges automatically
-
-        // Get resources
-        let resources = temp
-            .resource_handles()
-            .context("Failed to get DRM resources")?;
-
-        info!(
-            "DRM resources: connectors={}, crtcs={}, encoders={}, framebuffers={}",
-            resources.connectors().len(),
-            resources.crtcs().len(),
-            resources.encoders().len(),
-            resources.framebuffers().len()
-        );
-
-        Ok(Self { file, resources, seat_managed: true })
-    }
-
-    /// Get resource handles
-    #[allow(dead_code)]
-    pub fn resources(&self) -> &ResourceHandles {
-        &self.resources
+        // libseat handles DRM master privileges.
+        Self::from_file(file, true)
     }
 
     /// Get connector info
@@ -336,56 +293,6 @@ impl Device {
 
     pub(super) fn is_driving_display(&self, connector: &connector::Info) -> bool {
         self.current_route(connector).is_some_and(|(_, mode)| mode.is_some())
-    }
-
-    /// Find connected connector
-    pub fn find_connected_connector(&self) -> Result<(connector::Handle, connector::Info)> {
-        for &handle in self.resource_handles()?.connectors() {
-            let Ok(info) = self.get_connector(handle) else { continue };
-            if self.desktop_connector(&info) {
-                debug!("Found connected connector: {:?}", handle);
-                return Ok((handle, info));
-            }
-        }
-        Err(anyhow!("No connected connector found"))
-    }
-
-    /// Find preferred connected connector based on priority
-    ///
-    /// When prefer_external is true, external connectors (HDMI, DP, DVI, VGA)
-    /// are prioritized over internal (eDP, LVDS).
-    ///
-    /// Priority order: HDMI > DisplayPort > DVI > VGA > eDP > LVDS > others
-    pub fn find_preferred_connector(
-        &self,
-        prefer_external: bool,
-        prefer_active: bool,
-    ) -> Result<(connector::Handle, connector::Info)> {
-        let mut connectors: Vec<(connector::Handle, connector::Info, i32)> = Vec::new();
-
-        for &handle in self.resource_handles()?.connectors() {
-            let Ok(info) = self.get_connector(handle) else { continue };
-            if !info.modes().is_empty() && self.desktop_connector(&info) {
-                let priority = if prefer_active && self.is_driving_display(&info) {
-                    -1
-                } else { connector_priority(info.interface(), prefer_external) };
-                connectors.push((handle, info, priority));
-            }
-        }
-
-        if connectors.is_empty() {
-            return Err(anyhow!("No connected connector found"));
-        }
-
-        // Sort by priority (lower is better)
-        connectors.sort_by_key(|(_, _, p)| *p);
-
-        let (handle, info, _) = connectors
-            .into_iter()
-            .find(|(_, info, _)| self.find_crtc_for_connector(info).is_ok())
-            .context("No connected monitor has an available CRTC")?;
-        info!("Selected connector: {:?} ({:?})", handle, info.interface());
-        Ok((handle, info))
     }
 
     /// Get all connected connectors with their info
@@ -450,6 +357,7 @@ impl Device {
 
     /// Probe permissions without changing the scanout or trying to take master.
     /// Empty atomic requests can return EINVAL. Only EACCES indicates denial.
+    #[cfg(all(target_os = "linux", feature = "seatd"))]
     pub fn master_denied(&self) -> bool {
         use drm::control::{atomic::AtomicModeReq, AtomicCommitFlags};
         self.atomic_commit(AtomicCommitFlags::TEST_ONLY, AtomicModeReq::new())
@@ -499,7 +407,6 @@ const VT_GETSTATE: libc::c_ulong = 0x5603;
 const VT_SETMODE: libc::c_ulong = 0x5602;
 const VT_RELDISP: libc::c_ulong = 0x5605;
 const VT_ACTIVATE: libc::c_ulong = 0x5606;
-const VT_WAITACTIVE: libc::c_ulong = 0x5607;
 
 fn query_active_vt(tty_fd: RawFd) -> std::io::Result<u16> {
     // struct vt_stat from linux/vt.h, filled by VT_GETSTATE.
@@ -791,11 +698,6 @@ impl VtSwitcher {
         self.target_vt
     }
 
-    /// Check if we're currently the active VT
-    pub fn is_active(&self) -> bool {
-        self.active
-    }
-
     /// Poll for VT switch events (non-blocking)
     ///
     /// Call this in the event loop to check for VT switch requests.
@@ -1045,6 +947,7 @@ pub fn stdin_vt() -> Option<u16> {
 }
 
 /// Reflect actual local input only on our own foreground controlling VT.
+#[cfg(all(target_os = "linux", feature = "seatd"))]
 pub fn record_console_input() -> std::io::Result<()> {
     use nix::sys::stat::fstat;
     let fd = libc::STDIN_FILENO;
@@ -1085,50 +988,6 @@ pub fn is_vt_active(target_vt: u16) -> bool {
     get_active_vt()
         .map(|active| active == target_vt)
         .unwrap_or(false)
-}
-
-/// Wait for specified VT to become active (blocking)
-///
-/// This blocks until the target VT becomes the active console.
-/// Returns Ok(()) when the VT becomes active, or Err if waiting fails.
-pub fn wait_for_vt(target_vt: u16) -> anyhow::Result<()> {
-    // Open /dev/tty0 for ioctl
-    let tty0 =
-        std::ffi::CString::new("/dev/tty0").map_err(|_| anyhow::anyhow!("Invalid tty path"))?;
-    let fd = unsafe { libc::open(tty0.as_ptr(), libc::O_RDONLY | libc::O_CLOEXEC) };
-    if fd < 0 {
-        return Err(anyhow::anyhow!(
-            "Cannot open /dev/tty0: {}",
-            std::io::Error::last_os_error()
-        ));
-    }
-
-    info!("Waiting for VT{} to become active...", target_vt);
-
-    loop {
-        let ret = unsafe { libc::ioctl(fd, VT_WAITACTIVE, target_vt as libc::c_int) };
-        if ret >= 0 {
-            break;
-        }
-        let err = std::io::Error::last_os_error();
-        if err.raw_os_error() == Some(libc::EINTR) {
-            // Interrupted by signal - check if we should exit
-            if shutdown_requested() {
-                info!("Shutdown signal received during VT_WAITACTIVE, exiting");
-                unsafe { libc::close(fd) };
-                return Err(anyhow::anyhow!(
-                    "VT_WAITACTIVE interrupted by shutdown signal"
-                ));
-            }
-            continue;
-        }
-        unsafe { libc::close(fd) };
-        return Err(anyhow::anyhow!("VT_WAITACTIVE failed: {}", err));
-    }
-
-    unsafe { libc::close(fd) };
-    info!("VT{} is now active", target_vt);
-    Ok(())
 }
 
 /// Get connector priority for display selection
@@ -1173,11 +1032,3 @@ pub fn is_external_connector(interface: connector::Interface) -> bool {
     )
 }
 
-/// Check if connector is internal (laptop built-in display)
-pub fn is_internal_connector(interface: connector::Interface) -> bool {
-    use connector::Interface;
-    matches!(
-        interface,
-        Interface::EmbeddedDisplayPort | Interface::LVDS | Interface::DSI
-    )
-}

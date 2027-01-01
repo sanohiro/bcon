@@ -218,6 +218,7 @@ impl SplitTree {
     }
 
     /// Collect all leaf PaneIds
+    #[cfg(test)]
     pub fn leaves(&self) -> Vec<PaneId> {
         let mut result = Vec::new();
         if let Some(root) = self.root {
@@ -226,6 +227,7 @@ impl SplitTree {
         result
     }
 
+    #[cfg(test)]
     fn collect_leaves(&self, node_id: NodeId, out: &mut Vec<PaneId>) {
         match self.get(node_id) {
             Some(Node::Leaf { pane_id }) => out.push(*pane_id),
@@ -322,10 +324,11 @@ impl SplitTree {
     }
 
     /// Count total leaves
-    #[allow(dead_code)]
+    #[cfg(test)]
     pub fn leaf_count(&self) -> usize {
         self.leaves().len()
     }
+
 }
 
 #[cfg(test)]

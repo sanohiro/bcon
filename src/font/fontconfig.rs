@@ -313,29 +313,6 @@ pub fn find_cjk_font_fc() -> Option<FontMatch> {
     None
 }
 
-/// Search and load emoji font using fontconfig
-#[allow(dead_code)]
-pub fn load_emoji_font_fc() -> Option<FontData> {
-    let finder = match FontFinder::new() {
-        Ok(f) => f,
-        Err(e) => {
-            warn!("fontconfig initialization failed: {:?}", e);
-            return None;
-        }
-    };
-
-    if let Some(font_match) = finder.find_emoji() {
-        info!(
-            "Emoji font (fontconfig): {} ({})",
-            font_match.family,
-            font_match.path.display()
-        );
-        return font_match.load().ok();
-    }
-
-    None
-}
-
 /// Union of character sets advertised by installed fonts. Build lazily on
 /// the first fallback and avoid a full match for each unsupported scalar.
 struct Coverage(std::ptr::NonNull<fontconfig_sys::FcCharSet>);
@@ -450,10 +427,3 @@ pub fn find_nerd_font_fc() -> Option<FontMatch> {
     None
 }
 
-/// Find Nerd Font path (for config generation)
-#[allow(dead_code)]
-pub fn find_nerd_font_path() -> Option<String> {
-    let finder = FontFinder::new().ok()?;
-    let font_match = finder.find_nerd_font()?;
-    Some(font_match.path.to_string_lossy().to_string())
-}

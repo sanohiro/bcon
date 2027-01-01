@@ -15,7 +15,6 @@ pub fn is_selector(ch: char) -> bool {
 
 /// Glyph ID based lookup key
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-#[allow(dead_code)]
 pub struct GlyphKey {
     pub font_idx: u8,
     pub glyph_id: u16,
@@ -44,7 +43,6 @@ const _: () = assert!(ATLAS_SIDE * 2 <= u16::MAX as u32);
 
 /// Glyph information
 #[derive(Debug, Clone, Copy, Default)]
-#[allow(dead_code)]
 pub struct GlyphInfo {
     pub(crate) nerd: NerdSymbol,
     pub(crate) curve_tone: bool,
@@ -434,7 +432,6 @@ struct Fallback {
 pub(crate) type FallbackKey = std::rc::Rc<super::fontconfig::FontMatch>;
 
 /// LCD subpixel rendering glyph atlas
-#[allow(dead_code)]
 pub struct LcdGlyphAtlas {
     full: bool,
     texture: glow::Texture,
@@ -466,7 +463,6 @@ pub struct LcdGlyphAtlas {
     pub cell_width: f32,
     pub cell_height: f32,
     pub ascent: f32,
-    solid_uv: (f32, f32),
 
     // FreeType font
     font_main: FtFont,
@@ -523,7 +519,6 @@ fn row_ascent(font: &FtFont, height: f32, ascent: f32, descender: f32) -> f32 {
     centered.min(height - (em / 4.0).ceil()).max(ascent)
 }
 
-#[allow(dead_code)]
 impl LcdGlyphAtlas {
     /// Compute the same cell geometry before EGL setup and when rendering.
     pub fn metrics(font: &FtFont, size: f32) -> (f32, f32, f32) {
@@ -559,7 +554,6 @@ impl LcdGlyphAtlas {
 
         let format = AtlasFormat::for_context(gl, lcd_mode);
         let mut atlas_data = format.empty(atlas_width);
-        let solid_uv = (0.5 / atlas_width as f32, 0.5 / atlas_height as f32);
 
         let mut glyphs = HashMap::default();
 
@@ -652,7 +646,6 @@ impl LcdGlyphAtlas {
             cell_width,
             cell_height,
             ascent,
-            solid_uv,
             font_main,
             styles: Default::default(),
             style_generation: next_style_generation(),
@@ -1127,10 +1120,6 @@ impl LcdGlyphAtlas {
         let channels = AtlasFormat::new(self.lcd_mode).channels;
         let start = (y * self.atlas_width as usize + x) * channels;
         self.atlas_data.get(start..start + channels).is_some_and(|texel| texel.iter().any(|&v| v >= 64))
-    }
-
-    pub fn solid_uv(&self) -> (f32, f32) {
-        self.solid_uv
     }
 
     pub fn get_glyph(&self, ch: char) -> Option<&GlyphInfo> {

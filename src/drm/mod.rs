@@ -16,13 +16,13 @@ pub mod video;
 #[allow(unused_imports)]
 pub use device::{
     get_active_vt, get_target_vt, is_vt_active, setup_panic_hook, setup_signal_handlers,
-    shutdown_requested, wait_for_vt, Device, VtEvent, VtSwitcher,
+    shutdown_requested, Device, VtEvent, VtSwitcher,
 };
 pub use cursor::HardwareCursor;
 pub use display::{set_crtc, DisplayConfig, DrmFramebuffer, SavedCrtc};
 // HDR types exported for public API (future use)
 #[allow(unused_imports)]
-pub use hdr::{HdrCapabilities, HdrOutputMetadata};
+pub use hdr::HdrCapabilities;
 #[cfg(target_os = "linux")]
 pub use hotplug::HotplugMonitor;
 // Hotplug types exported for public API

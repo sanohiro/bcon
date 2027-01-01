@@ -3,8 +3,6 @@
 //! Use libinput + xkbcommon to read keyboard/mouse events directly from /dev/input/eventN.
 //! Handle physical input on DRM console.
 
-#![allow(dead_code)]
-
 use anyhow::{anyhow, Result};
 use input::event::device::DeviceEvent;
 use input::event::keyboard::{KeyState, KeyboardEventTrait};
@@ -274,6 +272,7 @@ impl ModifierState {
         }
     }
 
+    #[cfg(test)]
     fn update_key(&mut self, keycode: xkb::Keycode, direction: xkb::KeyDirection) {
         self.state.update_key(keycode, direction);
     }
@@ -563,14 +562,6 @@ impl MouseButton {
     }
 }
 
-// evdev modifier keycodes
-const KEY_LEFTCTRL: u32 = 29;
-const KEY_RIGHTCTRL: u32 = 97;
-const KEY_LEFTSHIFT: u32 = 42;
-const KEY_RIGHTSHIFT: u32 = 54;
-const KEY_LEFTALT: u32 = 56;
-const KEY_RIGHTALT: u32 = 100;
-
 /// Name for log messages. `Device::name` panics unless it is UTF-8, and
 /// the kernel cuts long names at a byte limit, even inside a character.
 fn device_name(device: &LibinputDevice) -> String {
@@ -740,7 +731,6 @@ pub struct EvdevKeyboard {
     /// xkbcommon keymap and effective modifier state
     mods: ModifierState,
     /// libinput raw fd (for future poll/epoll integration)
-    #[allow(dead_code)]
     fd: i32,
     /// Mouse X coordinate (pixels)
     mouse_x: f64,
@@ -888,7 +878,6 @@ impl EvdevKeyboard {
     }
 
     /// Return libinput fd (for poll)
-    #[allow(dead_code)]
     pub fn fd(&self) -> i32 {
         self.fd
     }
@@ -963,48 +952,6 @@ impl EvdevKeyboard {
     #[inline]
     pub fn logical_mouse(&self) -> (f64, f64) {
         self.physical_to_logical(self.mouse_x, self.mouse_y)
-    }
-
-    /// Process events and return bytes to forward to PTY
-    #[allow(dead_code)]
-    pub fn process_events(&mut self) -> Vec<u8> {
-        let mut output = Vec::new();
-
-        if let Err(e) = self.input.dispatch() {
-            self.display_keys.reset();
-            warn!("libinput dispatch error: {}", e);
-            return output;
-        }
-
-        while let Some(event) = self.input.next() {
-            if let Event::Keyboard(kb_event) = event {
-                if let input::event::KeyboardEvent::Key(key_event) = kb_event {
-                    let evdev_code = key_event.key();
-                    // evdev keycode -> xkb keycode (evdev + 8)
-                    let xkb_keycode = xkb::Keycode::new(evdev_code.saturating_add(8));
-                    let key_state = key_event.key_state();
-
-                    // Get keysym and UTF-8 (before state update)
-                    let sym = self.mods.state.key_get_one_sym(xkb_keycode);
-                    let utf8 = super::layout::key_utf8(&self.mods.state, xkb_keycode);
-
-                    // Update xkb state
-                    let direction = match key_state {
-                        KeyState::Pressed => xkb::KeyDirection::Down,
-                        KeyState::Released => xkb::KeyDirection::Up,
-                    };
-                    self.mods.update_key(xkb_keycode, direction);
-
-                    // Process only key presses (releases only update state)
-                    if key_state == KeyState::Pressed {
-                        let bytes = keysym_to_bytes(sym, &utf8);
-                        output.extend_from_slice(&bytes);
-                    }
-                }
-            }
-        }
-
-        output
     }
 
     /// Return raw key events and mouse events
@@ -1402,12 +1349,6 @@ impl EvdevKeyboard {
         self.repeating.as_ref().map(|(at, _)| *at)
     }
 
-    /// Get current mouse position
-    #[allow(dead_code)]
-    pub fn mouse_position(&self) -> (f64, f64) {
-        self.logical_mouse()
-    }
-
     /// Suspend libinput (call when VT switches away)
     ///
     /// This releases input devices so other VTs can use them.
@@ -1703,19 +1644,6 @@ pub fn keysym_to_bytes(sym: xkb::Keysym, utf8: &str) -> Vec<u8> {
             }
         }
     }
-}
-
-/// Convert keysym only to PTY bytes (for IME ForwardKey)
-///
-/// Same mapping as `keysym_to_bytes()` but generates UTF-8 string
-/// from keysym value only without referencing xkb state.
-pub fn keysym_to_bytes_from_sym(keysym: u32) -> Vec<u8> {
-    let sym = xkb::Keysym::new(keysym);
-    // Get UTF-8 string using xkbcommon's keysym_to_utf8
-    let utf8 = xkb::keysym_to_utf8(sym);
-    let result = keysym_to_bytes(sym, &utf8);
-    // Filter NUL bytes (can occur with invalid keysyms)
-    result.into_iter().filter(|&b| b != 0).collect()
 }
 
 /// Key action (press, repeat, release)
@@ -2038,7 +1966,6 @@ fn encode_kitty_keyboard(
         }
     };
 
-
     if let Some(code) = kitty_keypad(raw) {
         // Disambiguation only covers keypad keys that produce no text.
         // Digits and operators stay text until every key is reported.
@@ -2245,6 +2172,17 @@ mod mouse_button_tests {
     #[test]
     fn linux_button_codes_map_to_distinct_xterm_buttons() {
         for (code, expected) in [
+#[cfg(test)]
+mod test_keys {
+    pub const KEY_LEFTCTRL: u32 = 29;
+    pub const KEY_RIGHTCTRL: u32 = 97;
+    pub const KEY_LEFTSHIFT: u32 = 42;
+    pub const KEY_LEFTALT: u32 = 56;
+    pub const KEY_RIGHTALT: u32 = 100;
+}
+#[cfg(test)]
+use test_keys::*;
+
             (0x110, Some(0)), (0x111, Some(2)), (0x112, Some(1)),
             (0x113, Some(128)), (0x114, Some(129)), (0x115, None),
         ] {

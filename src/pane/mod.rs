@@ -57,7 +57,6 @@ pub enum NavDirection {
 
 /// A single pane holding a terminal instance
 pub struct Pane {
-    #[allow(dead_code)]
     pub id: PaneId,
     pub terminal: Terminal,
     pub rect: PaneRect,

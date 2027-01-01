@@ -2,8 +2,6 @@
 //!
 //! High-quality text rendering with LCD subpixel rendering
 
-#![allow(dead_code)]
-
 mod hairline;
 mod instance;
 
@@ -84,39 +82,27 @@ impl SubpixelPhase {
 }
 
 /// LCD rendering mode
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-#[allow(dead_code)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum LcdMode {
     /// Normal grayscale (R8)
     Grayscale,
     /// Horizontal RGB subpixel (LCD_V)
+    #[default]
     LcdHorizontal,
     /// Vertical RGB subpixel
     LcdVertical,
 }
 
-impl Default for LcdMode {
-    fn default() -> Self {
-        Self::LcdHorizontal
-    }
-}
-
 /// LCD filter setting
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-#[allow(dead_code)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum LcdFilterMode {
     None,
     Default,
+    #[default]
     Light,
     Legacy,
     /// Custom weights (specified via lcd_weights)
     Custom,
-}
-
-impl Default for LcdFilterMode {
-    fn default() -> Self {
-        Self::Light
-    }
 }
 
 impl LcdFilterMode {
@@ -145,7 +131,6 @@ impl LcdFilterMode {
 
 /// Hinting mode
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
-#[allow(dead_code)]
 pub enum HintingMode {
     /// Normal hinting (sharp, slightly thicker)
     #[default]
@@ -175,10 +160,10 @@ impl HintingMode {
 }
 
 /// LCD subpixel order
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-#[allow(dead_code)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum LcdSubpixel {
     /// Horizontal RGB (common)
+    #[default]
     Rgb,
     /// Horizontal BGR
     Bgr,
@@ -188,12 +173,6 @@ pub enum LcdSubpixel {
     VBgr,
     /// Auto-detect (from DRM rotation)
     Auto,
-}
-
-impl Default for LcdSubpixel {
-    fn default() -> Self {
-        Self::Rgb
-    }
 }
 
 impl LcdSubpixel {
@@ -223,25 +202,9 @@ impl LcdSubpixel {
         matches!(self, Self::Bgr | Self::VBgr)
     }
 
-    /// Auto-detect from rotation angle
-    pub fn from_rotation(rotation: u32, base_bgr: bool) -> Self {
-        // rotation: 0, 90, 180, 270
-        match (rotation, base_bgr) {
-            (0, false) => Self::Rgb,
-            (0, true) => Self::Bgr,
-            (180, false) => Self::Bgr,
-            (180, true) => Self::Rgb,
-            (90, false) => Self::VRgb,
-            (90, true) => Self::VBgr,
-            (270, false) => Self::VBgr,
-            (270, true) => Self::VRgb,
-            _ => Self::Rgb,
-        }
-    }
 }
 
 /// FreeType rasterization result
-#[allow(dead_code)]
 pub struct FtGlyph {
     /// Use the grayscale contrast curve for narrow glyphs and refined CJK outlines.
     pub(crate) curve_tone: bool,
@@ -369,11 +332,10 @@ fn nerd_symbol(ch: char, name: &[u8]) -> NerdSymbol {
 }
 
 /// FreeType font
-#[allow(dead_code)]
 pub struct FtFont {
     /// Other threads open their own face from the same bytes
     pub(super) source: FontData,
-    library: Arc<Library>,
+    _library: Arc<Library>,
     face: freetype::Face<FontBytes>,
     nerd_family: bool,
     instance: Option<instance::Instance>,
@@ -391,7 +353,6 @@ pub enum FaceSource {
     File(super::fontconfig::FontMatch),
 }
 
-#[allow(dead_code)]
 impl FtFont {
     /// Load from font data
     pub fn load(
@@ -453,7 +414,7 @@ impl FtFont {
             source,
             instance: instance::Instance::read(&mut face, &library),
             hairline: Default::default(),
-            library: Arc::new(library),
+            _library: Arc::new(library),
             nerd_family: nerd_family(&family),
             face,
             size_px,
@@ -694,6 +655,7 @@ impl FtFont {
     }
 
     /// Rasterize directly from glyph ID
+    #[cfg(test)]
     pub fn rasterize_glyph_id(&self, glyph_id: u32) -> Option<FtGlyph> {
         self.rasterize_glyph_id_in(glyph_id, None)
     }
@@ -745,6 +707,7 @@ impl FtFont {
     }
 
     /// Rasterize with synthetic bold (FT_GlyphSlot_Embolden)
+    #[cfg(test)]
     pub fn rasterize_bold(&mut self, ch: char) -> Option<FtGlyph> {
         self.rasterize_styled(ch, true, false)
     }
@@ -755,6 +718,7 @@ impl FtFont {
     }
 
     /// Rasterize with synthetic italic
+    #[cfg(test)]
     pub fn rasterize_italic(&mut self, ch: char) -> Option<FtGlyph> {
         self.rasterize_styled(ch, false, true)
     }
@@ -768,11 +732,6 @@ impl FtFont {
         self.rasterize_styled_with_phase(ch, phase, false, true)
     }
 
-    /// Rasterize with synthetic bold + italic
-    pub fn rasterize_bold_italic(&mut self, ch: char) -> Option<FtGlyph> {
-        self.rasterize_styled(ch, true, true)
-    }
-
     /// Rasterize bold+italic with subpixel phase
     pub fn rasterize_bold_italic_with_phase(
         &mut self,
@@ -782,6 +741,7 @@ impl FtFont {
         self.rasterize_styled_with_phase(ch, phase, true, true)
     }
 
+    #[cfg(test)]
     pub fn rasterize_styled(&mut self, ch: char, bold: bool, italic: bool) -> Option<FtGlyph> {
         self.rasterize_styled_with_phase(ch, SubpixelPhase::Phase0, bold, italic)
     }
@@ -974,10 +934,6 @@ impl FtFont {
         self.size_px
     }
 
-    /// Get LCD mode
-    pub fn lcd_mode(&self) -> LcdMode {
-        self.lcd_mode
-    }
 }
 
 #[cfg(test)]

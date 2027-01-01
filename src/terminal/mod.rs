@@ -3,8 +3,6 @@
 //! Core module integrating PTY, VT parser, and character grid
 //! to form the terminal emulator.
 
-#![allow(dead_code)]
-
 mod clipboard;
 mod search_matches;
 mod file_job;
@@ -378,9 +376,11 @@ impl Selection {
     }
 
     /// Check if specified cell is within selection range
+    #[cfg(test)]
     pub fn contains(&self, row: usize, col: usize) -> bool {
         self.cols_for_row(row, usize::MAX).is_some_and(|(start, end)| (start..end).contains(&col))
     }
+
 }
 
 /// DCS sequence handler
@@ -407,17 +407,9 @@ pub enum AnimationState {
 pub struct ImageFrame {
     /// Frame number (1-based)
     pub number: u32,
-    /// Frame width (can be smaller than image)
-    pub width: u32,
-    /// Frame height
-    pub height: u32,
-    /// X offset within image
-    pub x: u32,
-    /// Y offset within image
-    pub y: u32,
     /// Gap to next frame (milliseconds)
     pub gap: u32,
-    /// Frame data (RGBA)
+    /// The whole image as RGBA
     pub data: Vec<u8>,
 }
 
@@ -859,6 +851,7 @@ impl ImageRegistry {
     /// Get mutable image by ID.
     /// After mutating the image (e.g. adding frames), call `enforce_limits()`
     /// to keep total_bytes accurate.
+    #[cfg(test)]
     pub fn get_mut(&mut self, id: u32) -> Option<&mut TerminalImage> {
         let image = self.images.get_mut(&id)?;
         image.revision = next_image_revision();
@@ -983,10 +976,6 @@ impl ImageRegistry {
         } else {
             let updated = ImageFrame {
                 number,
-                width: image.width,
-                height: image.height,
-                x: 0,
-                y: 0,
                 gap,
                 data: canvas,
             };
@@ -1314,24 +1303,20 @@ fn advance_vte(parser: &mut vte::Parser, performer: &mut Performer, byte: u8) {
 
 impl Terminal {
     /// Initialize terminal and spawn shell
+    #[cfg(test)]
     pub fn new(cols: usize, rows: usize) -> Result<Self> {
         Self::with_scrollback(cols, rows, 10000, "xterm-256color")
     }
 
     /// Initialize terminal with custom scrollback size and TERM setting
+    #[cfg(test)]
     pub fn with_scrollback(
         cols: usize,
         rows: usize,
         max_scrollback: usize,
         term_env: &str,
     ) -> Result<Self> {
-        Self::with_scrollback_env(cols, rows, max_scrollback, term_env, &[])
-    }
-
-    pub fn with_scrollback_env(
-        cols: usize, rows: usize, max_scrollback: usize, term_env: &str, extra_env: &[(&str, &str)],
-    ) -> Result<Self> {
-        Self::spawn((cols, rows), (0, 0), max_scrollback, term_env, extra_env, None)
+        Self::spawn((cols, rows), (0, 0), max_scrollback, term_env, &[], None)
     }
 
     /// Set the final geometry before exec. Shell startup can race the renderer.
@@ -1479,16 +1464,6 @@ impl Terminal {
         }
     }
 
-    /// Get the home directory of the logged-in user (child process owner)
-    pub fn user_home_dir(&self) -> Option<String> {
-        self.pty.child_home_dir()
-    }
-
-    /// Get the UID of the child process (for IME user detection)
-    pub fn child_uid(&self) -> Option<u32> {
-        self.pty.child_uid()
-    }
-
     /// Get the UID of the logged-in user (walks process tree past login)
     pub fn logged_in_uid(&self) -> Option<u32> {
         self.pty.logged_in_uid()
@@ -1517,22 +1492,11 @@ impl Terminal {
         self.pty.ime_foreground_allowed(owner)
     }
 
-    /// Get cell width
-    #[allow(dead_code)]
-    pub fn cell_width(&self) -> u32 {
-        self.cell_width
-    }
-
-    /// Get cell height
-    #[allow(dead_code)]
-    pub fn cell_height(&self) -> u32 {
-        self.cell_height
-    }
-
     // ========== Dirty tracking ==========
 
     /// Check if any row needs redraw
     #[inline]
+    #[cfg(test)]
     pub fn has_dirty_rows(&self) -> bool {
         self.grid.has_dirty_rows()
     }
@@ -3425,11 +3389,6 @@ impl Terminal {
         self.pty.write(data)
     }
 
-    /// Check if child process is alive
-    pub fn is_alive(&self) -> bool {
-        self.pty.is_alive()
-    }
-
     /// Send SIGHUP to the child process (for graceful shutdown)
     pub fn send_sighup(&self) {
         self.pty.send_sighup();
@@ -5207,7 +5166,6 @@ impl Terminal {
     // ========== Focus events ==========
 
     /// Send focus event (CSI I / CSI O)
-    #[allow(dead_code)]
     pub fn send_focus_event(&self, focused: bool) -> Result<()> {
         if self.grid.modes.send_focus_events {
             let seq = if focused { b"\x1b[I" } else { b"\x1b[O" };
@@ -5219,7 +5177,6 @@ impl Terminal {
     // ========== Synchronized Update ==========
 
     /// Check if Synchronized Update mode is enabled
-    #[allow(dead_code)]
     pub fn is_synchronized_update(&self) -> bool {
         self.grid.modes.synchronized_update
     }
@@ -5351,7 +5308,7 @@ mod animation_tests {
         let mut image = TerminalImage::new(1, 1, 1, vec![0; 4]);
         image.root_gap = gaps[0];
         for (i, &gap) in gaps[1..].iter().enumerate() {
-            image.frames.push(ImageFrame { number: i as u32 + 2, width: 1, height: 1, x: 0, y: 0, gap, data: vec![0; 4] });
+            image.frames.push(ImageFrame { number: i as u32 + 2, gap, data: vec![0; 4] });
         }
         image.loop_count = loops;
         image.animation_state = state;
@@ -5419,7 +5376,7 @@ mod animation_tests {
         let mut image = animated(&[10, 10], 0, AnimationState::Loading);
         assert_eq!(run(&mut image, 5), [1]);
         assert!(!image.is_animating());
-        image.frames.push(ImageFrame { number: 3, width: 1, height: 1, x: 0, y: 0, gap: 10, data: vec![0; 4] });
+        image.frames.push(ImageFrame { number: 3, gap: 10, data: vec![0; 4] });
         assert!(image.is_animating());
         assert_eq!(run(&mut image, 5), [2]);
     }
@@ -7436,7 +7393,7 @@ mod animation_tests {
     fn compose_blends_distinct_non_root_frames() {
         let mut image = TerminalImage::new(7, 1, 1, vec![0; 4]);
         for (number, data) in [(2, vec![255, 0, 0, 128]), (3, vec![0, 0, 255, 255])] {
-            image.frames.push(ImageFrame { number, data, width: 1, height: 1, gap: 40, x: 0, y: 0 });
+            image.frames.push(ImageFrame { number, data, gap: 40 });
         }
         compose_frames(&mut image, 2, 3, 0, 0, 0, 0, 1, 1, 0).unwrap();
         assert_eq!(image.frames[1].data, [128, 0, 127, 255]);
@@ -9676,7 +9633,6 @@ mod review_regression_tests {
         assert_eq!(p.uv(), (0.6, 0.0, 1.0, 1.0));
     }
 
-
     fn relative_pair() -> Terminal {
         term(20, 10, b"\x1b_Ga=T,i=1,p=1,C=1,f=24,s=1,v=1,q=2;/wAA\x1b\\\
                        \x1b_Ga=p,i=1,p=2,P=1,Q=1,H=2,q=2\x1b\\")
@@ -9946,7 +9902,6 @@ mod review_regression_tests {
         assert_eq!(tile(3, 3), None);
     }
 
-
     #[test]
     fn kitty_cursor_ends_beside_the_last_row_unless_it_wraps() {
         let mut t = term(10, 6, b"\x1b[5;3H");
@@ -10029,7 +9984,6 @@ mod review_regression_tests {
         assert_eq!(t.pty_response, b"\x1b[?3;1;0S");
     }
 
-
     #[test]
     fn eviction_prefers_images_without_placements() {
         let mut reg = ImageRegistry::new();
@@ -10043,7 +9997,6 @@ mod review_regression_tests {
         assert!(reg.contains(1));
         assert!(!reg.contains(2));
     }
-
 
     #[test]
     fn osc_replies_use_the_request_terminator() {
@@ -10830,7 +10783,6 @@ mod review_regression_tests {
         assert!(t.progress.visible().is_none());
     }
 
-
     #[test]
     fn kana_mark_widths() {
         // Halfwidth marks take a cell each. Combining marks share the kana's cells.
@@ -10897,7 +10849,6 @@ mod review_regression_tests {
         assert_eq!((w(&t, 2), t.grid.cell(0, 4).ch()), (2, 'y'));
     }
 
-
     #[test]
     fn csi_and_esc_gaps() {
         // CHT / CBT / HPA / HPR / VPR
@@ -10959,7 +10910,6 @@ mod review_regression_tests {
         assert_eq!(kb.kitty_flags, 299);
         assert_eq!(kb.kitty_stack.len(), 255);
     }
-
 
     #[test]
     fn decrqss_reports_the_current_sgr() {
@@ -11186,7 +11136,6 @@ mod review_regression_tests {
         let p = &t.grid.image_placements[0];
         assert_eq!((p.row, p.height_cells, p.clipped_bottom), (4, 2, 1));
     }
-
 
 }
 

@@ -231,7 +231,6 @@ use constants::{
 // ============================================================================
 
 /// sRGB to linear conversion (same calculation as shader)
-#[allow(dead_code)]
 fn srgb_to_linear(c: f32) -> f32 {
     if c <= 0.04045 {
         c / 12.92
@@ -250,7 +249,6 @@ fn srgb_level(c: f32) -> f32 {
 }
 
 /// Linear to sRGB conversion (same calculation as shader)
-#[allow(dead_code)]
 fn linear_to_srgb(c: f32) -> f32 {
     if c <= 0.0031308 {
         c * 12.92
@@ -1570,9 +1568,7 @@ fn apply_ime_events(term: &mut terminal::Terminal, state: &mut input::ime::PaneI
 /// neighbor, depend on the focused pane. Re-render every pane only then.
 fn redraw_for_focus_change(tab: &mut pane::tab::Tab) {
     if tab.panes.values().any(|pane| !pane.terminal.grid.image_placements.is_empty()) {
-        for pane in tab.panes.values_mut() {
-            pane.terminal.mark_all_dirty();
-        }
+        tab.mark_all_dirty();
     }
 }
 
@@ -3399,7 +3395,7 @@ Install seatd/logind or run as root (or set BCON_BACKEND=vt when root). Error: {
                 screenshot_request = None;
             }
             tab_mgr.resize_all_terminals_to_rects(cell_w, cell_h);
-            for pane in tab_mgr.active_tab_mut().panes.values_mut() { pane.terminal.mark_all_dirty(); }
+            tab_mgr.active_tab_mut().mark_all_dirty();
             needs_redraw = true;
             continue 'main_loop;
         }
@@ -3432,9 +3428,7 @@ Install seatd/logind or run as root (or set BCON_BACKEND=vt when root). Error: {
             glyph_atlas.invalidate();
             emoji_atlas.invalidate();
             if !egl_context.context_lost() { image_renderer.invalidate_all(gl); }
-            for pane in tab_mgr.active_tab_mut().panes.values_mut() {
-                pane.terminal.mark_all_dirty();
-            }
+            tab_mgr.active_tab_mut().mark_all_dirty();
             needs_redraw = true;
         }
         // Skip most processing if we don't have DRM master (VT switched away)
@@ -3942,7 +3936,7 @@ Install seatd/logind or run as root (or set BCON_BACKEND=vt when root). Error: {
                     tab_mgr.relayout_all(available_rect);
                     tab_mgr.resize_all_terminals_to_rects(cell_w, cell_h);
                     for tab in &mut tab_mgr.tabs {
-                        for pane in tab.panes.values_mut() { pane.terminal.mark_all_dirty(); }
+                        tab.mark_all_dirty();
                     }
                     // Activation kept or replaced the attachment. Reset all
                     // content history so its first use clears every pixel.
@@ -4771,9 +4765,7 @@ Install seatd/logind or run as root (or set BCON_BACKEND=vt when root). Error: {
                             new_term_setup(&cfg, &mut tab_mgr, new_term,
                                 direction, share, available_rect, cell_w, cell_h);
                         }
-                        for pane in tab_mgr.active_tab_mut().panes.values_mut() {
-                            pane.terminal.mark_all_dirty();
-                        }
+                        tab_mgr.active_tab_mut().mark_all_dirty();
                         needs_redraw = true;
                         continue 'main_loop;
                     }
@@ -4789,9 +4781,7 @@ Install seatd/logind or run as root (or set BCON_BACKEND=vt when root). Error: {
                             break 'main_loop;
                         }
                         tab_mgr.resize_terminals_to_rects(cell_w, cell_h);
-                        for pane in tab_mgr.active_tab_mut().panes.values_mut() {
-                            pane.terminal.mark_all_dirty();
-                        }
+                        tab_mgr.active_tab_mut().mark_all_dirty();
                         needs_redraw = true;
                         continue 'main_loop;
                     }
@@ -4819,9 +4809,7 @@ Install seatd/logind or run as root (or set BCON_BACKEND=vt when root). Error: {
                         pointer.cancel(term);
                         if tab_mgr.active_tab_mut().swap_active(direction, available_rect) {
                             tab_mgr.resize_terminals_to_rects(cell_w, cell_h);
-                            for pane in tab_mgr.active_tab_mut().panes.values_mut() {
-                                pane.terminal.mark_all_dirty();
-                            }
+                            tab_mgr.active_tab_mut().mark_all_dirty();
                             needs_redraw = true;
                         }
                         continue 'main_loop;
@@ -4876,9 +4864,7 @@ Install seatd/logind or run as root (or set BCON_BACKEND=vt when root). Error: {
                         };
                         if changed {
                             tab_mgr.resize_terminals_to_rects(cell_w, cell_h);
-                            for pane in tab_mgr.active_tab_mut().panes.values_mut() {
-                                pane.terminal.mark_all_dirty();
-                            }
+                            tab_mgr.active_tab_mut().mark_all_dirty();
                             needs_redraw = true;
                         }
                         continue 'main_loop;
@@ -4896,9 +4882,7 @@ Install seatd/logind or run as root (or set BCON_BACKEND=vt when root). Error: {
                         } else {
                             tab_mgr.resize_terminals_to_rects(cell_w, cell_h);
                         }
-                        for pane in tab_mgr.active_tab_mut().panes.values_mut() {
-                            pane.terminal.mark_all_dirty();
-                        }
+                        tab_mgr.active_tab_mut().mark_all_dirty();
                         needs_redraw = true;
                         continue 'main_loop;
                     }
@@ -4989,9 +4973,7 @@ Install seatd/logind or run as root (or set BCON_BACKEND=vt when root). Error: {
                             tab_mgr.resize_terminals_to_rects(cell_w, cell_h);
                         }
                         // Mark all panes dirty so FBO is fully re-rendered with new active tab
-                        for pane in tab_mgr.active_tab_mut().panes.values_mut() {
-                            pane.terminal.mark_all_dirty();
-                        }
+                        tab_mgr.active_tab_mut().mark_all_dirty();
                         needs_redraw = true;
                         continue 'main_loop;
                     }
@@ -5365,9 +5347,7 @@ Install seatd/logind or run as root (or set BCON_BACKEND=vt when root). Error: {
                             if drag.motion(*x as f32, *y as f32) { pointer.clicks = Default::default(); }
                             if tab_mgr.active_tab_mut().resize_divider(drag, available_rect, cell_w, cell_h) {
                                 tab_mgr.resize_terminals_to_rects(cell_w, cell_h);
-                                for pane in tab_mgr.active_tab_mut().panes.values_mut() {
-                                    pane.terminal.mark_all_dirty();
-                                }
+                                tab_mgr.active_tab_mut().mark_all_dirty();
                             }
                             needs_redraw = true;
                             continue 'main_loop;
@@ -6354,7 +6334,7 @@ Install seatd/logind or run as root (or set BCON_BACKEND=vt when root). Error: {
         pacing.started(Instant::now(), refresh_period(&display_config));
         let recycled_atlas = glyph_atlas.recycle_if_full() | emoji_atlas.recycle_if_full();
         if recycled_atlas {
-            for pane in tab_mgr.active_tab_mut().panes.values_mut() { pane.terminal.mark_all_dirty(); }
+            tab_mgr.active_tab_mut().mark_all_dirty();
         }
 
         // A cursor move normally only updates the overlay. If the cursor
@@ -9194,9 +9174,7 @@ Install seatd/logind or run as root (or set BCON_BACKEND=vt when root). Error: {
             })();
             if scanout.take_repaint() {
                 needs_redraw = true;
-                for pane in tab_mgr.active_tab_mut().panes.values_mut() {
-                    pane.terminal.mark_all_dirty();
-                }
+                tab_mgr.active_tab_mut().mark_all_dirty();
             } else if frame.is_ok() {
                 blit_history = next_history;
                 edit_history = edit.map(|(history, _)| history);
@@ -9249,7 +9227,7 @@ Install seatd/logind or run as root (or set BCON_BACKEND=vt when root). Error: {
                         let delay = drm::scanout::retry_delay(&e, failed_frames, display_config.mode.vrefresh());
                         present_retry = Some(now + delay);
                     }
-                    for pane in tab_mgr.active_tab_mut().panes.values_mut() { pane.terminal.mark_all_dirty(); }
+                    tab_mgr.active_tab_mut().mark_all_dirty();
                 }
             }
 

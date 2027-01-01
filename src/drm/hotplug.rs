@@ -3,8 +3,6 @@
 //! Monitors udev events for DRM connector changes (monitor plug/unplug).
 //! Integrates with bcon's event loop for real-time hotplug handling.
 
-#![allow(dead_code)]
-
 use anyhow::{Context, Result};
 use log::{debug, info, warn};
 use std::os::unix::io::{AsFd, AsRawFd, RawFd};
@@ -126,10 +124,6 @@ impl ConnectorSnapshot {
         super::device::is_external_connector(self.interface)
     }
 
-    /// Check if this is an internal connector (eDP, LVDS, DSI)
-    pub fn is_internal(&self) -> bool {
-        super::device::is_internal_connector(self.interface)
-    }
 }
 
 /// Take a snapshot of all connector states
@@ -274,20 +268,6 @@ impl ConnectorChanges {
         }
     }
 
-    /// Check if an external monitor was connected
-    pub fn external_connected(&self) -> bool {
-        self.connected.iter().any(|s| s.is_external())
-    }
-
-    /// Check if an external monitor was disconnected
-    pub fn external_disconnected(&self) -> bool {
-        self.disconnected.iter().any(|s| s.is_external())
-    }
-
-    /// Get the newly connected external connector (if any)
-    pub fn get_connected_external(&self) -> Option<&ConnectorSnapshot> {
-        self.connected.iter().find(|s| s.is_external())
-    }
 }
 
 #[cfg(test)]

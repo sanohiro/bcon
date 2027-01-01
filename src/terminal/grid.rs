@@ -139,7 +139,6 @@ const MAX_IMAGE_PLACEMENTS: usize = 4096;
 
 /// Image placement information
 #[derive(Debug, Clone, PartialEq, Eq)]
-#[allow(dead_code)]
 pub struct ImagePlacement {
     /// Image ID (corresponds to ImageRegistry ID)
     pub id: u32,
@@ -487,20 +486,6 @@ impl Color {
         }
     }
 
-    /// Convert to RGBA float array (for shaders)
-    pub fn to_rgba(&self, is_foreground: bool) -> [f32; 4] {
-        match self {
-            Color::Default => {
-                if is_foreground {
-                    [1.0, 1.0, 1.0, 1.0] // white
-                } else {
-                    [0.0, 0.0, 0.0, 0.0] // transparent (no background)
-                }
-            }
-            Color::Indexed(idx) => index_to_rgba(*idx),
-            Color::Rgb(r, g, b) => [*r as f32 / 255.0, *g as f32 / 255.0, *b as f32 / 255.0, 1.0],
-        }
-    }
 }
 
 /// Pre-computed 256-color palette as RGBA (compile-time generated)
@@ -564,12 +549,6 @@ const fn generate_palette() -> [[f32; 4]; 256] {
 
 static PALETTE_256: [[f32; 4]; 256] = generate_palette();
 
-/// Convert 256-color palette index to RGBA (O(1) table lookup)
-#[inline]
-fn index_to_rgba(idx: u8) -> [f32; 4] {
-    PALETTE_256[idx as usize]
-}
-
 /// Underline style (CSI 4:x m)
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Hash)]
 pub enum UnderlineStyle {
@@ -611,7 +590,6 @@ bitflags! {
 
 /// Data for one cell
 #[derive(Debug, Clone, PartialEq)]
-#[allow(dead_code)]
 pub struct Cell {
     /// Grapheme cluster (supports multiple codepoints for emoji ligatures, flags, etc.)
     /// Uses SmolStr for inline storage (no heap allocation for short strings up to 22 bytes)
@@ -2853,7 +2831,7 @@ impl Grid {
         Cell {
             grapheme: SPACE.clone(),
             fg: Color::Default,
-            bg: self.pen.bg.clone(),
+            bg: self.pen.bg,
             attrs: CellAttrs::default(),
             width: 1,
             hyperlink: None,
@@ -2904,42 +2882,12 @@ impl Grid {
         self.wrapped_lines[row]
     }
     #[inline]
-    pub fn auto_wrap(&self) -> bool {
-        self.modes.auto_wrap
-    }
-    #[inline]
     pub fn application_cursor_keys(&self) -> bool {
         self.modes.application_cursor_keys
     }
     #[inline]
-    pub fn bracketed_paste(&self) -> bool {
-        self.modes.bracketed_paste
-    }
-    #[inline]
-    pub fn mouse_mode(&self) -> MouseMode {
-        self.modes.mouse_mode
-    }
-    #[inline]
-    pub fn mouse_sgr(&self) -> bool {
-        self.modes.mouse_sgr
-    }
-    #[inline]
-    pub fn send_focus_events(&self) -> bool {
-        self.modes.send_focus_events
-    }
-    #[inline]
     pub fn synchronized_update(&self) -> bool {
         self.modes.synchronized_update
-    }
-
-    // CursorAppearance
-    #[inline]
-    pub fn cursor_style(&self) -> CursorStyle {
-        self.cursor.style
-    }
-    #[inline]
-    pub fn cursor_blink(&self) -> bool {
-        self.cursor.blink
     }
 
     // ShellState
@@ -3010,26 +2958,10 @@ impl Grid {
         }
     }
 
-    pub fn shell_prompt_row(&self) -> Option<usize> {
-        self.shell.prompt_row
-    }
-    #[inline]
-    pub fn shell_command_row(&self) -> Option<usize> {
-        self.shell.command_row
-    }
-    #[inline]
-    pub fn shell_last_exit_code(&self) -> Option<i32> {
-        self.shell.last_exit_code
-    }
-
     // KeyboardState
     #[inline]
     pub fn modify_other_keys(&self) -> u8 {
         self.keyboard.modify_other_keys
-    }
-    #[inline]
-    pub fn kitty_keyboard_flags(&self) -> u32 {
-        self.keyboard.kitty_flags
     }
 
     /// Call before turning on a mode that changes what keys or the mouse send
@@ -3116,17 +3048,11 @@ impl Grid {
     pub fn reverse_video(&self) -> bool {
         self.modes.reverse_video
     }
+
     #[inline]
+    #[cfg(test)]
     pub fn origin_mode(&self) -> bool {
         self.modes.origin_mode
-    }
-    #[inline]
-    pub fn insert_mode(&self) -> bool {
-        self.modes.insert_mode
-    }
-    #[inline]
-    pub fn mouse_sgr_pixels(&self) -> bool {
-        self.modes.mouse_sgr_pixels
     }
 
     /// Get reference to cell (bounds-checked to prevent panic)
@@ -3898,7 +3824,6 @@ impl Grid {
             ch
         };
 
-
         let fg = self.pen.fg;
         let bg = self.pen.bg;
         let mut attrs = self.pen.attrs;
@@ -4225,13 +4150,6 @@ impl Grid {
     fn clear_row_with_bg(&mut self, row: usize) {
         if row < self.rows {
             self.cells[row].reset(self.cols, self.pen.bg);
-        }
-    }
-
-    /// Clear row with default colors (for internal use)
-    fn clear_row(&mut self, row: usize) {
-        if row < self.rows {
-            self.cells[row].reset(self.cols, Color::Default);
         }
     }
 
@@ -4613,6 +4531,7 @@ impl Grid {
     }
 
     /// Get scrollback line (0 = oldest line)
+    #[cfg(test)]
     pub fn scrollback_row(&self, idx: usize) -> Option<&[Cell]> {
         self.scrollback.get(idx).map(|v| v.as_slice())
     }
@@ -5603,7 +5522,6 @@ impl Grid {
     }
 
     /// Get scroll region
-    #[allow(dead_code)]
     pub fn scroll_region(&self) -> (usize, usize) {
         (self.scroll_top, self.scroll_bottom)
     }
@@ -6221,19 +6139,6 @@ impl Grid {
                 .alternate_screen
                 .as_ref()
                 .is_some_and(|alt| alt.image_placements.iter().any(|p| p.id == id))
-    }
-
-    /// Delete image placements that scrolled out of screen
-    #[allow(dead_code)]
-    pub fn cleanup_image_placements(&mut self) {
-        // Delete placements that are completely outside the visible area
-        let screen_bottom_abs = self.scrollback_total + self.rows as u64;
-        self.image_placements.retain(|p| {
-            if p.screen_fixed || p.is_virtual {
-                return true;
-            }
-            p.row < screen_bottom_abs
-        });
     }
 
     /// Resize grid with reflow

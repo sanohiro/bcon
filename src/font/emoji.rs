@@ -530,20 +530,7 @@ const EMOJI_VARIATION_BASES: &[(u32, u32)] = &[
     (0x1F6F3, 0x1F6F3),
 ];
 
-/// Checks if character is ZWJ (Zero Width Joiner)
-#[allow(dead_code)]
-pub fn is_zwj(c: char) -> bool {
-    c == '\u{200D}'
-}
-
-/// Checks if character is Variation Selector-16 (emoji style selector)
-#[allow(dead_code)]
-pub fn is_emoji_variation_selector(c: char) -> bool {
-    c == '\u{FE0F}'
-}
-
 /// Checks if character is a Regional Indicator Symbol (for flags)
-#[allow(dead_code)]
 pub fn is_regional_indicator(c: char) -> bool {
     let cp = c as u32;
     (0x1F1E6..=0x1F1FF).contains(&cp)
@@ -1240,12 +1227,6 @@ impl EmojiLoader {
         None
     }
 
-    /// Number of loaded glyphs
-    #[allow(dead_code)]
-    pub fn glyph_count(&self) -> usize {
-        self.glyphs.len()
-    }
-
     /// Get glyph ID from codepoint
     pub fn codepoint_to_glyph_id(&self, codepoint: u32) -> Option<u16> {
         let cmap = rustybuzz::ttf_parser::cmap::Table::parse(self.data.get(self.cmap.clone())?)?;
@@ -1299,7 +1280,6 @@ fn read_u32(data: &[u8], offset: usize) -> u32 {
 
 /// Emoji atlas glyph information
 #[derive(Debug, Clone, Copy)]
-#[allow(dead_code)]
 pub struct EmojiGlyphInfo {
     /// Top-left U coordinate on texture (0.0-1.0)
     pub uv_x: f32,
@@ -1309,10 +1289,6 @@ pub struct EmojiGlyphInfo {
     pub uv_w: f32,
     /// Height on texture (0.0-1.0)
     pub uv_h: f32,
-    /// Glyph pixel width
-    pub width: u32,
-    /// Glyph pixel height
-    pub height: u32,
 }
 
 /// RGBA texture atlas for emoji
@@ -1691,7 +1667,7 @@ impl EmojiAtlas {
         let scaled = scale_pngs(&loader.data, pngs, cell_height);
         for (id, scaled) in keys.into_iter().zip(scaled) {
             if self.full { return; }
-            if let Some(scaled) = scaled { self.place((0, id), scaled, cell_height); }
+            if let Some(scaled) = scaled { self.place((0, id), scaled); }
         }
         for (text, id) in sequences {
             if self.glyphs.contains_key(&(0, id)) && self.sequences.len() < 4096 {
@@ -1707,10 +1683,10 @@ impl EmojiAtlas {
 
     fn store(&mut self, id: (usize, u16), glyph: EmojiGlyph, cell_height: u32) -> Option<EmojiGlyphInfo> {
         if cell_height.checked_mul(EMOJI_RENDER_SCALE)? > self.width.min(self.height) { return None; }
-        self.place(id, scale_emoji(glyph, cell_height, &mut Resizer::default())?, cell_height)
+        self.place(id, scale_emoji(glyph, cell_height, &mut Resizer::default())?)
     }
 
-    fn place(&mut self, id: (usize, u16), glyph: ScaledEmoji, cell_height: u32) -> Option<EmojiGlyphInfo> {
+    fn place(&mut self, id: (usize, u16), glyph: ScaledEmoji) -> Option<EmojiGlyphInfo> {
         if glyph.side > self.width.min(self.height) { return None; }
         // Keep a square slot for all renderers, with transparent padding
         // around non-square bitmap strikes. New atlas space is zero-filled.
@@ -1754,8 +1730,6 @@ impl EmojiAtlas {
             uv_y: y as f32 / self.height as f32,
             uv_w: w as f32 / self.width as f32,
             uv_h: h as f32 / self.height as f32,
-            width: cell_height,  // Logical size (rendering size)
-            height: cell_height, // Logical size (rendering size)
         };
 
         self.glyphs.insert(id, info);

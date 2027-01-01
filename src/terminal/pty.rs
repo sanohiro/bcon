@@ -3,8 +3,6 @@
 //! Creates a PTY pair and starts the login program or shell on its slave.
 //! Provides master side read/write and terminal size setting.
 
-#![allow(dead_code)]
-
 mod issue;
 pub use issue::read_issue;
 pub mod session;
@@ -350,18 +348,9 @@ impl Pty {
     ///
     /// Specify initial terminal size with `cols`, `rows`.
     /// `term_env` sets the TERM environment variable.
+    #[cfg(test)]
     pub fn spawn(cols: u16, rows: u16, term_env: &str) -> Result<Self> {
         Self::spawn_with_pixels(cols, rows, 0, 0, term_env, &[])
-    }
-
-    /// Create PTY and spawn shell with extra environment variables
-    pub fn spawn_with_env(
-        cols: u16,
-        rows: u16,
-        term_env: &str,
-        extra_env: &[(&str, &str)],
-    ) -> Result<Self> {
-        Self::spawn_with_pixels(cols, rows, 0, 0, term_env, extra_env)
     }
 
     /// Start a split for the authenticated account, using PAM login in service mode.
@@ -678,19 +667,9 @@ impl Pty {
         self.write(data).map(|_| ())
     }
 
-    /// Change terminal size (TIOCSWINSZ) - without pixel size
-    pub fn resize(&self, cols: u16, rows: u16) -> Result<()> {
-        self.set_size_with_pixels(cols, rows, 0, 0)
-    }
-
     /// Change terminal size (TIOCSWINSZ) - with pixel size
     pub fn resize_with_pixels(&self, cols: u16, rows: u16, xpixel: u16, ypixel: u16) -> Result<()> {
         self.set_size_with_pixels(cols, rows, xpixel, ypixel)
-    }
-
-    /// Change terminal size (TIOCSWINSZ)
-    pub fn set_size(&self, cols: u16, rows: u16) -> Result<()> {
-        self.set_size_with_pixels(cols, rows, 0, 0)
     }
 
     /// Change terminal size (TIOCSWINSZ) - with pixel size
@@ -796,11 +775,6 @@ impl Pty {
             .custom_flags(libc::O_PATH | libc::O_DIRECTORY | libc::O_CLOEXEC)
             .open(format!("/proc/{pid}/cwd")).ok()?;
         (dir.metadata().ok()?.nlink() > 0 && usable() && self.is_alive()).then_some(dir)
-    }
-
-    /// Get the UID of the child process
-    pub fn child_uid(&self) -> Option<u32> {
-        Self::uid_of_pid(self.child_pid.as_raw())
     }
 
     /// Get the UID of the logged-in user (walks process tree).
@@ -934,16 +908,6 @@ impl Pty {
         Self::process_uids(pid).map(|(real, _)| real)
     }
 
-    /// Get the home directory of the child process's owner
-    pub fn child_home_dir(&self) -> Option<String> {
-        let uid = self.logged_in_uid().or_else(|| self.child_uid())?;
-        User::from_uid(Uid::from_raw(uid))
-            .ok()??
-            .dir
-            .into_os_string()
-            .into_string()
-            .ok()
-    }
 }
 
 /// Shell for panes of a rootless bcon. Splits and tabs start the same one

@@ -4,7 +4,6 @@
 //! The display controller composites the cursor at scanout time,
 //! independent of the main framebuffer rendering pipeline.
 
-#![allow(dead_code)]
 
 use drm::control::crtc;
 use drm::Device as DrmDevice;
