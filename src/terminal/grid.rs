@@ -2035,6 +2035,16 @@ pub struct KeyboardState {
     reported_keys: std::collections::HashSet<u32>,
 }
 
+/// Input modes from before a program changed them
+#[derive(Debug)]
+pub(super) struct InputModes {
+    mouse: (MouseMode, [bool; 4]),
+    focus_events: bool,
+    modify_other_keys: u8,
+    kitty: (u32, Vec<u32>),
+    alternate_screen: bool,
+}
+
 impl KeyboardState {
     pub fn note_press(&mut self, code: u32) {
         if self.kitty_flags & 2 != 0 {
@@ -2221,6 +2231,10 @@ pub struct Grid {
     pub cursor: CursorAppearance,
     /// Shell integration
     pub shell: ShellState,
+    /// The program in front reads single keys and redraws its own input line
+    pub(super) line_editor: bool,
+    /// Modes before the first one turned on in this output batch
+    pub(super) modes_before: Option<InputModes>,
     /// Shortest command to report when it finishes
     pub report_commands: Option<std::time::Duration>,
     /// Keyboard protocol
@@ -2383,6 +2397,8 @@ impl Grid {
             sync_deadline: None,
             cursor: CursorAppearance::default(),
             shell: ShellState::default(),
+            line_editor: false,
+            modes_before: None,
             report_commands: None,
             keyboard: KeyboardState::default(),
             colors: DynamicColors::default(),
@@ -2999,6 +3015,43 @@ impl Grid {
     #[inline]
     pub fn kitty_keyboard_flags(&self) -> u32 {
         self.keyboard.kitty_flags
+    }
+
+    /// Call before turning on a mode that changes what keys or the mouse send
+    pub(super) fn note_input_mode(&mut self) {
+        if self.modes_before.is_some() { return; }
+        let m = &self.modes;
+        self.modes_before = Some(InputModes {
+            mouse: (m.mouse_mode, [m.mouse_sgr, m.mouse_sgr_pixels, m.mouse_urxvt, m.mouse_utf8]),
+            focus_events: m.send_focus_events,
+            modify_other_keys: self.keyboard.modify_other_keys,
+            kitty: (self.keyboard.kitty_flags, self.keyboard.kitty_stack.clone()),
+            alternate_screen: self.alternate_screen.is_some(),
+        });
+    }
+
+    /// Undo what a program left behind when it ended without cleaning up
+    pub(super) fn restore_input_modes(&mut self, before: InputModes) {
+        let m = &mut self.modes;
+        let cursor = m.cursor_visible;
+        (m.mouse_mode, [m.mouse_sgr, m.mouse_sgr_pixels, m.mouse_urxvt, m.mouse_utf8]) = before.mouse;
+        m.send_focus_events = before.focus_events;
+        m.cursor_visible = true;
+        self.last_motion_report.set(None);
+        self.pointers = Default::default();
+        self.keyboard.modify_other_keys = before.modify_other_keys;
+        // Each screen has its own flags. Only those of the old one are known.
+        match &mut self.alternate_screen {
+            Some(main) if !before.alternate_screen => {
+                main.keyboard = before.kitty;
+                self.keyboard.kitty_flags = 0;
+                self.keyboard.kitty_stack.clear();
+            }
+            None if before.alternate_screen => {}
+            _ => (self.keyboard.kitty_flags, self.keyboard.kitty_stack) = before.kitty,
+        }
+        self.keyboard.reported_keys.clear();
+        self.output_changed |= !cursor;
     }
 
     /// Reset enhanced input modes (Kitty keyboard, mouse capture, etc.)
@@ -4554,6 +4607,13 @@ impl Grid {
     /// Get scrollback line (0 = oldest line)
     pub fn scrollback_row(&self, idx: usize) -> Option<&[Cell]> {
         self.scrollback.get(idx).map(|v| v.as_slice())
+    }
+
+    /// Cells of any retained row, without filling the history cache
+    #[cfg(test)]
+    pub(super) fn row_cells(&self, row: usize) -> Vec<Cell> {
+        let len = self.scrollback.len();
+        if row < len { &self.scrollback[row] } else { &self.cells[row - len] }.expand_or_cells()
     }
 
     // ========== Control characters ==========
@@ -6290,6 +6350,22 @@ impl Grid {
         self.mark_all_dirty();
     }
 
+    /// First screen row of the input that a line editor redraws by itself.
+    /// It expects its rows where it left them: wrapping them again leaves
+    /// copies of the prompt behind or makes it erase the output above.
+    fn edited_row(&self) -> Option<usize> {
+        if !self.line_editor { return None; }
+        let mut row = self.cursor_row;
+        while row > 0 && self.wrapped_lines[row - 1] { row -= 1; }
+        // A marked prompt can span several lines.
+        if self.shell.click.is_some() {
+            if let Some((prompt, _)) = self.shell.pending_prompt {
+                row = row.min(prompt.saturating_sub(self.scrollback_total) as usize);
+            }
+        }
+        Some(row)
+    }
+
     /// Perform reflow resize: re-wrap all lines to new column width
     /// Returns whether the cursor was mapped through the reflow (the
     /// padding-only fast path leaves it in place).
@@ -6317,6 +6393,7 @@ impl Grid {
         // 1. Collect all logical lines (scrollback + screen)
         //    A logical line = sequence of physical rows joined by wrapped flags
         let history_len = self.scrollback.len();
+        let edited = self.edited_row().map_or(usize::MAX, |row| history_len + row);
         let oldest_line = self.scrollback_total.saturating_sub(history_len as u64);
 
         // Walk image anchors once in source order without changing draw order.
@@ -6378,7 +6455,7 @@ impl Grid {
         let mut reflowed_wrapped: Vec<bool> = Vec::new();
         let mut prompts = VecDeque::new();
 
-        for mut logical in self.logical_lines() {
+        for mut logical in self.logical_lines(edited) {
             let old_row = |i: usize| if i < history_len {
                 &self.scrollback[i]
             } else {
@@ -6415,7 +6492,13 @@ impl Grid {
             if anchor_end > logical.cells.len() {
                 logical.cells.resize_with(anchor_end, Cell::default);
             }
-            let (chunks, starts) = reflow_line(std::mem::take(&mut logical.cells), new_cols, anchor_end);
+            let cells = std::mem::take(&mut logical.cells);
+            let fixed = start >= edited;
+            let (chunks, starts) = if fixed {
+                (vec![fit_row(cells, new_cols)], vec![0])
+            } else {
+                reflow_line(cells, new_cols, anchor_end)
+            };
             let n_chunks = chunks.len();
 
             for &(row, i) in here {
@@ -6425,6 +6508,7 @@ impl Grid {
                 let dest = reflowed_rows.len() + chunk;
                 p.row = oldest_line + dest as u64;
                 p.col = index - starts[chunk];
+                if fixed { p.col = p.col.min(new_cols - 1); }
                 if let Some((w, h)) = self.image_cell_size.filter(|_| height_changed) {
                     let old_height = p.height_cells;
                     p.height_cells = p.cells(w, h).1;
@@ -6442,7 +6526,8 @@ impl Grid {
                     history[i] = Some((oldest_line + reflowed_rows.len() as u64, 0));
                 } else if let Some(index) = logical.cell_index(row, col) {
                     let chunk = starts.partition_point(|&s| s <= index).saturating_sub(1);
-                    let col = index - starts[chunk];
+                    let mut col = index - starts[chunk];
+                    if fixed { col = col.min(new_cols); }
                     if col <= new_cols {
                         history[i] = Some((oldest_line + (reflowed_rows.len() + chunk) as u64, col));
                     }
@@ -6582,14 +6667,16 @@ impl Grid {
     }
 
     /// Expand scrollback and screen one logical line at a time.
-    /// Consecutive rows with wrapped=true are merged into one logical line.
-    fn logical_lines(&self) -> impl Iterator<Item = LogicalLine> + '_ {
+    /// Consecutive rows with wrapped=true are merged into one logical line,
+    /// except from row `edited` on.
+    fn logical_lines(&self, edited: usize) -> impl Iterator<Item = LogicalLine> + '_ {
         let mut rows = self.scrollback.iter().zip(&self.scrollback_wrapped)
             .chain(self.cells.iter().zip(&self.wrapped_lines)).enumerate().peekable();
         std::iter::from_fn(move || {
             let start_row = rows.peek()?.0;
             let mut line = LogicalLine { cells: Vec::new(), start_row, row_offsets: Vec::new() };
-            for (_, (row, &wrapped)) in rows.by_ref() {
+            for (i, (row, &wrapped)) in rows.by_ref() {
+                let wrapped = wrapped && i + 1 < edited;
                 line.row_offsets.push(line.cells.len());
                 if let Some(cells) = row.cells.get() {
                     line.cells.extend_from_slice(cells);
@@ -6680,6 +6767,16 @@ fn reflow_line(cells: Vec<Cell>, new_cols: usize, anchor_end: usize) -> (Vec<Vec
     row.resize(new_cols, fill.unwrap_or_default());
     rows.push(row);
     (rows, starts)
+}
+
+/// Cut or extend one row without moving its text to another row.
+fn fit_row(mut cells: Vec<Cell>, cols: usize) -> Vec<Cell> {
+    let fill = trailing_fill(&cells).cloned().unwrap_or_default();
+    cells.resize(cols, fill);
+    if let Some(last) = cells.last_mut().filter(|c| c.width == 2) {
+        *last = Cell { bg: last.bg, ..Cell::default() };
+    }
+    cells
 }
 
 fn trailing_fill(cells: &[Cell]) -> Option<&Cell> {

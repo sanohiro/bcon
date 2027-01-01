@@ -501,6 +501,15 @@ impl Pty {
         pty
     }
 
+    /// Bash without the startup files of the user
+    #[cfg(test)]
+    pub(super) fn bash(cols: u16, rows: u16, args: &[&str]) -> Result<Self> {
+        let mut cmd = Command::new("bash");
+        cmd.args(["--norc", "--noprofile"]).args(args).env("PS1", "$ ");
+        unsafe { cmd.pre_exec(prepare_child_tty); }
+        Self::spawn_command(cmd, open_pty(&Winsize { ws_row: rows, ws_col: cols, ws_xpixel: 0, ws_ypixel: 0 })?, "xterm", &[])
+    }
+
     fn from_master(master: OwnedFd, child_pid: Pid) -> Self {
         Self {
             listener: None,
@@ -856,6 +865,14 @@ impl Pty {
     pub fn foreground_group(&self) -> Option<libc::pid_t> {
         let group = unsafe { libc::tcgetpgrp(self.master_fd()) };
         (group > 0).then_some(group)
+    }
+
+    /// Whether the leader of `group` has ended and another group is in front.
+    /// In a pipeline the leader can end long before the program on screen.
+    pub(super) fn group_ended(&self, group: libc::pid_t) -> bool {
+        // Without a signal, kill only checks that the process exists.
+        nix::sys::signal::kill(Pid::from_raw(group), None) == Err(nix::errno::Errno::ESRCH)
+            && self.foreground_group().is_some_and(|front| front != group)
     }
 
     fn settings(&self) -> Option<libc::termios> {

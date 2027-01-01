@@ -41,6 +41,19 @@ wait for its release.
   approach on January 1, 2027: select features strictly and enable them by
   default, as written in CLAUDE.md.
 
+## Robustness (done)
+
+On January 1, 2027 the user asked to try three ideas from other terminals. See
+the [results](research/robustness-2x.ja.md). No setting or key was added.
+
+- `Terminal::mode_owner` keeps the process group that turned on mouse, focus
+  or key reports and the modes before. Once its leader is gone and another
+  group is in front, the modes return. The alternate screen stays as it is.
+- `Grid::edited_row`: while the program in front reads single keys, the input
+  line (or the marked prompt) is cut or extended on resize, not wrapped again.
+- `src/terminal/random_tests.rs` runs random programs, resizes and user
+  actions. `BCON_RANDOM_SECS` and `BCON_RANDOM_SEED` extend it.
+
 ## Settings for 2.0 (done)
 
 The next release is planned as 2.0. On January 1, 2027 the user asked for a

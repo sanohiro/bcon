@@ -10,6 +10,8 @@ mod search_matches;
 mod file_job;
 #[cfg(test)]
 mod image_transfer_tests;
+#[cfg(test)]
+mod random_tests;
 use clipboard::Clipboard;
 pub mod grid;
 pub mod kitty;
@@ -1139,6 +1141,8 @@ pub struct Terminal {
     vt_parser: vte::Parser,
     /// PTY
     pty: Pty,
+    /// Process group that last turned on input modes, and the modes before
+    mode_owner: Option<(libc::pid_t, grid::InputModes)>,
     /// Read buffer
     read_buf: Vec<u8>,
     pending_output: std::ops::Range<usize>,
@@ -1369,6 +1373,7 @@ impl Terminal {
             grid,
             vt_parser: vte::Parser::new(),
             pty,
+            mode_owner: None,
             read_buf: vec![0u8; READ_BUF_SIZE],
             pending_output: 0..0,
             scroll_offset: 0,
@@ -1600,7 +1605,9 @@ impl Terminal {
             self.copy_mode.map(|cm| (top + cm.cursor_row, cm.cursor_col)),
         ];
         let searched = self.search.as_ref().is_some_and(|s| s.submitted);
+        self.grid.line_editor |= self.pty.reads_keys();
         self.grid.resize_tracking(new_cols, new_rows, &mut points);
+        self.grid.line_editor = false;
         self.placement_order.take();
         self.images.sync_placements(self.grid.placed_image_ids());
 
@@ -1734,7 +1741,13 @@ impl Terminal {
         let image_count = self.images.images.len();
         self.grid.edited_from = u64::MAX;
         self.grid.follow_output_pending = false;
+        // A program that was killed, or a lost SSH connection, leaves mouse
+        // and key reports on, which then end up as text at the prompt.
+        if let Some((_, before)) = self.mode_owner.take_if(|(group, _)| self.pty.group_ended(*group)) {
+            self.grid.restore_input_modes(before);
+        }
         let consumed = self.process_output_range(range);
+        self.note_mode_owner();
         self.pending_output.start = consumed;
         self.finish_reset();
         self.finish_output_batch(initial_cursor, previous_total, colors);
@@ -1749,6 +1762,14 @@ impl Terminal {
         }
         if self.grid.output_changed { self.grid.defer_sync_redraw(); }
         Ok(consumed - start)
+    }
+
+    fn note_mode_owner(&mut self) {
+        let Some(before) = self.grid.modes_before.take() else { return };
+        let Some(group) = self.pty.foreground_group() else { return };
+        if self.mode_owner.as_ref().is_none_or(|(owner, _)| *owner != group) {
+            self.mode_owner = Some((group, before));
+        }
     }
 
     fn finish_output_batch(
@@ -11906,6 +11927,90 @@ mod application_output_tests {
             feed(&mut t, b"\r\r\x1b[0m\x1b[Jhost$ ");
             assert_eq!(all(&t).1[..2], ["foo%", "host$"]);
         }
+    }
+
+    fn with_bash(cols: usize, rows: usize, args: &[&str]) -> Terminal {
+        let pty = Pty::bash(cols as u16, rows as u16, args).unwrap();
+        Terminal::from_grid(Grid::with_scrollback(cols, rows, 100), 0, 0, pty)
+    }
+
+    fn wait(t: &mut Terminal, what: &str, done: impl Fn(&Terminal) -> bool) {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while !done(t) {
+            assert!(std::time::Instant::now() < deadline, "no {what}: {:?}", all(t).1);
+            if t.process_pty_output(4096).unwrap() == 0 { std::thread::sleep(std::time::Duration::from_millis(2)); }
+        }
+    }
+
+    #[test]
+    fn requires_pty_modes_of_a_killed_program_end_with_it() {
+        const ON: &str = r"\e[?1003h\e[?1006h\e[>5u\e[>4;2m\e[?25l";
+        for (before, main) in [(r"\e[?1049h", false), ("", true)] {
+            let app = format!("printf '{before}{ON}'; read x; kill -9 $$");
+            let script = format!("set -m; printf '\\e[?1004h'; read x; bash -c \"{}\"; echo over; read x", app.replace('$', "\\$"));
+            let mut t = with_bash(60, 5, &["-c", &script]);
+            wait(&mut t, "focus reports", |t| t.grid.modes.send_focus_events);
+            t.write_to_pty(b"\r").unwrap();
+            wait(&mut t, "modes", |t| !t.grid.modes.cursor_visible);
+            assert_eq!((t.grid.modes.mouse_mode, t.grid.keyboard.kitty_flags), (grid::MouseMode::AnyEvent, 5));
+            t.write_to_pty(b"\r").unwrap();
+            wait(&mut t, "end", |t| all(t).1.iter().any(|row| row.contains("over")));
+            let (m, k) = (&t.grid.modes, &t.grid.keyboard);
+            assert_eq!((m.mouse_mode, m.mouse_sgr, m.cursor_visible), (grid::MouseMode::None, false, true));
+            assert_eq!((k.kitty_flags, k.kitty_stack.len(), k.modify_other_keys), (0, 0, 0));
+            assert!(m.send_focus_events, "the shell turned this on itself");
+            assert_eq!(t.grid.is_alternate_screen(), !main);
+        }
+    }
+
+    #[test]
+    fn requires_pty_resizing_a_shell_keeps_one_prompt_and_the_output_above() {
+        let mut t = with_bash(60, 8, &["-i"]);
+        wait(&mut t, "prompt", |t| all(t).1.iter().any(|row| row == "$"));
+        t.write_to_pty(b"echo one; echo two\recho 0123456789 abcdefghij ABCDEFGHIJ").unwrap();
+        wait(&mut t, "input", |t| all(t).1.iter().any(|row| row.ends_with("echo 0123456789 abcdefghij ABCDEFGHIJ")));
+        for cols in [30, 20, 30, 60, 25, 80] {
+            t.resize(cols, 8);
+            // Readline redraws after the signal. Wait until it is quiet again.
+            let mut last = std::time::Instant::now();
+            while last.elapsed() < std::time::Duration::from_millis(150) {
+                if t.process_pty_output(4096).unwrap() > 0 { last = std::time::Instant::now(); }
+                std::thread::sleep(std::time::Duration::from_millis(2));
+            }
+            let text = all(&t).1.concat();
+            assert_eq!(text.matches("echo 0123").count(), 1, "{cols}: {:?}", all(&t).1);
+            assert_eq!(text.matches("two").count(), 2, "{cols}: {:?}", all(&t).1);
+        }
+    }
+
+    #[test]
+    fn an_edited_line_keeps_its_rows_on_resize() {
+        // The program redraws relative to the row of its cursor.
+        let mut t = Terminal::for_test(20, 6);
+        feed(&mut t, "0123456789abcdefghijklm\r\n$ 日本語の長い文字列をここに".as_bytes());
+        t.grid.line_editor = true;
+        t.resize(11, 6);
+        let rows = all(&t).1;
+        assert_eq!(rows[..5], ["0123456789a", "bcdefghijkl", "m", "$ 日本語の", "をここに"]);
+        assert_eq!((t.grid.cursor_row, t.grid.cursor_col), (4, 8));
+        // A marked prompt keeps all of its lines.
+        let mut t = Terminal::for_test(20, 6);
+        feed(&mut t, b"out\r\n\x1b]133;A\x07directory/of/prompt\r\n$ \x1b]133;B\x07ls");
+        t.grid.line_editor = true;
+        t.resize(10, 6);
+        assert_eq!(all(&t).1[..3], ["out", "directory/", "$ ls"]);
+        // Output of a running command still wraps.
+        feed(&mut t, b"\r\n\x1b]133;C\x07abcdefghij");
+        t.grid.line_editor = true;
+        t.resize(5, 6);
+        assert!(all(&t).1.contains(&"abcde".to_string()));
+        // An image in the line stays inside the screen.
+        let mut t = Terminal::for_test(20, 6);
+        t.resize_with_cells(20, 6, 8, 16);
+        feed(&mut t, b"$ 0123456789abcd\x1b_Ga=T,i=1,f=24,s=1,v=1;AAAA\x1b\\\r");
+        t.grid.line_editor = true;
+        t.resize(10, 6);
+        assert_eq!(t.grid.image_placements.iter().map(|p| (p.row, p.col)).collect::<Vec<_>>(), [(0, 9)]);
     }
 
     #[test]

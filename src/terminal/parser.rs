@@ -566,6 +566,7 @@ impl<'a> Perform for Performer<'a> {
                     // Out-of-range values (including xterm's disabled sentinel)
                     // must not accidentally enable level two.
                     if level <= 2 {
+                        if level > 0 { self.grid.note_input_mode(); }
                         self.grid.keyboard.modify_other_keys = level as u8;
                     }
                 } else if param0 == 0 && params.len() == 1 {
@@ -577,6 +578,7 @@ impl<'a> Perform for Performer<'a> {
                 // Kitty keyboard: Push mode
                 // CSI > flags u
                 // Push current flags onto stack, then set new flags
+                self.grid.note_input_mode();
                 self.grid.keyboard.kitty_push(param0 as u32);
                 trace!(
                     "Kitty keyboard: push flags={} (stack depth={})",
@@ -615,6 +617,7 @@ impl<'a> Perform for Performer<'a> {
                 let mode = params.iter().nth(1)
                     .and_then(|p| p.first().copied())
                     .unwrap_or(1);
+                if flags != 0 && mode != 3 { self.grid.note_input_mode(); }
                 match mode {
                     1 => self.grid.keyboard.kitty_flags = flags,   // set
                     2 => self.grid.keyboard.kitty_flags |= flags,  // or
@@ -1069,6 +1072,7 @@ impl<'a> Performer<'a> {
     /// These control DEC private modes. DECSET enables, DECRST disables.
     /// Reference: <https://invisible-island.net/xterm/ctlseqs/ctlseqs.html#h3-Functions-using-CSI-_-which-begin-with-CSI>
     fn handle_decset(&mut self, mode: u16, enable: bool) {
+        if enable && matches!(mode, 9 | 1000 | 1002..=1006 | 1015 | 1016) { self.grid.note_input_mode(); }
         if matches!(mode, 47 | 1047 | 1049) {
             self.grid.output_changed |= self.grid.is_alternate_screen() != enable;
         }

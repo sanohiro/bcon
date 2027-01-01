@@ -61,6 +61,8 @@ Files from 1.x keep working. See [Upgrading from 1.x](docs/configuration.md#upgr
 
 ### Fixed
 
+- Changing the width of a pane while a shell waits for input no longer repeats the prompt or erases a line of the output above it.
+- Mouse and key reports end with the program that turned them on. If a program was killed or an SSH connection broke, moving the mouse no longer types characters at the prompt, and the cursor comes back.
 - Arrows and other ligatures that a font draws in pieces, such as `->` and `=>` in Fira Code, no longer show a gap between the cells.
 - Quadrants, shades and rounded Powerline separators keep their shape below a block cursor.
 - Leaving a console within a fraction of a second after returning to it no longer hands over the display too early, which could stop the program on the other console from starting.
