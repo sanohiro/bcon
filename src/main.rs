@@ -1567,6 +1567,13 @@ fn apply_ime_events(term: &mut terminal::Terminal, state: &mut input::ime::PaneI
     (redraw || previous_offset != term.scroll_offset, wrote)
 }
 
+/// Draw one line of plain text over the finished frame.
+fn push_label(renderer: &mut gpu::LcdTextRendererInstanced, glyphs: &mut font::LcdGlyphAtlas,
+              text: &str, x: f32, baseline: f32, color: [f32; 4], background: [f32; 3]) {
+    for ch in text.chars() { glyphs.ensure_glyph(ch); }
+    renderer.push_text_with_bg(text, x, baseline, color, background, glyphs);
+}
+
 /// Where the glyphs of a pane may leave ink: the screen, or the half of each
 /// gap between panes that belongs to this one.
 fn ink_area(pane: pane::PaneRect, split: bool, screen_w: u32, screen_h: u32) -> pane::PaneRect {
@@ -3785,10 +3792,10 @@ Install seatd/logind or run as root (or set BCON_BACKEND=vt when root). Error: {
                 let countdown = format!("Reverting in {seconds}s");
                 text_renderer.begin();
                 for (line, msg) in [label.as_str(), "F12  Keep", "Esc  Revert", &countdown].iter().enumerate() {
-                    for ch in msg.chars() { glyph_atlas.ensure_glyph(ch); }
                     let x = (w as f32 - msg.len() as f32 * cell_w).max(0.) / 2.;
                     let y = h as f32 / 2. + (line as f32 - 1.) * cell_h * 1.4;
-                    text_renderer.push_text_with_bg(msg, x, y, [1.;4], [0.;3], &glyph_atlas);
+                    push_label(&mut text_renderer, &mut glyph_atlas, msg,
+                        x, y, [1.;4], [0.;3]);
                 }
                 glyph_atlas.upload_if_dirty(gl);
                 text_renderer.flush(gl, &glyph_atlas, w, h);
@@ -7992,17 +7999,8 @@ Install seatd/logind or run as root (or set BCON_BACKEND=vt when root). Error: {
             let search_bar_bg = rgb(UI_HEADER_BG);
 
             let prompt = if search.naming { "Tab name: " } else { "/" };
-            for ch in prompt.chars() {
-                glyph_atlas.ensure_glyph(ch);
-            }
-            text_renderer.push_text_with_bg(
-                prompt,
-                padding,
-                bar_y + 4.0 + ascent,
-                [0.6, 0.6, 0.6, 1.0],
-                search_bar_bg,
-                &glyph_atlas,
-            );
+            push_label(&mut text_renderer, &mut glyph_atlas, prompt,
+                padding, bar_y + 4.0 + ascent, [0.6, 0.6, 0.6, 1.0], search_bar_bg);
 
             // Fit the tail of a long paste, leaving room for the caret,
             // composition and result count. Never split a grapheme cluster.
@@ -8049,19 +8047,10 @@ Install seatd/logind or run as root (or set BCON_BACKEND=vt when root). Error: {
 
             // Match count display
             if let Some(match_info) = count {
-                for ch in match_info.chars() {
-                    glyph_atlas.ensure_glyph(ch);
-                }
                 let info_cols = match_info.width();
                 let info_x = screen_w as f32 - padding - info_cols as f32 * cell_w;
-                text_renderer.push_text_with_bg(
-                    &match_info,
-                    info_x,
-                    bar_y + 4.0 + ascent,
-                    [0.7, 0.7, 0.7, 1.0],
-                    search_bar_bg,
-                    &glyph_atlas,
-                );
+                push_label(&mut text_renderer, &mut glyph_atlas, &match_info,
+                    info_x, bar_y + 4.0 + ascent, [0.7, 0.7, 0.7, 1.0], search_bar_bg);
             }
 
             glyph_atlas.upload_if_dirty(gl);
@@ -8232,17 +8221,8 @@ Install seatd/logind or run as root (or set BCON_BACKEND=vt when root). Error: {
 
                     // Label rendering
                     let label_x = win_x + padding;
-                    for ch in label.chars() {
-                        glyph_atlas.ensure_glyph(ch);
-                    }
-                    text_renderer.push_text_with_bg(
-                        label,
-                        label_x,
-                        baseline_y,
-                        label_color,
-                        item_bg,
-                        &glyph_atlas,
-                    );
+                    push_label(&mut text_renderer, &mut glyph_atlas, label,
+                        label_x, baseline_y, label_color, item_bg);
 
                     let mut x = label_x + max_label_w + label_text_gap;
                     for cluster in text.graphemes(true) {
@@ -8271,23 +8251,11 @@ Install seatd/logind or run as root (or set BCON_BACKEND=vt when root). Error: {
                         _ => "",
                     };
                     if !indicator.is_empty() {
-                        for ch in indicator.chars() {
-                            glyph_atlas.ensure_glyph(ch);
-                        }
                         // Right-align
-                        let ind_cols: usize = indicator
-                            .chars()
-                            .map(|ch| unicode_width::UnicodeWidthChar::width(ch).unwrap_or(0))
-                            .sum();
+                        let ind_cols = indicator.len();
                         let ind_x = win_x + win_w - padding - ind_cols as f32 * cell_w;
-                        text_renderer.push_text_with_bg(
-                            indicator,
-                            ind_x,
-                            baseline_y,
-                            [0.5, 0.55, 0.6, 1.0],
-                            win_bg, // Use window background for LCD compositing
-                            &glyph_atlas,
-                        );
+                        push_label(&mut text_renderer, &mut glyph_atlas, indicator,
+                            ind_x, baseline_y, [0.5, 0.55, 0.6, 1.0], win_bg);
                     }
                 }
 
@@ -8385,17 +8353,8 @@ Install seatd/logind or run as root (or set BCON_BACKEND=vt when root). Error: {
             emoji_renderer.begin();
             // Header: "Notifications"
             let header_text = "Notifications";
-            for ch in header_text.chars() {
-                glyph_atlas.ensure_glyph(ch);
-            }
-            text_renderer.push_text_with_bg(
-                header_text,
-                panel_x + padding,
-                (padding + ascent).round(),
-                [1.0, 1.0, 1.0, 1.0],
-                header_bg,
-                &glyph_atlas,
-            );
+            push_label(&mut text_renderer, &mut glyph_atlas, header_text,
+                panel_x + padding, (padding + ascent).round(), [1.0, 1.0, 1.0, 1.0], header_bg);
 
             // Count badge
             let notifs = tab_mgr.notification_rows(is_root);
@@ -8405,22 +8364,10 @@ Install seatd/logind or run as root (or set BCON_BACKEND=vt when root). Error: {
             notification_panel_scroll = selected.and_then(|key| panel_targets.iter().position(|k| *k == key))
                 .unwrap_or(0);
             let count_text = notifs.len().to_string();
-            for ch in count_text.chars() {
-                glyph_atlas.ensure_glyph(ch);
-            }
-            let count_cols: usize = count_text
-                .chars()
-                .map(|ch| unicode_width::UnicodeWidthChar::width(ch).unwrap_or(0))
-                .sum();
+            let count_cols = count_text.len();
             let count_x = panel_x + panel_w - padding - count_cols as f32 * cell_w;
-            text_renderer.push_text_with_bg(
-                &count_text,
-                count_x,
-                (padding + ascent).round(),
-                [0.6, 0.6, 0.65, 1.0],
-                header_bg,
-                &glyph_atlas,
-            );
+            push_label(&mut text_renderer, &mut glyph_atlas, &count_text,
+                count_x, (padding + ascent).round(), [0.6, 0.6, 0.65, 1.0], header_bg);
 
             // Notification list
             let item_h = panel_item;
@@ -8442,24 +8389,12 @@ Install seatd/logind or run as root (or set BCON_BACKEND=vt when root). Error: {
                 };
                 let marker = if drawn == 0 { ">" } else { " " };
                 let time_str = format!("{marker} P{} {age}", id.0);
-                for ch in time_str.chars() {
-                    glyph_atlas.ensure_glyph(ch);
-                }
                 let time_color = if drawn == 0 { [0.46, 0.78, 1.0, 1.0] } else { [0.65, 0.65, 0.7, 1.0] };
-                text_renderer.push_text_with_bg(
-                    &time_str,
-                    panel_x + padding,
-                    (item_y + ascent).round(),
-                    time_color,
-                    panel_bg,
-                    &glyph_atlas,
-                );
+                push_label(&mut text_renderer, &mut glyph_atlas, &time_str,
+                    panel_x + padding, (item_y + ascent).round(), time_color, panel_bg);
 
                 // Title (after timestamp)
-                let time_cols: usize = time_str
-                    .chars()
-                    .map(|ch| unicode_width::UnicodeWidthChar::width(ch).unwrap_or(0))
-                    .sum();
+                let time_cols = time_str.len();
                 let title_x = panel_x + padding + (time_cols as f32 + 1.0) * cell_w;
                 let max_title_cols = ((panel_w - padding * 2.0 - (time_cols as f32 + 1.0) * cell_w)
                     / cell_w) as usize;
@@ -8484,17 +8419,8 @@ Install seatd/logind or run as root (or set BCON_BACKEND=vt when root). Error: {
             }
 
             let footer_text = "Enter go  c clear  Esc";
-            for ch in footer_text.chars() {
-                glyph_atlas.ensure_glyph(ch);
-            }
-            text_renderer.push_text_with_bg(
-                footer_text,
-                panel_x + padding,
-                (panel_h - footer_h + padding * 0.5 + ascent).round(),
-                [0.5, 0.5, 0.55, 1.0],
-                header_bg,
-                &glyph_atlas,
-            );
+            push_label(&mut text_renderer, &mut glyph_atlas, footer_text,
+                panel_x + padding, (panel_h - footer_h + padding * 0.5 + ascent).round(), [0.5, 0.5, 0.55, 1.0], header_bg);
 
             glyph_atlas.upload_if_dirty(gl);
             text_renderer.flush(gl, &glyph_atlas, screen_w, screen_h);
@@ -8544,14 +8470,7 @@ Install seatd/logind or run as root (or set BCON_BACKEND=vt when root). Error: {
                     );
                 }
             }
-            // Use the same grapheme widths as the tab layout, including
-            // joined emoji and combining characters in application titles.
-            use unicode_normalization::UnicodeNormalization;
-            use unicode_segmentation::UnicodeSegmentation;
-            use unicode_width::UnicodeWidthStr;
             emoji_renderer.begin();
-            let ascent = glyph_atlas.ascent;
-            let text_baseline_y = tab_bar_y + 3.0 + ascent;
             for (display_title, is_active, x_start, _) in tab_bar_info {
                 let fg = if *is_active {
                     [1.0, 1.0, 1.0, 1.0]
@@ -8563,22 +8482,8 @@ Install seatd/logind or run as root (or set BCON_BACKEND=vt when root). Error: {
                 } else {
                     rgb(tab_bar_bg)
                 };
-                let mut x = x_start + cell_w;
-                if display_title.is_ascii() {
-                    for ch in display_title.chars() { glyph_atlas.ensure_glyph(ch); }
-                    text_renderer.push_text_with_bg(display_title, x, text_baseline_y.round(), fg, char_bg, &glyph_atlas);
-                    continue;
-                }
-                for cluster in display_title.graphemes(true) {
-                    let span = cluster.width() as f32 * cell_w;
-                    if !push_ui_emoji(&mut emoji_renderer, &mut emoji_atlas, cluster, x, tab_bar_y + 3., span) {
-                        for ch in cluster.nfc().filter(|&ch| !font::lcd_atlas::is_selector(ch)) {
-                            glyph_atlas.ensure_glyph(ch);
-                            text_renderer.push_char_with_bg(ch, x, text_baseline_y.round(), fg, char_bg, 0., &glyph_atlas);
-                        }
-                    }
-                    x += span;
-                }
+                push_ui_text(&mut text_renderer, &mut glyph_atlas, &mut emoji_renderer, &mut emoji_atlas,
+                    display_title, x_start + cell_w, tab_bar_y + 3.0, fg, char_bg);
             }
             glyph_atlas.upload_if_dirty(gl);
             text_renderer.flush(gl, &glyph_atlas, screen_w, screen_h);
@@ -8946,19 +8851,10 @@ Install seatd/logind or run as root (or set BCON_BACKEND=vt when root). Error: {
                     _ => PROGRESS_DEFAULT,
                 };
                 let pct_text = if state == 3 { "...".to_owned() } else { format!("{percent}%") };
-                for ch in pct_text.chars() {
-                    glyph_atlas.ensure_glyph(ch);
-                }
                 let label_x = toast_x + 8.0;
                 let label_baseline = (toast_y + (progress_bar_h - cell_h) / 2.0 + ascent).round();
-                text_renderer.push_text_with_bg(
-                    &pct_text,
-                    label_x,
-                    label_baseline,
-                    [0.8, 0.8, 0.85, 1.0],
-                    progress_bg,
-                    &glyph_atlas,
-                );
+                push_label(&mut text_renderer, &mut glyph_atlas, &pct_text,
+                    label_x, label_baseline, [0.8, 0.8, 0.85, 1.0], progress_bg);
                 let label_w = cell_w * 5.0;
                 let bar_x = toast_x + 8.0 + label_w;
                 let bar_w = toast_w - 16.0 - label_w;
@@ -9030,9 +8926,9 @@ Install seatd/logind or run as root (or set BCON_BACKEND=vt when root). Error: {
                 // The letters still to type cover the start of the target.
                 let rest = &label[hints.typed()..];
                 let (x, y) = cell(row, start.min(term.grid.cols().saturating_sub(rest.len())));
-                for ch in rest.chars() { glyph_atlas.ensure_glyph(ch); }
                 text_renderer.push_rect(x, y, rest.len() as f32 * cell_w, cell_h, mark, &glyph_atlas);
-                text_renderer.push_text_with_bg(rest, x, y + ascent, ink, [mark[0], mark[1], mark[2]], &glyph_atlas);
+                push_label(&mut text_renderer, &mut glyph_atlas, rest,
+                    x, y + ascent, ink, [mark[0], mark[1], mark[2]]);
             }
             glyph_atlas.upload_if_dirty(gl);
             text_renderer.flush(gl, &glyph_atlas, screen_w, screen_h);
