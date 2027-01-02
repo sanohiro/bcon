@@ -138,7 +138,6 @@ fn wait_unless_live(fds: &mut [libc::pollfd], deadline: Instant, live_pty: impl 
             return;
         }
         // The owners of all descriptors live on this thread throughout the wait.
-        #[cfg(target_os = "linux")]
         let ready = unsafe {
             let timeout = libc::timespec {
                 tv_sec: remaining.as_secs() as _,
@@ -146,8 +145,6 @@ fn wait_unless_live(fds: &mut [libc::pollfd], deadline: Instant, live_pty: impl 
             };
             libc::ppoll(fds.as_mut_ptr(), fds.len() as _, &timeout, std::ptr::null())
         };
-        #[cfg(not(target_os = "linux"))]
-        let ready = unsafe { libc::poll(fds.as_mut_ptr(), fds.len() as _, remaining.as_micros().div_ceil(1000) as i32) };
         if ready <= 0
             || fds.iter().any(|p| {
                 if p.revents & libc::POLLRDHUP != 0 { return true; }

@@ -11,8 +11,6 @@ use crate::utils::trusted_text;
 use anyhow::{anyhow, ensure, Context, Result};
 use log::info;
 use nix::fcntl::OFlag;
-#[cfg(not(target_os = "linux"))]
-use nix::fcntl::{fcntl, FcntlArg, FdFlag};
 use nix::pty::{OpenptyResult, Winsize};
 use nix::sys::wait::{waitpid, WaitPidFlag};
 use nix::unistd::{Pid, Uid, User};
@@ -24,7 +22,6 @@ use std::os::unix::process::CommandExt;
 use std::process::Command;
 
 /// Open both ends close-on-exec at creation, including during concurrent IME startup.
-#[cfg(target_os = "linux")]
 fn open_pty(size: &Winsize) -> Result<OpenptyResult> {
     use nix::pty::{grantpt, posix_openpt, unlockpt};
     use std::os::fd::{FromRawFd, IntoRawFd};
@@ -62,20 +59,6 @@ fn open_pty(size: &Winsize) -> Result<OpenptyResult> {
     })
 }
 
-#[cfg(not(target_os = "linux"))]
-fn open_pty(size: &Winsize) -> Result<OpenptyResult> {
-    let pty = nix::pty::openpty(Some(size), None)?;
-    for fd in [&pty.master, &pty.slave] {
-        fcntl(fd.as_raw_fd(), FcntlArg::F_SETFD(FdFlag::FD_CLOEXEC))?;
-    }
-    let flags = OFlag::from_bits_truncate(fcntl(pty.master.as_raw_fd(), FcntlArg::F_GETFL)?);
-    fcntl(
-        pty.master.as_raw_fd(),
-        FcntlArg::F_SETFL(flags | OFlag::O_NONBLOCK),
-    )?;
-    Ok(pty)
-}
-
 // Called in the child after its slave PTY becomes stdin and before exec.
 fn prepare_child_tty() -> io::Result<()> {
     unsafe {
@@ -98,7 +81,6 @@ fn prepare_child_tty() -> io::Result<()> {
         if libc::sigprocmask(libc::SIG_SETMASK, &action.sa_mask, std::ptr::null_mut()) < 0 {
             return Err(io::Error::last_os_error());
         }
-        #[cfg(target_os = "linux")]
         {
             let mut settings = std::mem::zeroed();
             if libc::tcgetattr(libc::STDIN_FILENO, &mut settings) < 0 {
@@ -648,24 +630,19 @@ impl Pty {
     /// ahead, such as blank lines under `tail -f`, do not count. Programs
     /// that queue keys themselves look idle here.
     pub fn input_unread(&self) -> usize {
+        use std::os::fd::FromRawFd;
         if self.settings().is_none_or(|s| s.c_lflag & libc::ICANON != 0) { return 0; }
         let waiting = self.pending_input.borrow().len();
-        #[cfg(target_os = "linux")]
-        {
-            use std::os::fd::FromRawFd;
-            // Close the peer right away. Holding it open would hide the exit
-            // of the last program on this terminal.
-            let flags = libc::O_RDWR | libc::O_NOCTTY | libc::O_CLOEXEC;
-            // SAFETY: the kernel returns a new descriptor that we own.
-            let peer = unsafe {
-                let fd = libc::ioctl(self.master_fd(), libc::TIOCGPTPEER, flags);
-                if fd < 0 { return waiting; }
-                OwnedFd::from_raw_fd(fd)
-            };
-            waiting + unread_bytes(peer.as_raw_fd())
-        }
-        #[cfg(not(target_os = "linux"))]
-        waiting
+        // Close the peer right away. Holding it open would hide the exit
+        // of the last program on this terminal.
+        let flags = libc::O_RDWR | libc::O_NOCTTY | libc::O_CLOEXEC;
+        // SAFETY: the kernel returns a new descriptor that we own.
+        let peer = unsafe {
+            let fd = libc::ioctl(self.master_fd(), libc::TIOCGPTPEER, flags);
+            if fd < 0 { return waiting; }
+            OwnedFd::from_raw_fd(fd)
+        };
+        waiting + unread_bytes(peer.as_raw_fd())
     }
 
     pub fn write_all(&self, data: &[u8]) -> Result<()> {
@@ -673,12 +650,7 @@ impl Pty {
     }
 
     /// Change terminal size (TIOCSWINSZ) - with pixel size
-    pub fn resize_with_pixels(&self, cols: u16, rows: u16, xpixel: u16, ypixel: u16) -> Result<()> {
-        self.set_size_with_pixels(cols, rows, xpixel, ypixel)
-    }
-
-    /// Change terminal size (TIOCSWINSZ) - with pixel size
-    pub fn set_size_with_pixels(
+    pub fn resize_with_pixels(
         &self,
         cols: u16,
         rows: u16,
@@ -717,7 +689,6 @@ impl Pty {
         // Job-control shells put foreground commands in a separate group.
         // Signal it while its controlling terminal still identifies the job.
         if let Some(group) = self.foreground_group().filter(|&g| g > 1 && g != self.child_pid.as_raw()) {
-            #[cfg(target_os = "linux")]
             if let Some(tx) = reaper() {
                 // login may have started a new session for the user's shell.
                 // SAFETY: query the controlling session on our live PTY master.
@@ -961,7 +932,6 @@ fn child_state(pid: Pid) -> ChildState {
     }
 }
 
-#[cfg(target_os = "linux")]
 fn for_group_member(group: i32, mut visit: impl FnMut(i32) -> bool) -> bool {
     // Read fresh membership for each check. Avoid allocating an OsString
     // for every PID on the system on the keyboard input path.
@@ -978,21 +948,8 @@ fn for_group_member(group: i32, mut visit: impl FnMut(i32) -> bool) -> bool {
     true
 }
 
-#[cfg(not(target_os = "linux"))]
-fn for_group_member(group: i32, mut visit: impl FnMut(i32) -> bool) -> bool {
-    let Ok(entries) = std::fs::read_dir("/proc") else { return false };
-    for entry in entries {
-        let Ok(entry) = entry else { return false };
-        let Ok(pid) = entry.file_name().to_string_lossy().parse::<i32>() else { continue };
-        // SAFETY: getpgid takes a numeric PID and returns no pointers.
-        if unsafe { libc::getpgid(pid) } == group && !visit(pid) { return false; }
-    }
-    true
-}
-
 // A shell may exit before its foreground pipeline does. Never signal a
 // recycled process group after the grace period. Pin each original member.
-#[cfg(target_os = "linux")]
 struct ForegroundJob {
     fd: OwnedFd,
     pid: i32,
@@ -1000,7 +957,6 @@ struct ForegroundJob {
     session: i32,
 }
 
-#[cfg(target_os = "linux")]
 impl ForegroundJob {
     fn open(pid: i32, group: i32, session: i32) -> Option<Self> {
         use std::os::fd::FromRawFd;
@@ -1029,7 +985,6 @@ impl ForegroundJob {
 }
 
 enum Reap {
-    #[cfg(target_os = "linux")]
     Foreground(ForegroundJob),
     Child(Pid),
     Finish(std::sync::mpsc::Sender<()>),
@@ -1067,13 +1022,10 @@ fn reaper() -> &'static Option<std::sync::mpsc::Sender<Reap>> {
             .name("bcon-reap".into())
             .spawn(move || {
                 let mut children: Vec<(Pid, Option<Instant>)> = Vec::new();
-                #[cfg(target_os = "linux")]
                 let mut jobs: Vec<(ForegroundJob, Instant)> = Vec::new();
                 let mut finishing = Vec::new();
                 loop {
-                    let idle = children.is_empty();
-                    #[cfg(target_os = "linux")]
-                    let idle = idle && jobs.is_empty();
+                    let idle = children.is_empty() && jobs.is_empty();
                     let msg = if idle {
                         rx.recv().ok()
                     } else {
@@ -1088,7 +1040,6 @@ fn reaper() -> &'static Option<std::sync::mpsc::Sender<Reap>> {
                         Some(Reap::Child(pid)) => {
                             children.push((pid, Some(Instant::now() + grace)))
                         }
-                        #[cfg(target_os = "linux")]
                         Some(Reap::Foreground(job)) => {
                             jobs.push((job, Instant::now() + grace));
                         }
@@ -1096,7 +1047,6 @@ fn reaper() -> &'static Option<std::sync::mpsc::Sender<Reap>> {
                             finishing.push(done);
                             let end = Instant::now() + EXIT_GRACE;
                             for (_, deadline) in &mut children { *deadline = deadline.map(|at| at.min(end)); }
-                            #[cfg(target_os = "linux")]
                             for (_, deadline) in &mut jobs { *deadline = (*deadline).min(end); }
                         }
                         None if idle => break,
@@ -1119,22 +1069,18 @@ fn reaper() -> &'static Option<std::sync::mpsc::Sender<Reap>> {
                         }
                         true
                     });
-                    #[cfg(target_os = "linux")]
-                    {
-                        jobs.retain(|(job, deadline)| {
-                            if Instant::now() >= *deadline {
-                                job.expire();
-                                return false;
-                            }
-                            let mut fd = libc::pollfd {
-                                fd: job.fd.as_raw_fd(), events: libc::POLLIN, revents: 0,
-                            };
-                            // SAFETY: a single live pidfd becomes readable on exit.
-                            unsafe { libc::poll(&mut fd, 1, 0) <= 0 }
-                        });
-                        if !jobs.is_empty() { continue; }
-                    }
-                    if children.is_empty() {
+                    jobs.retain(|(job, deadline)| {
+                        if Instant::now() >= *deadline {
+                            job.expire();
+                            return false;
+                        }
+                        let mut fd = libc::pollfd {
+                            fd: job.fd.as_raw_fd(), events: libc::POLLIN, revents: 0,
+                        };
+                        // SAFETY: a single live pidfd becomes readable on exit.
+                        unsafe { libc::poll(&mut fd, 1, 0) <= 0 }
+                    });
+                    if children.is_empty() && jobs.is_empty() {
                         for done in finishing.drain(..) {
                             let _ = done.send(());
                         }
@@ -1281,7 +1227,6 @@ mod tests {
     }
 
     #[test]
-    #[cfg(target_os = "linux")]
     fn reaper_keeps_foreground_identity_after_shell_exit() -> Result<()> {
         let mut child = Command::new("sleep").arg("5").process_group(0).spawn()?;
         let pid = child.id() as i32;
@@ -1696,7 +1641,6 @@ mod tests {
         }
         assert!(writer.status().unwrap().success());
 
-        #[cfg(target_os = "linux")]
         if Uid::effective().is_root() {
             let mut pty = pty;
             pty.write_all(b"sh -c 'trap \"\" HUP; echo READY-$$; exec sleep 15'\n").unwrap();
