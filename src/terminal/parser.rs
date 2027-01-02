@@ -1255,15 +1255,16 @@ impl<'a> Performer<'a> {
         if self.grid.modes.linefeed_newline { self.grid.carriage_return(); }
     }
 
-    /// Apply a complete SGR made only of short numbers and semicolons.
-    /// Return its length, or 0 to leave the sequence to the VT parser.
-    pub(super) fn short_sgr(&mut self, bytes: &[u8]) -> usize {
+    /// Apply a complete SGR, cursor movement or erasure made only of short
+    /// numbers and semicolons. Return its length, or 0 to leave the sequence
+    /// to the VT parser.
+    pub(super) fn short_csi(&mut self, bytes: &[u8]) -> usize {
         let [0x1b, b'[', rest @ ..] = bytes else { return 0 };
         let mut params = [0u16; 16];
         let (mut index, mut digits) = (0, 0);
         for (i, &byte) in rest.iter().enumerate() {
             match byte {
-                b'0'..=b'9' if digits < 3 => {
+                b'0'..=b'9' if digits < 4 => {
                     params[index] = params[index] * 10 + u16::from(byte - b'0');
                     digits += 1;
                 }
@@ -1275,6 +1276,7 @@ impl<'a> Performer<'a> {
                     self.apply_sgr(params[..=index].chunks(1));
                     return i + 3;
                 }
+                _ if self.grid.simple_csi(byte, &params[..=index]) => return i + 3,
                 _ => return 0,
             }
         }

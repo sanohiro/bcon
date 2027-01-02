@@ -1900,14 +1900,11 @@ impl Terminal {
                             2
                         }
                         0x1b => match performer.grid.simple_sgr(bytes) {
-                            0 => match performer.grid.simple_csi(bytes) {
-                                0 => match performer.short_sgr(bytes) {
-                                    0 if bytes.starts_with(b"\x1b(B") => {
-                                        performer.grid.set_charset_g0(grid::Charset::Ascii);
-                                        3
-                                    }
-                                    len => len,
-                                },
+                            0 => match performer.short_csi(bytes) {
+                                0 if bytes.starts_with(b"\x1b(B") => {
+                                    performer.grid.set_charset_g0(grid::Charset::Ascii);
+                                    3
+                                }
                                 len => len,
                             },
                             len => len,
@@ -5908,6 +5905,42 @@ mod animation_tests {
                 report += &format!("  {} {:?}", if drawn { "drawn" } else { "unread" }, times[200]);
             }
             eprintln!("{report}  ({} bytes)", frames[0].len());
+        }
+    }
+
+    /// Parser speed for the colors and cursor jumps of common programs. Like
+    /// the renderer, read all cells after every 64 KiB.
+    #[test]
+    #[ignore = "local parser measurement, run with --release --ignored --nocapture"]
+    fn bench_styled_output() {
+        let mut seed = 2u32;
+        let mut rand = |n: u32| { seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223); (seed >> 8) % n };
+        let mut text = |line: &dyn Fn(usize, &mut dyn FnMut(u32) -> u32, &str) -> String| (0..6000).map(|i| {
+            let word: String = (0..2 + rand(8)).map(|_| char::from(b'a' + rand(26) as u8)).collect();
+            line(i, &mut rand, &word)
+        }).collect::<String>();
+        let cases = [
+            ("normal colors", text(&|i, _, w| format!("\x1b[32m{i:4}\x1b[m \x1b[35mlet\x1b[m \x1b[34m{w}\x1b[m = \x1b[33m{w}\x1b[m(\x1b[32m\"{w}\"\x1b[m);\r\n"))),
+            ("bright colors", text(&|i, _, w| format!("\x1b[90m{i:4}\x1b[0m \x1b[95mlet\x1b[0m \x1b[94m{w}\x1b[0m = \x1b[93m{w}\x1b[0m(\x1b[92m\"{w}\"\x1b[0m);\r\n"))),
+            ("bold and dim", text(&|i, _, w| format!("\x1b[2m{i:4}\x1b[22m \x1b[1mlet\x1b[22m \x1b[1;36m{w}\x1b[0m = \x1b[7m{w}\x1b[27m(\x1b[3m\"{w}\"\x1b[23m);\r\n"))),
+            ("256 colors", text(&|i, r, w| format!("\x1b[38;5;{}m{i:4}\x1b[39m \x1b[38;5;{}mlet {w}\x1b[39m = \x1b[38;5;{}m{w}\x1b[39m;\r\n", r(256), r(256), r(256)))),
+            ("jumps", text(&|_, r, w| format!("\x1b[{};{}H\x1b[{}m{w}\x1b[m", r(54) + 1, r(180) + 1, [1, 7, 31, 44][r(4) as usize]))),
+            ("jumps, erase", text(&|_, r, w| format!("\x1b[{};{}H\x1b[{}m{w}\x1b[m\x1b[K", r(54) + 1, r(180) + 1, [1, 7, 31, 44][r(4) as usize]))),
+            ("editor page", text(&|i, _, w| format!("\x1b[{};1H\x1b[33m{:4} \x1b[m  \x1b[1;34mlet\x1b[m {w} = \x1b[32m\"{w}\"\x1b[m;\x1b[90m // {w}\x1b[m\x1b[K", i % 54 + 1, i % 400))),
+        ];
+        let only = std::env::var("BCON_BENCH_ONLY").ok();
+        for (name, text) in cases.into_iter().filter(|case| only.as_deref().is_none_or(|only| only == case.0)) {
+            let mut t = Terminal::test_with_scrollback(192, 54, 1000);
+            let mut best = f64::MAX;
+            for _ in 0..40 {
+                let start = std::time::Instant::now();
+                for chunk in text.as_bytes().chunks(65536) {
+                    for part in chunk.chunks(4096) { feed_output(&mut t, part); }
+                    for row in 0..54 { std::hint::black_box(t.grid.display_row(row, 0).unwrap().cells()); }
+                }
+                best = best.min(start.elapsed().as_secs_f64());
+            }
+            eprintln!("{name:15} {:7.1} MB/s", text.len() as f64 / best / 1e6);
         }
     }
 

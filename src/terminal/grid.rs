@@ -777,6 +777,9 @@ impl<'a> DisplayRow<'a> {
 struct Row {
     prompt: bool,
     bookmark: bool,
+    /// Cells at the end of an edited row that are known to be erased, so that
+    /// clearing to the end of a line only touches what was written.
+    blank_tail: u16,
     ascii: Vec<u8>,
     // Ordered non-overlapping exceptions on a compact line. Destructive
     // edits materialize the line first, including both halves of wide cells.
@@ -1173,6 +1176,35 @@ impl Row {
     #[inline]
     fn edited_cells(&self) -> Option<&Vec<Cell>> {
         self.cells.get().filter(|_| self.ascii.is_empty())
+    }
+
+    /// First column of the erased cells at the end, as far as known.
+    fn blank_from(&self) -> usize {
+        if self.ascii.is_empty() { return self.cells.get().map_or(0, Vec::len) - usize::from(self.blank_tail); }
+        let written = self.ascii.iter().rposition(|&byte| byte != b' ').map_or(0, |last| last + 1);
+        written.max(self.rich_end())
+    }
+
+    /// Cells to overwrite. Other mutable access forgets the erased end.
+    fn edit(&mut self, range: std::ops::Range<usize>) -> &mut [Cell] {
+        let blank = self.blank_from().max(range.end);
+        let _ = &mut **self;
+        self.keep_blank(blank);
+        &mut self.cells.get_mut().unwrap()[range]
+    }
+
+    /// The cells from `col` on are still erased after an edit.
+    fn keep_blank(&mut self, col: usize) {
+        self.blank_tail = self.cells.get().map_or(0, |cells| cells.len() - col) as u16;
+    }
+
+    /// Erase an edited row from `col` on.
+    fn erase_from(&mut self, col: usize, bg: Color) {
+        let blank = if bg == Color::Default { self.blank_from() } else { usize::MAX };
+        let cells = &mut **self;
+        let (len, end) = (cells.len(), blank.min(cells.len()));
+        if col < end { erase_cells(&mut cells[col..end], bg); }
+        if bg == Color::Default { self.blank_tail = (len - col.min(end)) as u16; }
     }
 
     /// Hash of everything the renderer draws from this row. The same text
@@ -1797,6 +1829,7 @@ impl std::ops::Deref for Row {
 
 impl std::ops::DerefMut for Row {
     fn deref_mut(&mut self) -> &mut Self::Target {
+        self.blank_tail = 0;
         if self.cells.get().is_none() {
             self.cells = self.expand().into();
         }
@@ -3444,40 +3477,25 @@ impl Grid {
         4 + len + end
     }
 
-    /// Cursor movement and erasure with at most two short parameters. Leave
-    /// private, incomplete and unusual sequences to the VT parser.
-    pub(super) fn simple_csi(&mut self, bytes: &[u8]) -> usize {
-        let [0x1b, b'[', rest @ ..] = bytes else { return 0 };
-        let mut params = [0usize; 2];
-        let (mut index, mut digits) = (0, 0);
-        for (i, &byte) in rest.iter().take(10).enumerate() {
-            match byte {
-                b'0'..=b'9' if digits < 4 => {
-                    params[index] = params[index] * 10 + usize::from(byte - b'0');
-                    digits += 1;
-                }
-                b';' if index == 0 => (index, digits) = (1, 0),
-                _ => {
-                    // Zero and an omitted count both mean one.
-                    let [first, second] = params.map(|n| n.max(1));
-                    match byte {
-                        b'H' => self.move_cursor_to(first, second),
-                        _ if index != 0 => return 0,
-                        b'A' => self.move_cursor_up(first),
-                        b'B' => self.move_cursor_down(first),
-                        b'C' => self.move_cursor_forward(first),
-                        b'D' => self.move_cursor_backward(first),
-                        b'G' => self.move_cursor_to_col(first),
-                        b'd' => self.move_cursor_to(first, self.cursor_col + 1),
-                        b'K' => self.erase_in_line(params[0] as u16),
-                        b'X' => self.erase_chars(first),
-                        _ => return 0,
-                    }
-                    return i + 3;
-                }
-            }
+    /// Cursor movement and erasure with at most two numbers. Return false to
+    /// leave anything else to the VT parser.
+    pub(super) fn simple_csi(&mut self, action: u8, params: &[u16]) -> bool {
+        // Zero and an omitted count both mean one.
+        let count = |i: usize| params.get(i).map_or(1, |&n| usize::from(n).max(1));
+        let first = count(0);
+        match (action, params.len()) {
+            (b'H', 1 | 2) => self.move_cursor_to(first, count(1)),
+            (b'A', 1) => self.move_cursor_up(first),
+            (b'B', 1) => self.move_cursor_down(first),
+            (b'C', 1) => self.move_cursor_forward(first),
+            (b'D', 1) => self.move_cursor_backward(first),
+            (b'G', 1) => self.move_cursor_to_col(first),
+            (b'd', 1) => self.move_cursor_to(first, self.cursor_col + 1),
+            (b'K', 1) => self.erase_in_line(params[0]),
+            (b'X', 1) => self.erase_chars(first),
+            _ => return false,
         }
-        0
+        true
     }
 
     /// Once a wide run starts, keep the same compact row borrowed across
@@ -3551,9 +3569,11 @@ impl Grid {
     /// split a wide cell to put_char.
     fn overwrite_cells(&mut self, bytes: &[u8]) -> usize {
         let (mut used, mut col) = (0, self.cursor_col);
+        let blank = self.cells[self.cursor_row].blank_from();
+        let cells = &mut *self.cells[self.cursor_row];
         while let Some((cp, len)) = decode_bmp(&bytes[used..]) {
             let Some((ch, width)) = text_width(cp) else { break };
-            let Some(target) = self.cells[self.cursor_row].get_mut(col..col + width) else { break };
+            let Some(target) = cells.get_mut(col..col + width) else { break };
             if !matches!((width, target[0].width), (1, 1) | (2, 2)) && target.iter().any(|c| c.width != 1) { break; }
             let head = Cell {
                 grapheme: char_to_smolstr(ch),
@@ -3573,6 +3593,7 @@ impl Grid {
             used += len;
             col += width;
         }
+        self.cells[self.cursor_row].keep_blank(blank.max(col));
         if used != 0 {
             self.cursor_col = col;
             self.mark_edited(self.cursor_row);
@@ -3609,8 +3630,9 @@ impl Grid {
             }
             target.close_fill(start + written, fill);
         } else {
-            for (cell, &byte) in target[start..end].iter_mut().zip(bytes) {
-                if !matches!(byte, b' '..=b'~') || cell.width != 1 { break; }
+            let run = printable_prefix(&bytes[..end - start]);
+            for (cell, &byte) in target.edit(start..start + run).iter_mut().zip(bytes) {
+                if cell.width != 1 { break; }
                 *cell = Cell {
                     grapheme: ascii_text(byte),
                     fg: self.pen.fg,
@@ -3958,6 +3980,12 @@ impl Grid {
 
     // ========== Erase ==========
 
+    #[cfg(test)]
+    pub fn erased_ends_are_blank(&self) -> bool {
+        self.cells.iter().all(|row| row.edited_cells().is_none_or(|cells|
+            cells[row.blank_from()..].iter().all(|cell| cell.is_blank(Color::Default))))
+    }
+
     fn already_blank(&self, row: usize, start: usize, end: usize) -> bool {
         let line = &self.cells[row];
         if line.prompt || line.bookmark || self.wrapped_lines[row] || !self.image_placements.is_empty() {
@@ -3965,7 +3993,8 @@ impl Grid {
         }
         let bg = self.pen.bg;
         if let Some(cells) = line.edited_cells() {
-            return cells[start..end].iter().all(|cell| cell.is_blank(bg));
+            let end = if bg == Color::Default { end.min(line.blank_from()) } else { end };
+            return start >= end || cells[start..end].iter().all(|cell| cell.is_blank(bg));
         }
         let same = line.rich_end() <= start && bg == Color::Default
             || line.links.is_none() && matches!(line.spans.last(), Some(Span::Styled { start: first, end: last, pen })
@@ -4128,7 +4157,7 @@ impl Grid {
                         *self.cell_mut(row, self.cursor_col - 1) = blank.clone();
                     }
                 }
-                erase_cells(&mut self.cells[row][start..], self.pen.bg);
+                self.cells[row].erase_from(start, self.pen.bg);
                 // The line no longer runs on into the next one (xterm).
                 self.wrapped_lines[row] = false;
                 self.remove_images_at_cell(row, self.cursor_col, self.cols.saturating_sub(self.cursor_col));

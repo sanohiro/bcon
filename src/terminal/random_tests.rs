@@ -121,6 +121,7 @@ fn check(t: &Terminal) -> Result<(), String> {
     let ok = |cond: bool, what: &str| if cond { Ok(()) } else { Err(what.to_string()) };
     ok(g.cursor_row < rows && g.cursor_col <= cols, "cursor outside the screen")?;
     ok(t.scroll_offset <= g.scrollback_len(), "view outside the history")?;
+    ok(g.erased_ends_are_blank(), "text in the erased end of a row")?;
     // The history is wrapped again only after leaving the alternate screen.
     let first = if g.is_alternate_screen() { g.scrollback_len() } else { 0 };
     for row in first..g.scrollback_len() + rows {
