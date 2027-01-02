@@ -576,6 +576,10 @@ the first mixed edit separately to capture lazy face lookup and loading.
 
 Use `tests/automation/qemu/test rows --prompts-4k work/before work/after`
 for just the two prompt cases at 3840×2160, 40 keys each at 85 ms intervals.
+The first case also prints the first total latency and the first and slowest
+times from handling a key to writing to the PTY. Check these separately
+from p95. In `bcon.log`, compare `IME focus active=true` with `IME round trip`.
+An outstanding focus request can delay dispatch even if the key reply is fast.
 Add `--virgl` for the virgl adapter. Check the reported KVM status and
 renderer before comparing runs. CPU ms covers the terminal process over
 each input sequence. RSS KiB samples that process after the last key.

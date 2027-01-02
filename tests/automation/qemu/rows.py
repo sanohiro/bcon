@@ -146,6 +146,12 @@ def run(binary, reference, *, large=False, virgl=False, mixed=False):
                 raise AssertionError(f"{name} recorded only {len(samples)} key timings")
             summary = {stage: (statistics.median(values), sorted(values)[int(.95 * len(values))])
                        for stage, values in zip(("total", "render", "swap"), zip(*samples))}
+            if index == first:
+                # A startup stall can disappear from p95 or shift to a later
+                # key when the input method loads its engine on a timer.
+                sends = [float(v) for v in re.findall(r"latency: total .*? \+ send ([\d.]+)", log)]
+                if sends:
+                    print("First total, first send, slowest send (ms)", samples[0][0], sends[0], max(sends), flush=True)
             if name in ("preview", "mixed"):
                 print(f"First {name} edit (total, render, swap) ms", samples[0], flush=True)
             print(name, len(samples), "p50/p95 ms", summary,
