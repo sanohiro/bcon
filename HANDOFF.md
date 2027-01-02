@@ -32,6 +32,10 @@ and drawing. Results and rejected ideas are in
 [startup](research/startup-2x.ja.md) and [drawing](research/draw-prep-2x.ja.md).
 `bench_pane_build` measures the CPU time of 13 kinds of content.
 
+- Reading and parsing: [results](research/parse-2x.ja.md). `bench_recordings`
+  replays recorded programs, `bench_styled_output` measures kinds of sequences.
+  `Row::blank_tail` counts the erased cells at the end of an edited row. Code
+  that writes cells through `Row::edit` must keep it correct.
 - Input devices open on a thread after the first frame and on return to the
   console. With direct access as root, all devices open in parallel.
 - The main loop passes descriptors that the last wait found quiet, so that the
