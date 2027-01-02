@@ -897,7 +897,7 @@ fn check_tone(
             // the original linear luminance and monotone RGB ramps.
             gl.clear_color(1., 1., 1., 1.);
             let luminance = |rgb: [f32; 3]| {
-                let [r, g, b] = rgb.map(crate::srgb_to_linear);
+                let [r, g, b] = rgb.map(crate::cell_ink::srgb_to_linear);
                 0.2126 * r + 0.7152 * g + 0.0722 * b
             };
             let mut strip = [0u8; 256 * 4];
@@ -1330,7 +1330,7 @@ fn check_block_cursor(tr: &mut crate::gpu::LcdTextRendererInstanced, atlas: &mut
     let mut missing = Vec::new();
     for cursor in 0..8 {
         tr.begin();
-        crate::draw_block_text(tr, atlas, &term.grid, None, None, crate::BlockText {
+        crate::cell_ink::draw_block_text(tr, atlas, &term.grid, None, None, crate::cell_ink::BlockText {
             row: 0, cursor, x: cursor as f32 * atlas.cell_width, y: 0.,
             baseline: atlas.ascent.round(), width: atlas.cell_width,
             fg: [1.; 4], bg: [0.; 3], blink_visible: true,
@@ -1342,7 +1342,7 @@ fn check_block_cursor(tr: &mut crate::gpu::LcdTextRendererInstanced, atlas: &mut
             term.grid.cell(0, c).ch() }).collect();
         blank.process_output(text.as_bytes());
         tr.begin();
-        crate::draw_block_text(tr, atlas, &blank.grid, None, None, crate::BlockText {
+        crate::cell_ink::draw_block_text(tr, atlas, &blank.grid, None, None, crate::cell_ink::BlockText {
             row: 0, cursor, x: cursor as f32 * atlas.cell_width, y: 0.,
             baseline: atlas.ascent.round(), width: atlas.cell_width,
             fg: [1.; 4], bg: [0.; 3], blink_visible: true,
@@ -1399,7 +1399,7 @@ fn cursor_next_to_an_accent_rebuilds_the_cluster_on_a_cache_miss() {
         let (w, h, baseline) = (atlas.cell_width, atlas.cell_height, atlas.ascent);
         text.begin();
         text.push_rect(0., 0., 256., 256., [0., 0., 0., 1.], &atlas);
-        crate::draw_block_text(&mut text, &mut atlas, &term.grid, None, Some(&data), crate::BlockText {
+        crate::cell_ink::draw_block_text(&mut text, &mut atlas, &term.grid, None, Some(&data), crate::cell_ink::BlockText {
             row: 0, cursor: 1, x: w, y: 0., baseline, width: w,
             fg: [1.; 4], bg: [0.; 3], blink_visible: true,
         });
@@ -1647,7 +1647,7 @@ fn undercurl_survives_cell_backgrounds_and_stays_in_its_row() {
         let mut text = crate::gpu::LcdTextRendererInstanced::new(gl, LcdMode::Grayscale).unwrap();
         let mut curly = crate::gpu::CurlyRenderer::new(gl).unwrap();
         let (w, h, a) = (atlas.cell_width, atlas.cell_height, atlas.ascent);
-        let wave = crate::CurlyWave::new(w, h, a);
+        let wave = crate::cell_ink::CurlyWave::new(w, h, a);
         unsafe { gl.clear_color(0., 0., 0., 1.); gl.clear(glow::COLOR_BUFFER_BIT); }
         text.begin(); curly.begin();
         text.push_rect(0., h, w * 8., h, [0., 0., 0.2, 1.], &atlas);
@@ -1729,7 +1729,7 @@ fn narrow_emoji_average_their_texels() {
                         let left = col as f32 * span;
                         let white: f32 = (0..side).filter(|i| i % period == period / 2)
                             .map(|i| ((i as f32 + 1.).min(left + span) - (i as f32).max(left)).max(0.)).sum();
-                        let expected = (crate::linear_to_srgb(white / span) * 255.).round() as u8;
+                        let expected = (crate::cell_ink::linear_to_srgb(white / span) * 255.).round() as u8;
                         let (x, y) = (10 + col, period * 32 + 5);
                         let (x, y) = if rotation == 0 { (x, y) } else { (255 - y, x) };
                         let value = pixels[((y * 256 + x) * 4) as usize];
@@ -1878,7 +1878,7 @@ fn styled_nerd_icons_leave_the_next_cell_untouched() {
                         let x = x + w as f32;
                         let y = y + (style * 2 * h) as f32;
                         if group == 0 { text.push_rect(0., y, 256., h as f32, [bg, bg, bg, 1.], &atlas); }
-                        crate::draw_block_text(&mut text, &mut atlas, &term.grid, None, None, crate::BlockText {
+                        crate::cell_ink::draw_block_text(&mut text, &mut atlas, &term.grid, None, None, crate::cell_ink::BlockText {
                             row: 0, cursor: 1, x, y, baseline: y + ascent, width: w as f32,
                             fg: [1. - bg, 1. - bg, 1. - bg, 1.], bg: [bg; 3], blink_visible: true,
                         });
@@ -1925,8 +1925,8 @@ fn nerd_progress_frames_join_and_clear() {
                 text.begin();
                 text.push_rect(0., 0., 256., h, [bg, bg, bg, 1.], &atlas);
                 for cursor in 0..if clear { 0 } else { 10 } {
-                    assert!(crate::progress_bar(term.grid.cell(0, cursor), &mut atlas).is_some());
-                    crate::draw_block_text(&mut text, &mut atlas, &term.grid, None, None, crate::BlockText {
+                    assert!(crate::cell_ink::progress_bar(term.grid.cell(0, cursor), &mut atlas).is_some());
+                    crate::cell_ink::draw_block_text(&mut text, &mut atlas, &term.grid, None, None, crate::cell_ink::BlockText {
                         row: 0, cursor, x: cursor as f32 * w, y: 0., baseline: ascent, width: w,
                         fg: [1. - bg, 1. - bg, 1. - bg, 1.], bg: [bg; 3], blink_visible: true,
                     });
@@ -1967,7 +1967,7 @@ fn primary_private_use_glyph_wins_over_nerd_bars() {
                 grapheme: ch.to_string().into(), attrs: crate::terminal::grid::CellAttrs::ITALIC,
                 ..Default::default()
             };
-            assert_eq!(crate::rendered_style(&cell, &mut atlas), crate::font::lcd_atlas::FontStyle::Italic);
+            assert_eq!(crate::cell_ink::rendered_style(&cell, &mut atlas), crate::font::lcd_atlas::FontStyle::Italic);
         }
         atlas.destroy(gl);
     });
@@ -2041,7 +2041,7 @@ fn powerline_mask_matches_cursor_and_atlas_fallback() {
                             fbo.clear(gl, bg[0], bg[1], bg[2], 0.);
                             text.begin();
                             if cursor {
-                                crate::draw_block_text(&mut text, atlas, &term.grid, None, None, crate::BlockText {
+                                crate::cell_ink::draw_block_text(&mut text, atlas, &term.grid, None, None, crate::cell_ink::BlockText {
                                     row: 0, cursor: 0, x: 0., y: 0., width: w, baseline: atlas.ascent,
                                     fg, bg, blink_visible: true,
                                 });
@@ -2110,7 +2110,7 @@ fn diagonal_blocks_keep_their_cell_and_cursor_coverage() {
                     let x = (i % 11) as f32 * width;
                     let y = (i / 11) as f32 * atlas.cell_height;
                     if cursor {
-                        crate::draw_block_text(&mut text, &mut atlas, &term.grid, None, None, crate::BlockText {
+                        crate::cell_ink::draw_block_text(&mut text, &mut atlas, &term.grid, None, None, crate::cell_ink::BlockText {
                             row: 0, cursor: i, x, y, width, baseline: y + 15.,
                             fg: [1.; 4], bg: [0.; 3], blink_visible: true,
                         });
@@ -2261,7 +2261,7 @@ fn native_style_operators_respect_grid_and_highlight_boundaries() {
                     grid.put_char('-');
                     grid.put_char('>');
                     let row = grid.display_row(0, 0).unwrap();
-                    let style = crate::cell_font_style(attrs);
+                    let style = crate::cell_ink::cell_font_style(attrs);
                     let native = family == "JetBrains Mono" || attrs == CellAttrs::BOLD;
                     let shaped = shaper.shape_render_row(row, None, None, &[], Some(&mut atlas)).to_vec();
                     if native {
@@ -2370,7 +2370,7 @@ fn native_style_operators_respect_grid_and_highlight_boundaries() {
             let after = shaper.shape_render_row(row, None, None, &[], Some(&mut atlas));
             assert_eq!(after, before);
             for slot in after {
-                let key = slot.unwrap().key(crate::cell_font_style(CellAttrs::BOLD));
+                let key = slot.unwrap().key(crate::cell_ink::cell_font_style(CellAttrs::BOLD));
                 assert!(atlas.get_glyph_by_id(&key).is_none());
                 assert!(atlas.resolve_glyph_id(key).is_some());
             }

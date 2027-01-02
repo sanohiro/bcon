@@ -85,7 +85,7 @@ pub fn coverage(cp: u32, w: u32, h: u32, x: u32, y: u32) -> f32 {
             let radius = ((w.min(h) - 2.) / 2.).max(0.5);
             let arc = |part, sx: f32, sy: f32| {
                 if parts & part == 0 || sy * dy < -t { return 0.; }
-                crate::corner_coverage(sx * dx, sy * dy, radius, t)
+                crate::cell_ink::corner_coverage(sx * dx, sy * dy, radius, t)
             };
             [
                 f32::from(parts & VERTICAL != 0) * line(dx),

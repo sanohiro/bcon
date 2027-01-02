@@ -1423,8 +1423,8 @@ fn linear_coverage(channel: u8, alpha: u8) -> u8 {
     if known != 0 { return known as u8; }
     let a = f32::from(alpha) / 255.0;
     let straight = (f32::from(channel) / 255.0 / a).min(1.0);
-    let linear = crate::srgb_to_linear(straight) * a;
-    let level = (crate::linear_to_srgb(linear) * 255.0).round() as u8;
+    let linear = crate::cell_ink::srgb_to_linear(straight) * a;
+    let level = (crate::cell_ink::linear_to_srgb(linear) * 255.0).round() as u8;
     slot.store(1 << 8 | u16::from(level), Ordering::Relaxed);
     level
 }
@@ -2051,8 +2051,8 @@ mod tests {
     fn remembered_coverage_matches_the_formula() {
         for (alpha, channel) in (1..=255).flat_map(|a| (0..=255).map(move |c| (a, c))) {
             let a = f32::from(alpha) / 255.0;
-            let linear = crate::srgb_to_linear((f32::from(channel) / 255.0 / a).min(1.0)) * a;
-            let expected = (crate::linear_to_srgb(linear) * 255.0).round() as u8;
+            let linear = crate::cell_ink::srgb_to_linear((f32::from(channel) / 255.0 / a).min(1.0)) * a;
+            let expected = (crate::cell_ink::linear_to_srgb(linear) * 255.0).round() as u8;
             for _ in 0..2 { assert_eq!(linear_coverage(channel, alpha), expected, "{channel} {alpha}"); }
         }
     }
@@ -2069,7 +2069,7 @@ mod tests {
         for pixel in atlas.data.chunks_exact(4) {
             if (1..255).contains(&pixel[3]) {
                 let a = f32::from(pixel[3]) / 255.0;
-                let red = (crate::linear_to_srgb(a) * 255.0).round() as u8;
+                let red = (crate::cell_ink::linear_to_srgb(a) * 255.0).round() as u8;
                 assert_eq!(&pixel[..3], &[red, 0, 0]);
                 edges += 1;
             }

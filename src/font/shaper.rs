@@ -48,7 +48,7 @@ fn cell_key(cell: &Cell, styled: bool) -> u32 {
         && cell.grapheme.as_bytes()[0].is_ascii_graphic()
         && !cell.attrs.intersects(CellAttrs::HIDDEN | CellAttrs::SIZED_TEXT | CellAttrs::IS_EMOJI)
     {
-        let style = crate::cell_font_style(cell.attrs);
+        let style = crate::cell_ink::cell_font_style(cell.attrs);
         u32::from(cell.grapheme.as_bytes()[0]) | ((style as u32) << 21)
     } else {
         ' ' as u32
@@ -312,7 +312,7 @@ impl<'a> TextShaper<'a> {
                 slots.copy_from_slice(glyphs);
                 continue;
             }
-            let style = crate::cell_font_style(source.cells()[start].attrs);
+            let style = crate::cell_ink::cell_font_style(source.cells()[start].attrs);
             let mut bytes = [0; 32];
             for (byte, &k) in bytes.iter_mut().zip(key) {
                 *byte = k as u8;
