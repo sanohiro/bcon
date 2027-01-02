@@ -1350,7 +1350,7 @@ Install seatd/logind or run as root (or set BCON_BACKEND=vt when root). Error: {
     let input_later = seat_input.is_some();
     #[cfg(not(all(target_os = "linux", feature = "seatd")))]
     let input_later = false;
-    let (mut keyboard, mut evdev_keyboard) = if input_later { (None, None) } else {
+    let (keyboard, mut evdev_keyboard) = if input_later { (None, None) } else {
         startup.mark("input_start");
         let input = tty_keyboard(startup::InputConfig::new(&cfg).open(
             #[cfg(all(target_os = "linux", feature = "seatd"))]
@@ -1359,6 +1359,9 @@ Install seatd/logind or run as root (or set BCON_BACKEND=vt when root). Error: {
         startup.mark("input");
         input
     };
+
+    #[cfg(all(target_os = "linux", feature = "seatd"))]
+    let mut keyboard = keyboard;
 
     // Open fallback faces here while the GPU worker finishes driver and
     // context setup. Keep FreeType objects local.

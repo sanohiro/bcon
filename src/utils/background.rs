@@ -1,6 +1,8 @@
 //! One-shot worker results that can wake the main poll loop.
 use std::os::{fd::AsRawFd, unix::net::UnixStream};
-use std::sync::{mpsc::{self, Receiver, TryRecvError}, Arc, Mutex};
+use std::sync::mpsc::{self, Receiver, TryRecvError};
+#[cfg(any(test, all(target_os = "linux", feature = "seatd")))]
+use std::sync::{Arc, Mutex};
 use std::thread::Builder;
 
 pub(crate) struct Background<T> {
@@ -15,6 +17,7 @@ impl<T: Send + 'static> Background<T> {
 
     /// Work that owns something the caller must get back. Without a thread it
     /// runs here instead.
+    #[cfg(all(target_os = "linux", feature = "seatd"))]
     pub fn spawn_or_run(name: &str, work: impl FnOnce() -> T + Send + 'static) -> Self {
         Self::start_or_run(Builder::new().name(name.into()), work)
     }
@@ -32,6 +35,7 @@ impl<T: Send + 'static> Background<T> {
         Ok(Self { result, wake })
     }
 
+    #[cfg(any(test, all(target_os = "linux", feature = "seatd")))]
     fn start_or_run<F: FnOnce() -> T + Send + 'static>(builder: Builder, work: F) -> Self {
         let slot = Arc::new(Mutex::new(Some(work)));
         let taken = slot.clone();

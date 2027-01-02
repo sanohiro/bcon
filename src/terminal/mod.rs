@@ -3840,7 +3840,11 @@ impl Terminal {
             pos = self.copy_step(pos, forward, false, &mut read)?;
             steps += 1;
         }
-        let count = if !forward { steps } else if read(pos.0, pos.1).is_some_and(|ch| !ch.is_whitespace()) { steps } else { text_end };
+        let count = if forward && read(pos.0, pos.1).is_none_or(char::is_whitespace) {
+            text_end
+        } else {
+            steps
+        };
         let key = match (self.grid.application_cursor_keys(), forward) {
             (false, true) => "\x1b[C",
             (false, false) => "\x1b[D",
