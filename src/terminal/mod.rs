@@ -3913,14 +3913,16 @@ impl Terminal {
             ))?;
         } else if self.grid.modes.mouse_utf8 {
             // Mode 1005 uses one or two UTF-8 bytes per field, including Cb.
-            let coord = |v: usize| char::from_u32(v.min(2014) as u32 + 33).unwrap();
+            if col.max(row) > 2014 { return Ok(()); }
+            let coord = |v: usize| char::from_u32(v as u32 + 33).unwrap();
             let button = char::from_u32(u32::from(cb) + 32).unwrap();
             self.write_mouse_report(format_args!("\x1b[M{button}{}{}", coord(col), coord(row)))?;
         } else {
-            let cx = col.saturating_add(1).min(223);
-            let cy = row.saturating_add(1).min(223);
-            let bytes = [0x1b, b'[', b'M', cb + 32, (cx as u8) + 32, (cy as u8) + 32];
-            trace!("Mouse event → PTY (X10): cb={} col={} row={}", cb, cx, cy);
+            // One byte per coordinate. Cells it cannot express are not
+            // reported: a click must not act on another cell.
+            let (Ok(cx), Ok(cy)) = (u8::try_from(col.saturating_add(33)), u8::try_from(row.saturating_add(33))) else { return Ok(()) };
+            let bytes = [0x1b, b'[', b'M', cb + 32, cx, cy];
+            trace!("Mouse event → PTY (X10): cb={} col={} row={}", cb, col, row);
             self.pty.write(&bytes)?;
         }
         Ok(())
@@ -8355,6 +8357,32 @@ mod review_regression_tests {
             feed(&mut t, sequence);
         }
         assert!(t.motion_report_changed((2, 1, 35)));
+    }
+
+    #[test]
+    fn mouse_positions_a_format_cannot_express_are_not_reported() {
+        use std::io::{Read, Seek};
+        let mut sink = tempfile::tempfile().unwrap();
+        let mut t = term(10, 4, b"\x1b[?1000h");
+        t.pty = Pty::with_sink(sink.try_clone().unwrap());
+        for (mode, col, row, expected) in [
+            (b"".as_slice(), 222, 2, b"\x1b[M \xff#".as_slice()),
+            (b"", 223, 2, b""),
+            (b"", 2, 223, b""),
+            (b"\x1b[?1005h", 223, 2, "\x1b[M \u{100}#".as_bytes()),
+            (b"", 2014, 2, "\x1b[M \u{7ff}#".as_bytes()),
+            (b"", 2015, 2, b""),
+            (b"\x1b[?1006h", 2015, 2, b"\x1b[<0;2016;3M"),
+        ] {
+            feed(&mut t, mode);
+            sink.set_len(0).unwrap();
+            sink.rewind().unwrap();
+            t.send_mouse_press(0, col, row, None).unwrap();
+            let mut sent = Vec::new();
+            sink.rewind().unwrap();
+            sink.read_to_end(&mut sent).unwrap();
+            assert_eq!(sent, expected, "{col},{row}");
+        }
     }
 
     #[test]

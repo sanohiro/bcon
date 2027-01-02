@@ -484,7 +484,12 @@ impl Pty {
     // signalling and reaping, and the PID is outside Linux's PID range.
     #[cfg(test)]
     pub(super) fn detached() -> Self {
-        let sink = std::fs::File::options().read(true).write(true).open("/dev/null").unwrap();
+        Self::with_sink(std::fs::File::options().read(true).write(true).open("/dev/null").unwrap())
+    }
+
+    /// A detached terminal whose input goes to `sink`
+    #[cfg(test)]
+    pub(super) fn with_sink(sink: std::fs::File) -> Self {
         let pty = Self::from_master(sink.into(), Pid::from_raw(i32::MAX));
         pty.state.set(ChildState::Exited);
         pty

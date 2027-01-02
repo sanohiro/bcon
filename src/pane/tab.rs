@@ -1212,3 +1212,85 @@ mod navigation_tests {
         assert!(tabs.notification_rows(false).is_empty());
     }
 }
+
+/// Random pane and tab operations keep every pane on screen exactly once.
+#[cfg(test)]
+mod random_tests {
+    use super::*;
+
+    fn check(tabs: &TabManager, area: PaneRect) -> Result<(), String> {
+        let mut ids = std::collections::HashSet::new();
+        if tabs.active_tab >= tabs.tabs.len() { return Err("no active tab".into()); }
+        for tab in &tabs.tabs {
+            let tiles = &tab.layout.tiles;
+            if tiles.len() != tab.panes.len() || !tiles.iter().all(|(id, _)| tab.panes.contains_key(id) && ids.insert(*id)) {
+                return Err(format!("tiles {tiles:?} do not match the panes"));
+            }
+            if !tab.panes.contains_key(&tab.active_pane) { return Err("no active pane".into()); }
+            if tab.zoomed_pane.is_some_and(|id| id != tab.active_pane || tab.panes.len() == 1) { return Err("zoomed pane".into()); }
+            for (i, (id, r)) in tiles.iter().enumerate() {
+                let want = if tab.zoomed_pane == Some(*id) { area } else { *r };
+                if tab.panes[id].rect != want { return Err(format!("pane {id:?} is at {:?}, not {want:?}", tab.panes[id].rect)); }
+                // Too many panes for the area leave some without a size.
+                if r.width == 0.0 || r.height == 0.0 { continue; }
+                let inside = r.x >= area.x - 0.5 && r.y >= area.y - 0.5 && r.x + r.width <= area.x + area.width + 0.5
+                    && r.y + r.height <= area.y + area.height + 0.5 && r.width >= 0.0 && r.height >= 0.0;
+                if !inside { return Err(format!("{r:?} outside {area:?}")); }
+                if tiles[..i].iter().any(|(_, o)| r.width > 0.0 && r.height > 0.0 && o.width > 0.0 && o.height > 0.0
+                    && r.x < o.x + o.width && o.x < r.x + r.width && r.y < o.y + o.height && o.y < r.y + r.height) {
+                    return Err(format!("overlap at {r:?}"));
+                }
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn random_pane_operations_keep_a_valid_layout() {
+        let term = || Terminal::test_with_scrollback(10, 5, 10);
+        let (cell_w, cell_h) = (9.0, 19.0);
+        for seed in 1..400u64 {
+            let mut state = seed.wrapping_mul(0x9e37_79b9_7f4a_7c15) | 1;
+            let mut n = |n: usize| {
+                state ^= state << 13;
+                state ^= state >> 7;
+                state ^= state << 17;
+                (state >> 11) as usize % n
+            };
+            let mut area = PaneRect::new(8.0, 8.0, 900.0, 600.0);
+            let mut tabs = TabManager::new(term(), area);
+            let mut log = Vec::new();
+            for _ in 0..40 {
+                let op = n(18);
+                let dir = [Direction::Horizontal, Direction::Vertical][n(2)];
+                let nav = [NavDirection::Left, NavDirection::Right, NavDirection::Up, NavDirection::Down][n(4)];
+                let (x, y) = (n(920) as f32, n(620) as f32);
+                match op {
+                    0..=4 => if tabs.active_tab().split_rect(dir, cell_w, cell_h).is_some() { tabs.split(dir, term(), area); },
+                    5 => { tabs.active_tab_mut().close_active_pane(area); }
+                    6 => { tabs.active_tab_mut().navigate(nav, area); }
+                    7 => { tabs.active_tab_mut().swap_active(nav, area); }
+                    8 => { tabs.active_tab_mut().resize_active([-0.3, -0.05, 0.05, 0.3][n(4)], dir, area, cell_w, cell_h); }
+                    9 => { if tabs.active_tab_mut().toggle_zoom() { tabs.relayout_active(area); } }
+                    10 => { tabs.detach_pane(area, cell_w, cell_h); }
+                    11 => { tabs.join_tab(dir, area, cell_w, cell_h, false); }
+                    12 => { tabs.active_tab_mut().equalize(area, cell_w, cell_h); }
+                    13 => { tabs.active_tab_mut().toggle_split_orientation(area, cell_w, cell_h); }
+                    14 => if let Some(mut drag) = tabs.active_tab().grab_divider(x, y, cell_w, cell_h) {
+                        drag.motion(n(920) as f32, n(620) as f32);
+                        tabs.active_tab_mut().resize_divider(drag, area, cell_w, cell_h);
+                    },
+                    15 => { tabs.select_tab(x as usize % tabs.tabs.len()); tabs.active_tab_mut().toggle_last_pane(area); }
+                    16 => { tabs.new_tab(term(), area); }
+                    _ => {
+                        area = PaneRect::new(8.0, 8.0, 20.0 + x, 30.0 + y);
+                        tabs.relayout_all(area);
+                    }
+                }
+                tabs.resize_terminals_to_rects(cell_w, cell_h);
+                log.push(op);
+                check(&tabs, area).unwrap_or_else(|e| panic!("seed {seed} after {log:?}: {e}"));
+            }
+        }
+    }
+}

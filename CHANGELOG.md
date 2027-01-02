@@ -90,6 +90,7 @@ Files from 1.x keep working. See [Upgrading from 1.x](docs/configuration.md#upgr
 - `CSI u` without a saved cursor goes to the top left, and `CSI s` and `CSI u` also save and restore colors, as in xterm and kitty.
 - Smaller differences from xterm: `CSI e` ignores the scroll region, `CSI 1 K` and `CSI 1 J` keep a pending line wrap, and a rectangle that starts outside the screen changes nothing.
 - Kitty keyboard: releasing a digit or operator on the keypad is reported.
+- On screens wider than 223 cells, a click beyond that column no longer acts on column 223 in programs that use the oldest mouse format.
 
 ## [1.12.1] - 2026-12-30
 
