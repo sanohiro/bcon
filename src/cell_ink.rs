@@ -4,7 +4,7 @@
 use crate::constants::{self, ALPHA_THRESHOLD, LINE_THICKNESS_SCALE};
 use crate::font::lcd_atlas::FontStyle;
 use crate::terminal::grid::{Cell, CellAttrs, Grid};
-use crate::{drawing, font, gpu};
+use crate::{drawing, font, gpu, rgb_f32};
 
 /// sRGB to linear conversion (same calculation as shader)
 pub fn srgb_to_linear(c: f32) -> f32 {
@@ -123,6 +123,21 @@ fn underlines_leave_room_around_descenders() {
 #[test]
 fn decorations_scale_with_large_cells() {
     assert_eq!([16., 20., 28., 38., 60.].map(decoration_height), [1., 1., 1., 2., 3.]);
+}
+
+/// One color over another, in sRGB as the GPU blends
+pub fn blend(over: [f32; 3], alpha: f32, under: [f32; 3]) -> [f32; 3] {
+    std::array::from_fn(|i| over[i] * alpha + under[i] * (1.0 - alpha))
+}
+
+/// Color and opacity of the selection
+pub fn selection_tint(grid: &Grid) -> ([f32; 3], f32) {
+    grid.colors.selection_bg.map_or((rgb_f32(grid.default_colors.selection_bg), 0.35), |color| (rgb_f32(color), 1.0))
+}
+
+/// Color of a search match: orange for the current one, yellow for others
+pub fn match_tint(current: bool) -> [f32; 4] {
+    if current { [1.0, 0.6, 0.0, 0.5] } else { [1.0, 1.0, 0.0, 0.3] }
 }
 
 /// Faint text (SGR 2) moves a third of the way to its background, so it stays

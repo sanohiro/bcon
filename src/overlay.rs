@@ -12,7 +12,7 @@ use crate::input::ime::{CandidateState, PreeditState};
 use crate::pane::{tab_bar::TabBar, PaneId, PaneRect};
 use crate::terminal::grid::{CellAttrs, Color, CursorStyle, Grid};
 use crate::terminal::{pointer_shape::PointerShape, CopyModeState, Notification, SearchState, Terminal};
-use crate::cell_ink::{draw_block_text, ink_visible, uses_emoji_font, BlockText};
+use crate::cell_ink::{blend, draw_block_text, ink_visible, match_tint, selection_tint, uses_emoji_font, BlockText};
 use crate::{gpu, hints::Hints, rgb_f32, truncate_to_width};
 use glow::HasContext;
 use std::time::Instant;
@@ -87,10 +87,6 @@ pub fn copy_mode_help(copy: &CopyModeState) -> &'static str {
         (_, _, true) => "[VISUAL LINE] v:text  V:end  ^V:block  y:yank  hjkl:move  /:search  Esc:exit",
         _ => "[VISUAL] v:end  V:lines  ^V:block  y:yank  hjkl:move  /:search  Esc:exit",
     }
-}
-
-fn blend(over: Rgb, alpha: f32, under: Rgb) -> Rgb {
-    std::array::from_fn(|i| over[i] * alpha + under[i] * (1.0 - alpha))
 }
 
 fn luma(c: Rgb) -> f32 {
@@ -413,20 +409,15 @@ impl Painter<'_> {
         let mut cell_bg = if inverse { cell_color(grid, &cell.fg, true) } else { cell_color(grid, &cell.bg, false) };
         let selected = term.selection_cols(row).is_some_and(|(start, end)| (start..end).contains(&col));
         if selected {
-            let (color, alpha) = grid.colors.selection_bg.map_or(
-                (rgb_f32(grid.default_colors.selection_bg), 0.35), |color| (rgb_f32(color), 1.0));
+            let (color, alpha) = selection_tint(grid);
             cell_bg = blend(color, alpha, cell_bg);
         }
         if term.search.is_some() {
             let hit = term.get_search_matches_for_display_row(row).into_iter()
                 .find(|&(start, end, _)| (start..end.min(grid.cols())).contains(&col));
             if let Some((.., index)) = hit {
-                let (color, alpha) = if term.current_search_match() == Some(index) {
-                    ([1.0, 0.6, 0.0], 0.5)
-                } else {
-                    ([1.0, 1.0, 0.0], 0.3)
-                };
-                cell_bg = blend(color, alpha, cell_bg);
+                let [r, g, b, alpha] = match_tint(term.current_search_match() == Some(index));
+                cell_bg = blend([r, g, b], alpha, cell_bg);
             }
         }
 

@@ -129,6 +129,8 @@ samples where the exact text matters for rendering or input tests.
 ```
 src/
 ├── main.rs               # Entry point, event loop
+├── pane_view.rs          # Backgrounds, text, lines and images of a pane
+├── cell_ink.rs           # Ink of single cells, also under the cursor
 ├── overlay.rs            # Bars, notifications, tabs, cursor over the panes
 ├── config/
 │   ├── mod.rs            # Configuration, keybinds, presets

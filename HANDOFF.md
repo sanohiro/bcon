@@ -9,8 +9,10 @@ not change. Small commits, the branch stays releasable after each.
 1. Done: overlays (search bar, candidates, panel, tab bar, cursor, toasts) are in
    `src/overlay.rs`, drawn through `overlay::Painter`. 120 scenes (software
    rendering) have the same bytes as before, frame times are unchanged.
-2. Drawing the contents of panes into its own file. Same check, plus partial
-   against full frames and timings.
+2. Done: the contents of panes are drawn by `pane_view::PanePainter`, single
+   cells by `src/cell_ink.rs`. 168 scenes and the last frames of 900 random
+   sessions have the same bytes as before, partial frames match full ones and
+   bcon executes 0.02% more instructions in the same benchmark.
 3. Keys, mouse and touchpad into functions by role. First add a test that
    records and compares the results of key and mouse operations.
 4. **Open, for another machine:** display switching, resume, VT switches and
