@@ -1840,7 +1840,7 @@ fn wide_fallback_symbols_fit_one_cell() {
 }
 
 #[cfg(test)]
-fn nerd_atlas(gl: &glow::Context, size: u32, mode: LcdMode) -> LcdGlyphAtlas {
+fn nerd_atlas(gl: &glow::Context, size: u32, mode: LcdMode, primary: Option<std::ffi::OsString>) -> LcdGlyphAtlas {
     use crate::font::fontconfig::FontMatch;
     let load = |path| {
         let face = FontMatch { path, family: String::new(), index: 0 };
@@ -1848,7 +1848,7 @@ fn nerd_atlas(gl: &glow::Context, size: u32, mode: LcdMode) -> LcdGlyphAtlas {
             mode, LcdFilterMode::Default, None, HintingMode::Light).unwrap()
     };
     let nerd = load(std::env::var_os("BCON_TEST_NERD_FONT").unwrap().into());
-    let (main, symbols) = match std::env::var_os("BCON_TEST_TEXT_FONT") {
+    let (main, symbols) = match primary {
         Some(path) => (load(path.into()), Some(nerd)),
         None => (nerd, None),
     };
@@ -1861,7 +1861,7 @@ fn nerd_atlas(gl: &glow::Context, size: u32, mode: LcdMode) -> LcdGlyphAtlas {
 fn styled_nerd_icons_leave_the_next_cell_untouched() {
     with_gl(|gl| for size in [12, 16, 20] {
         for mode in [LcdMode::Grayscale, LcdMode::LcdHorizontal, LcdMode::LcdVertical] {
-            let mut atlas = nerd_atlas(gl, size, mode);
+            let mut atlas = nerd_atlas(gl, size, mode, std::env::var_os("BCON_TEST_TEXT_FONT"));
             let mut text = crate::gpu::LcdTextRendererInstanced::new(gl, mode).unwrap();
             let (w, h) = (atlas.cell_width as usize, atlas.cell_height as usize);
             let ascent = atlas.ascent.round();
@@ -1905,10 +1905,11 @@ fn styled_nerd_icons_leave_the_next_cell_untouched() {
 }
 
 #[test]
-#[ignore = "requires Mesa surfaceless EGL and BCON_TEST_NERD_FONT; optional BCON_TEST_TEXT_FONT"]
+#[ignore = "requires Mesa surfaceless EGL and BCON_TEST_NERD_FONT"]
 fn nerd_progress_frames_join_and_clear() {
     with_gl(|gl| for size in [12, 16, 20] {
-        let mut atlas = nerd_atlas(gl, size, LcdMode::Grayscale);
+        // Fira Code owns the same codepoints. Test it separately below.
+        let mut atlas = nerd_atlas(gl, size, LcdMode::Grayscale, None);
         let mut text = crate::gpu::LcdTextRendererInstanced::new(gl, LcdMode::Grayscale).unwrap();
         let (w, h, ascent) = (atlas.cell_width, atlas.cell_height, atlas.ascent);
         for ch in '\u{ee06}'..='\u{ee0b}' { assert!(atlas.progress_bar(ch).is_none()); }
@@ -1960,7 +1961,8 @@ fn nerd_progress_frames_join_and_clear() {
 #[ignore = "requires Mesa surfaceless EGL, BCON_TEST_NERD_FONT and Fira Code as BCON_TEST_TEXT_FONT"]
 fn primary_private_use_glyph_wins_over_nerd_bars() {
     with_gl(|gl| {
-        let mut atlas = nerd_atlas(gl, 16, LcdMode::Grayscale);
+        let primary = std::env::var_os("BCON_TEST_TEXT_FONT").expect("set BCON_TEST_TEXT_FONT to Fira Code");
+        let mut atlas = nerd_atlas(gl, 16, LcdMode::Grayscale, Some(primary));
         for ch in '\u{ee00}'..='\u{ee05}' {
             assert!(atlas.progress_bar(ch).is_none());
             let cell = crate::terminal::grid::Cell {
