@@ -4979,7 +4979,7 @@ impl Grid {
         // Fill insertion position with spaces (using current background)
         erase_cells(&mut self.cells[row][col..col + n], self.pen.bg);
         // Text pushed against the edge can still run on into the next line.
-        if self.cell(row, self.cols - 1).is_blank(self.pen.bg) { self.wrapped_lines[row] = false; }
+        if col + n == self.cols { self.wrapped_lines[row] = false; }
 
         self.mark_edited(row);
     }
@@ -5734,8 +5734,8 @@ impl Grid {
             is_sixel: matches!(mode, ImageMode::SixelBelow | ImageMode::SixelRight | ImageMode::SixelDisplay),
             screen_fixed: matches!(mode, ImageMode::SixelDisplay),
             z: z_index,
-            offset_x,
-            offset_y,
+            offset_x: offset_x.min(cell_width - 1),
+            offset_y: offset_y.min(cell_height - 1),
             src_x,
             src_y,
             src_w,
@@ -6084,6 +6084,20 @@ impl Grid {
     /// Alternate screen is not reflowed (standard behavior).
     pub fn resize(&mut self, new_cols: usize, new_rows: usize) {
         self.resize_tracking(new_cols, new_rows, &mut [None; 5]);
+    }
+
+    /// Follow a new font size, also with images on the hidden main screen.
+    pub(super) fn set_image_cell_size(&mut self, (old_width, old_height): (u32, u32), (width, height): (u32, u32)) {
+        self.image_cell_size = Some((width, height));
+        if (old_width, old_height) == (width, height) { return; }
+        let scale = |offset: u32, old: u32, new: u32| {
+            ((offset * new + old / 2) / old.max(1)).min(new.saturating_sub(1))
+        };
+        let saved = self.alternate_screen.iter_mut().flat_map(|alt| &mut alt.image_placements);
+        for p in self.image_placements.iter_mut().chain(saved) {
+            p.offset_x = scale(p.offset_x, old_width, width);
+            p.offset_y = scale(p.offset_y, old_height, height);
+        }
     }
 
     /// Passive positions relative to the oldest retained line, before and

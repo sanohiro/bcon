@@ -1073,7 +1073,7 @@ fn a_key_table_accepts_keys_while_the_prefix_is_held() {
     let press = |keycode, (mods_ctrl, mods_shift, mods_alt)| {
         let mut key = input::evdev::RawKeyEvent {
             alternate: None, keypad: None, num_lock: false, mods_super: false, repeat_chord_changed: false,
-            keycode, action: input::KeyAction::Press, time_usec: 0, keysym: 0, xkb_state: 0, utf8: "".into(),
+            keycode, action: input::KeyAction::Press, time_usec: 0, keysym: 0, xkb_state: 0, locks: 0, utf8: "".into(),
             is_press: true, mods_ctrl, mods_shift, mods_alt,
         };
         tables[0].forget_held_prefix(&mut key);
@@ -1098,7 +1098,7 @@ fn the_built_in_key_table_keeps_the_directions_for_swapping() {
     let choice = |keys: &config::KeybindConfig, keycode, keysym, held| {
         let key = input::evdev::RawKeyEvent {
             alternate: None, keypad: None, num_lock: false, mods_super: false, repeat_chord_changed: false,
-            keycode, action: input::KeyAction::Press, time_usec: 0, keysym, xkb_state: 0, utf8: "".into(),
+            keycode, action: input::KeyAction::Press, time_usec: 0, keysym, xkb_state: 0, locks: 0, utf8: "".into(),
             is_press: true, mods_ctrl: held, mods_shift: held, mods_alt: false,
         };
         table.swap_choice(&key, &Bindings::new(keys)).or_else(||
@@ -1186,7 +1186,7 @@ fn swap_prompt_accepts_arrows_and_pane_navigation_keys() {
     let key = |keycode, keysym, held| input::evdev::RawKeyEvent {
         alternate: None, keypad: None, num_lock: false, mods_super: false,
         repeat_chord_changed: false, keycode, action: input::KeyAction::Press, time_usec: 0,
-        keysym, xkb_state: 0, utf8: "".into(), is_press: true,
+        keysym, xkb_state: 0, locks: 0, utf8: "".into(), is_press: true,
         mods_ctrl: held, mods_shift: held, mods_alt: false,
     };
     let arrows = [(105, keysyms::KEY_Left, Left), (106, keysyms::KEY_Right, Right),
@@ -1268,13 +1268,8 @@ fn write_raw_key(term: &mut terminal::Terminal, raw: &input::evdev::RawKeyEvent)
     }
     write_key(term, raw.keypad.unwrap_or(raw.keysym), &raw.utf8, raw.mods_ctrl,
         raw.mods_alt, raw.mods_shift, raw.action, raw.alternate, raw.mods_super,
-        raw.num_lock, kitty_locks(raw.xkb_state));
+        raw.num_lock, raw.locks);
     if raw.action != input::KeyAction::Release { term.note_key(raw.action == input::KeyAction::Repeat); }
-}
-
-/// Kitty modifier bits for the lock keys of an X11 modifier mask.
-fn kitty_locks(state: u32) -> u8 {
-    64 * u8::from(state & constants::XKB_MOD_LOCK != 0) + 128 * u8::from(state & constants::XKB_MOD_NUM != 0)
 }
 
 fn write_key(
@@ -1542,7 +1537,7 @@ fn apply_ime_events(term: &mut terminal::Terminal, state: &mut input::ime::PaneI
                 let action = if is_release { input::KeyAction::Release } else { input::KeyAction::Press };
                 write_key(term, keysym, utf8.trim_end_matches('\0'), state & XKB_MOD_CONTROL != 0,
                     state & XKB_MOD_ALT != 0, state & XKB_MOD_SHIFT != 0, action, None, state & constants::XKB_MOD_SUPER != 0,
-                    state & constants::XKB_MOD_NUM != 0, kitty_locks(state));
+                    state & constants::XKB_MOD_NUM != 0, constants::kitty_locks(state));
             }
             input::ime::ImeEvent::UpdateCandidates(candidates) => {
                 trace!(

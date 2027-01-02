@@ -1444,9 +1444,9 @@ impl Terminal {
         if (cols, rows, width, height) == (self.grid.cols(), self.grid.rows(), self.cell_width, self.cell_height) {
             return;
         }
+        self.grid.set_image_cell_size((self.cell_width, self.cell_height), (width, height));
         self.cell_width = width;
         self.cell_height = height;
-        self.grid.image_cell_size = Some((width, height));
         self.apply_resize(cols, rows);
         self.grid.mark_all_dirty();
     }
@@ -2827,8 +2827,8 @@ impl Terminal {
             pixel_height: height,
             screen_fixed: false,
             z: spec.z,
-            offset_x: spec.cell_x,
-            offset_y: spec.cell_y,
+            offset_x: spec.cell_x.min(self.cell_width - 1),
+            offset_y: spec.cell_y.min(self.cell_height - 1),
             src_x: spec.src_x,
             src_y: spec.src_y,
             src_w: spec.src_w,
@@ -8070,6 +8070,7 @@ mod review_regression_tests {
             // Changes that leave text at the edge keep the line together.
             ("foobarbazqux\x1b[1;4H\x1b[2X", "foo  rbazqux"),
             ("foobarbazqux\x1b[1;4H\x1b[@_", "foo_barbazux"),
+            ("abcdefgh ijklm\x1b[1;4H\x1b[@X\r\n\x1b[Kijklm", "abcXdefgh ijklm"),
         ] {
             let mut term = Terminal::test_with_scrollback(10, 5, 100);
             term.process_output(data.as_bytes());
@@ -9159,8 +9160,21 @@ mod review_regression_tests {
         assert_eq!(area("c=2,X=5,Y=6"), (5., 6., 15., 15.));
         assert_eq!(area("r=1,X=5,Y=6"), (5., 6., 14., 14.));
         assert_eq!(area("X=5,Y=6"), (5., 6., 4., 4.));
+        // Offsets stay within a cell, also when the cells shrink.
+        assert_eq!(area("c=4,r=2,X=50,Y=50"), (7., 15., 33., 25.));
         // Nothing of the image lies in this source rectangle.
         assert_eq!(area("x=4,c=5,r=3"), (0., 0., 0., 0.));
+    }
+
+    #[test]
+    fn pixel_offsets_scale_with_the_font() {
+        let pixels = base64_simd::STANDARD.encode_to_string([9; 48]);
+        let mut t = term(40, 10, format!("\x1b_Ga=T,i=1,f=24,s=4,v=4,q=2,c=1,r=1,X=9,Y=10;{pixels}\x1b\\").as_bytes());
+        t.process_output(b"\x1b[?1049h");
+        t.set_cell_size(6, 12);
+        t.process_output(b"\x1b[?1049l");
+        let p = &t.grid.image_placements[0];
+        assert_eq!((p.offset_x, p.offset_y), (5, 8));
     }
 
     #[test]

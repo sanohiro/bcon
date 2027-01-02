@@ -157,6 +157,8 @@ pub struct RawKeyEvent {
     pub keycode: u32,
     /// xkb modifier state (STATE_MODS_EFFECTIVE)
     pub xkb_state: u32,
+    /// Kitty modifier bits of the lock keys after this event.
+    pub locks: u8,
     /// xkbcommon UTF-8 output
     pub utf8: smol_str::SmolStr,
     /// true=press/repeat, false=release (for backward compatibility)
@@ -379,6 +381,7 @@ fn apply_current_mods(event: &mut RawKeyEvent, mods: &ModifierState) {
     event.alternate = AlternateKeys::from_layout(mods, event.keycode, shift);
     event.num_lock = event.keypad.is_some() && mods.state.led_name_is_active(xkb::LED_NAME_NUM);
     event.mods_super = mods.state.mod_name_is_active(xkb::MOD_NAME_LOGO, xkb::STATE_MODS_EFFECTIVE);
+    event.locks = crate::constants::kitty_locks(mods.serialize());
     event.mods_shift = shift;
     event.mods_ctrl = ctrl;
     event.mods_alt = alt;
@@ -1024,6 +1027,7 @@ impl EvdevKeyboard {
                             keysym: normalize_keypad_navigation(sym.raw()),
                             keycode: evdev_code,
                             xkb_state: ime_state,
+                            locks: 0,
                             utf8: utf8.into(),
                             is_press: key_state == KeyState::Pressed,
                             action,
@@ -2660,7 +2664,7 @@ mod modifier_state_tests {
         let mut key = RawKeyEvent {
             alternate: None, keypad: None, num_lock: false, mods_super: false, repeat_chord_changed: false,
             keycode: 30, action: KeyAction::Press, time_usec: 100, keysym: 0,
-            xkb_state: 0, utf8: "A".into(), is_press: true,
+            xkb_state: 0, locks: 0, utf8: "A".into(), is_press: true,
             mods_ctrl: false, mods_shift: true, mods_alt: false,
         };
         assert!(key.is_typing());
@@ -2686,7 +2690,7 @@ mod modifier_state_tests {
             alternate: None,
             keypad: None, num_lock: false, mods_super: false, repeat_chord_changed: false,
             keycode: 88, action: KeyAction::Press, time_usec: 100, keysym: 0,
-            xkb_state: 0, utf8: "".into(), is_press: true,
+            xkb_state: 0, locks: 0, utf8: "".into(), is_press: true,
             mods_ctrl: false, mods_shift: false, mods_alt: false,
         };
         assert!(stale_display_press(&key, 101));
@@ -2710,7 +2714,7 @@ mod modifier_state_tests {
             time_usec: 0,
             keysym: keysyms::KEY_a,
             keycode: 30, // KEY_A
-            xkb_state: 0,
+            xkb_state: 0, locks: 0,
             utf8: Default::default(),
             is_press: true,
             action: KeyAction::Repeat,
@@ -2811,12 +2815,30 @@ mod modifier_state_tests {
     }
 
     #[test]
+    fn a_lock_key_reports_the_state_it_sets() {
+        let mut mods = ModifierState::new(test_keymap(false));
+        let caps = xkb::Keycode::new(58 + 8);
+        let mut event = RawKeyEvent {
+            alternate: None, keypad: None, num_lock: false, mods_super: false, repeat_chord_changed: false,
+            time_usec: 0, keysym: keysyms::KEY_Caps_Lock, keycode: 58,
+            xkb_state: 0, locks: 0, utf8: Default::default(), is_press: true, action: KeyAction::Press,
+            mods_shift: false, mods_ctrl: false, mods_alt: false,
+        };
+        for (direction, locks) in [(xkb::KeyDirection::Down, 64), (xkb::KeyDirection::Up, 64),
+                                   (xkb::KeyDirection::Down, 64), (xkb::KeyDirection::Up, 0)] {
+            mods.state.update_key(caps, direction);
+            apply_current_mods(&mut event, &mods);
+            assert_eq!(event.locks, locks);
+        }
+    }
+
+    #[test]
     fn keypad_repeat_follows_num_lock() {
         let mut mods = ModifierState::new(test_keymap(false));
         let mut event = RawKeyEvent {
             alternate: None, keypad: None, num_lock: false, mods_super: false, repeat_chord_changed: false,
             time_usec: 0, keysym: 0, keycode: 72, // KEY_KP8
-            xkb_state: 0, utf8: Default::default(), is_press: true, action: KeyAction::Repeat,
+            xkb_state: 0, locks: 0, utf8: Default::default(), is_press: true, action: KeyAction::Repeat,
             mods_shift: false, mods_ctrl: false, mods_alt: false,
         };
         for (flags, sym) in [(0, keysyms::KEY_KP_Up), (2, keysyms::KEY_KP_8), (0, keysyms::KEY_KP_Up)] {
@@ -2836,7 +2858,7 @@ mod modifier_state_tests {
             time_usec: 0,
             keysym: keysyms::KEY_a,
             keycode: 30,
-            xkb_state: 0,
+            xkb_state: 0, locks: 0,
             utf8: "a".into(),
             is_press: true,
             action: KeyAction::Press,
@@ -3021,7 +3043,7 @@ mod binding_layout_tests {
             let (mods_shift, mods_ctrl, mods_alt) = mods.current();
             let raw = RawKeyEvent {
                 keycode: code, keysym: mods.state.key_get_one_sym(xkb::Keycode::new(code + 8)).raw(),
-                xkb_state: 0, is_press: true, utf8: Default::default(), action: KeyAction::Press,
+                xkb_state: 0, locks: 0, is_press: true, utf8: Default::default(), action: KeyAction::Press,
                 alternate: AlternateKeys::from_layout(&mods, code, mods_shift), keypad: None, num_lock: false,
                 mods_super: false, repeat_chord_changed: false, mods_shift, mods_ctrl, mods_alt, time_usec: 0,
             };

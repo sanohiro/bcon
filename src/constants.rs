@@ -211,3 +211,8 @@ pub const PROGRESS_WARNING: [f32; 4] = [0.8, 0.6, 0.1, 1.0];
 pub const fn rgb(rgba: [f32; 4]) -> [f32; 3] {
     [rgba[0], rgba[1], rgba[2]]
 }
+
+/// Kitty modifier bits for the lock keys of an X11 modifier mask.
+pub fn kitty_locks(state: u32) -> u8 {
+    64 * u8::from(state & XKB_MOD_LOCK != 0) + 128 * u8::from(state & XKB_MOD_NUM != 0)
+}

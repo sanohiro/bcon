@@ -88,7 +88,7 @@ mod tests {
             action,
             time_usec: 0,
             keysym: 0,
-            xkb_state: 0,
+            xkb_state: 0, locks: 0,
             utf8: "".into(),
             is_press: action != KeyAction::Release,
             mods_ctrl: true,

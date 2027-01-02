@@ -640,7 +640,7 @@ fn repeat_after_preedit_is_exhausted_reaches_the_terminal() {
     let mut keys = std::collections::HashSet::new();
     let mut key = RawKeyEvent {
         alternate: None, keypad: None, num_lock: false, mods_super: false,
-        repeat_chord_changed: false, keysym: 0xff08, keycode: 14, xkb_state: 0,
+        repeat_chord_changed: false, keysym: 0xff08, keycode: 14, xkb_state: 0, locks: 0,
         utf8: "".into(), is_press: true, action: KeyAction::Press, time_usec: 0,
         mods_shift: false, mods_ctrl: false, mods_alt: false,
     };
@@ -1256,7 +1256,7 @@ mod launcher_tests {
             assert!(client.send_key(&RawKeyEvent {
                 alternate: None,
                 keypad: None, num_lock: false, mods_super: false, repeat_chord_changed: false,
-                keysym: if space { 0x20 } else { b'k' as u32 }, keycode: 57, xkb_state: 0, utf8: " ".into(),
+                keysym: if space { 0x20 } else { b'k' as u32 }, keycode: 57, xkb_state: 0, locks: 0, utf8: " ".into(),
                 is_press: true, action: KeyAction::Press, time_usec: 0,
                 mods_shift: false, mods_ctrl: false, mods_alt: false,
             }));
@@ -1406,7 +1406,7 @@ mod launcher_tests {
         event_tx.send(ImeEvent::UnhandledKey(RawKeyEvent {
             alternate: None,
             keypad: None, num_lock: false, mods_super: false, repeat_chord_changed: false,
-            keysym: b'a' as u32, keycode: 30, xkb_state: 0, utf8: "a".into(),
+            keysym: b'a' as u32, keycode: 30, xkb_state: 0, locks: 0, utf8: "a".into(),
             is_press: true, action: KeyAction::Press, time_usec: 0,
             mods_shift: false, mods_ctrl: false, mods_alt: false,
         })).unwrap();

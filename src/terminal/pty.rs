@@ -697,7 +697,7 @@ impl Pty {
                 let session = unsafe { libc::tcgetsid(self.master_fd()) };
                 let _ = for_group_member(group, |pid| {
                     if let Some(job) = ForegroundJob::open(pid, group, session) {
-                        let _ = tx.send(Reap::Foreground(job));
+                        let _ = tx.send(Reap::Foreground(job, self.exit_grace));
                     }
                     true
                 });
@@ -987,8 +987,8 @@ impl ForegroundJob {
 }
 
 enum Reap {
-    Foreground(ForegroundJob),
-    /// A process and how long it may take once bcon or the login ends
+    // Both with the time they may take once bcon or the login ends
+    Foreground(ForegroundJob, std::time::Duration),
     Child(Pid, std::time::Duration),
     Finish(std::sync::mpsc::Sender<()>),
 }
@@ -1027,7 +1027,7 @@ fn reaper() -> &'static Option<std::sync::mpsc::Sender<Reap>> {
             .name("bcon-reap".into())
             .spawn(move || {
                 let mut children: Vec<(Pid, Duration, Option<Instant>)> = Vec::new();
-                let mut jobs: Vec<(ForegroundJob, Instant)> = Vec::new();
+                let mut jobs: Vec<(ForegroundJob, Duration, Instant)> = Vec::new();
                 let mut finishing = Vec::new();
                 loop {
                     let idle = children.is_empty() && jobs.is_empty();
@@ -1040,23 +1040,21 @@ fn reaper() -> &'static Option<std::sync::mpsc::Sender<Reap>> {
                             Err(RecvTimeoutError::Disconnected) => break,
                         }
                     };
-                    let grace = if finishing.is_empty() { CLOSE_GRACE } else { EXIT_GRACE };
+                    let grace = |exit| if finishing.is_empty() { CLOSE_GRACE } else { exit };
                     match msg {
                         Some(Reap::Child(pid, exit_grace)) => {
-                            let grace = if finishing.is_empty() { CLOSE_GRACE } else { exit_grace };
-                            children.push((pid, exit_grace, Some(Instant::now() + grace)))
+                            children.push((pid, exit_grace, Some(Instant::now() + grace(exit_grace))))
                         }
-                        Some(Reap::Foreground(job)) => {
-                            jobs.push((job, Instant::now() + grace));
+                        Some(Reap::Foreground(job, exit_grace)) => {
+                            jobs.push((job, exit_grace, Instant::now() + grace(exit_grace)));
                         }
                         Some(Reap::Finish(done)) => {
                             finishing.push(done);
                             let now = Instant::now();
-                            let end = now + EXIT_GRACE;
                             for (_, exit_grace, deadline) in &mut children {
                                 *deadline = deadline.map(|at| at.min(now + *exit_grace));
                             }
-                            for (_, deadline) in &mut jobs { *deadline = (*deadline).min(end); }
+                            for (_, exit_grace, deadline) in &mut jobs { *deadline = (*deadline).min(now + *exit_grace); }
                         }
                         None if idle => break,
                         None => {}
@@ -1078,7 +1076,7 @@ fn reaper() -> &'static Option<std::sync::mpsc::Sender<Reap>> {
                         }
                         true
                     });
-                    jobs.retain(|(job, deadline)| {
+                    jobs.retain(|(job, _, deadline)| {
                         if Instant::now() >= *deadline {
                             job.expire();
                             return false;
@@ -1242,7 +1240,7 @@ mod tests {
         let session = nix::unistd::getsid(None)?.as_raw();
         assert!(ForegroundJob::open(pid, pid, session + 1).is_none());
         if let Some(job) = ForegroundJob::open(pid, pid, session) {
-            reaper().as_ref().unwrap().send(Reap::Foreground(job)).unwrap();
+            reaper().as_ref().unwrap().send(Reap::Foreground(job, EXIT_GRACE)).unwrap();
             finish_reaping();
             use std::os::unix::process::ExitStatusExt;
             assert_eq!(child.wait()?.signal(), Some(libc::SIGKILL));
