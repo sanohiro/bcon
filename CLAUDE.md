@@ -132,6 +132,12 @@ src/
 ├── pane_view.rs          # Backgrounds, text, lines and images of a pane
 ├── cell_ink.rs           # Ink of single cells, also under the cursor
 ├── overlay.rs            # Bars, notifications, tabs, cursor over the panes
+├── ui/
+│   ├── mod.rs            # Input state, prompts, what a turn hands to the handlers
+│   ├── bindings.rs       # Shortcuts and key tables
+│   ├── keys.rs           # Keys: panel, panes, tabs, copy mode, search, sending
+│   ├── mouse.rs          # Pointer, drags, clicks, wheel, touchpad gestures
+│   └── tests.rs          # Operations from the event to the result
 ├── config/
 │   ├── mod.rs            # Configuration, keybinds, presets
 │   ├── layer.rs          # Key presets, names from 1.x, key precedence

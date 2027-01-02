@@ -13,8 +13,13 @@ not change. Small commits, the branch stays releasable after each.
    cells by `src/cell_ink.rs`. 168 scenes and the last frames of 900 random
    sessions have the same bytes as before, partial frames match full ones and
    bcon executes 0.02% more instructions in the same benchmark.
-3. Keys, mouse and touchpad into functions by role. First add a test that
-   records and compares the results of key and mouse operations.
+3. Done: keys, mouse and touchpad are in `src/ui`. `Ui` holds what input
+   changes, `Turn` what stays the same during a turn, and a handler answers with
+   a `Flow` that the main loop carries out (font size, console switch, exit).
+   4000 random sessions of keys, clicks, drags, wheel, touchpad and gestures
+   gave the same state and the same bytes to the applications as the old loop.
+   Not reached there: libseat, the hardware cursor, a service as root and a busy
+   input method. `src/ui/tests.rs` has the operations to keep.
 4. **Open, for another machine:** display switching, resume, VT switches and
    login handling in the main loop. The user wants to do this on a Linux machine
    with KVM, where the QEMU cases can check it. Do not start it here. Run
@@ -51,7 +56,7 @@ wait for its release.
 - Done: a click in a command line moves the cursor (`Terminal::click_prompt`),
   by `click_events` or arrow keys. Checked with bash. Fish and zsh were not
   available on the VM.
-- Done: key tables (`[key_tables.NAME]`, `KeyTable` in `src/main.rs`) and
+- Done: key tables (`[key_tables.NAME]`, `KeyTable` in `src/ui/bindings.rs`) and
   `keybinds.preset = "none"`, requested in issue #156. While a table is active
   its `Bindings` replace the normal ones in the event loop. Decisions and
   checks are in [the notes](research/keytables.ja.md). A table opened during IME
@@ -147,8 +152,8 @@ changes and the rejected ones. All judgments used screenshots, not a panel.
 
 - Ligature pieces: `pieces_join` in `src/font/shaper.rs`. Joined glyphs have
   their own atlas entries, stretched to the rounded cell (`GlyphKey::joined`).
-- Underline gaps: `clear_spans` and `keep_line` in `src/main.rs`.
-- Dim text keeps two thirds of its contrast (`faint` in `src/main.rs`).
+- Underline gaps: `clear_spans` and `keep_line` in `src/cell_ink.rs`.
+- Dim text keeps two thirds of its contrast (`faint` in `src/cell_ink.rs`).
 - Icons of Mono Nerd Fonts: `widen_icon` in `src/font/lcd_atlas.rs`.
 - Generated symbols: `src/drawing/blocks.rs` and `src/drawing/branch.rs`.
 - On January 1, 861 unit and two CLI tests passed on ARM64 (root and user) and

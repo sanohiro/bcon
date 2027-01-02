@@ -1377,6 +1377,14 @@ impl Terminal {
         Self::from_grid(grid, 0, 0, Pty::detached())
     }
 
+    /// Also returns a file with the input that the application would get
+    #[cfg(test)]
+    pub(crate) fn test_with_sink(cols: usize, rows: usize) -> (Self, std::fs::File) {
+        let sink = tempfile::tempfile().unwrap();
+        let pty = Pty::with_sink(sink.try_clone().unwrap());
+        (Self::from_grid(Grid::with_scrollback(cols, rows, 1000), 0, 0, pty), sink)
+    }
+
     fn from_grid(grid: Grid, cell_width: u32, cell_height: u32, pty: Pty) -> Self {
         Self {
             grid,
