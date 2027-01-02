@@ -2542,11 +2542,103 @@ fn glyph_batches_match_single_glyphs() {
 #[test]
 #[ignore = "requires Mesa surfaceless EGL and the fonts of a desktop"]
 fn bench_pane_build() {
+    pane_bench::<1920, 1080>(false);
+}
+
+/// GPU timeline intervals, without a window system or scanout. The driver
+/// may include idle time between commands in a query.
+#[test]
+#[ignore = "requires GLES3, EXT_disjoint_timer_query and desktop fonts"]
+fn bench_gpu_timers() {
+    pane_bench::<1920, 1080>(true);
+    pane_bench::<3840, 2160>(true);
+}
+
+fn gpu_samples(gl: &glow::Context, name: &str, mut draw: impl FnMut()) {
+    const DISJOINT: u32 = 0x8fbb;
+    // SAFETY: the caller has a current GLES3 context with the timer extension.
+    // Read results only after submitting a batch to avoid a stall per draw.
+    unsafe {
+        assert_eq!(gl.get_error(), glow::NO_ERROR);
+        let queries: Vec<_> = (0..8).map(|_| gl.create_query().unwrap()).collect();
+        let mut gpu = Vec::new();
+        let mut wall = Vec::new();
+        for batch in 0..9 {
+            gl.finish();
+            gl.get_parameter_i32(DISJOINT);
+            let start = Instant::now();
+            for &query in &queries {
+                gl.begin_query(glow::TIME_ELAPSED, query);
+                draw();
+                gl.end_query(glow::TIME_ELAPSED);
+            }
+            gl.finish();
+            let avg = start.elapsed().as_secs_f64() * 1e6 / queries.len() as f64;
+            let times: Vec<_> = queries.iter().map(|&q|
+                gl.get_query_parameter_u32(q, glow::QUERY_RESULT)).collect();
+            let disjoint = gl.get_parameter_i32(DISJOINT);
+            assert_eq!(gl.get_error(), glow::NO_ERROR, "{name}");
+            if batch != 0 && disjoint == 0 {
+                assert!(!times.contains(&u32::MAX), "timer overflow");
+                gpu.extend(times);
+                wall.push(avg);
+            }
+        }
+        for q in queries { gl.delete_query(q); }
+        gpu.sort_unstable();
+        wall.sort_unstable_by(f64::total_cmp);
+        assert!(gpu.len() >= 32 && gpu[gpu.len()/2] > 0, "invalid GPU timer for {name}");
+        eprintln!("{name:20} n={} GPU p50 {:.2} p95 {:.2} batch wall/frame {:.2} us",
+            gpu.len(), gpu[gpu.len()/2] as f64 / 1e3, gpu[gpu.len()*95/100] as f64 / 1e3, wall[wall.len()/2]);
+    }
+}
+
+fn gpu_transfers(gl: &glow::Context, w: u32, h: u32) {
+    use crate::terminal::{Terminal, TerminalImage};
+    let frame = crate::gpu::Fbo::new(gl, w, h).unwrap();
+    let spare = frame.spare(gl).unwrap();
+    frame.clear(gl, 0., 1., 0., 1.);
+    gpu_samples(gl, "scroll copy", || {
+        spare.copy_rows(gl, &frame, (0, 0, w as i32, h as i32), 20, Some((0., 0., 0.)));
+    });
+    gpu_samples(gl, "split scroll copy", || {
+        spare.copy_rows(gl, &frame, (0, 0, w as i32 / 2, h as i32), 20, None);
+    });
+    gpu_samples(gl, "full blit", || frame.blit_to_screen(gl, w, h, None));
+    spare.destroy(gl);
+    frame.destroy(gl);
+
+    let mut renderer = crate::gpu::ImageRenderer::new(gl).unwrap();
+    for (iw, ih) in [(640, 360), (w, h)] {
+        let mut term = Terminal::for_test(80, 40);
+        let id = 42;
+        term.images.insert(TerminalImage::new(id, iw, ih, [15, 30, 55, 255].repeat((iw * ih) as usize)));
+        let mut tone = 0;
+        for (label, damage) in [("cached", None), ("patch", Some([0, 0, 64, 40])), ("full", Some([0, 0, iw, ih]))] {
+            gpu_samples(gl, &format!("{iw}x{ih} {label}"), || {
+                if damage.is_some() {
+                    tone += 1;
+                    term.bench_edit(id, [0, 0, 1, 1], [tone, 30, 55, 255], damage);
+                }
+                renderer.sync_textures(gl, |_, _| Some(damage.is_some()));
+                renderer.begin();
+                renderer.draw_uv(crate::gpu::image_key(1, id), [0., 0., iw as f32, ih as f32],
+                    (0., 0., 1., 1.), None);
+                renderer.flush(gl, w, h, &term.images);
+            });
+            let pixels = read_pixels(gl, w, h);
+            let offset = ((h - 1) * w * 4) as usize;
+            assert_eq!(pixels[offset], if damage.is_none() { 15 } else { tone });
+        }
+        renderer.invalidate_all(gl);
+    }
+    renderer.destroy(gl);
+}
+
+fn pane_bench<const W: u32, const H: u32>(timers: bool) {
     use crate::font::{fontconfig::{FontFinder, FontMatch}, freetype::FaceSource, shaper::TextShaper, FtFont};
     use crate::{pane, pane_view};
     use std::hash::Hasher;
-    const W: u32 = 1920;
-    const H: u32 = 1080;
     let pick = |seed: &mut u32, from: &[&str]| {
         *seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
         from[(*seed >> 8) as usize % from.len()].to_owned()
@@ -2577,6 +2669,16 @@ fn bench_pane_build() {
     let gl = &unsafe {
         glow::Context::from_loader_function(|name| egl.get_proc_address(name).map_or(std::ptr::null(), |f| f as *const _))
     };
+    if timers {
+        // SAFETY: the pbuffer context is current for this benchmark.
+        let renderer = unsafe { gl.get_parameter_string(glow::RENDERER) };
+        eprintln!("{W}x{H} Renderer {renderer}");
+        if let Ok(required) = std::env::var("BCON_EXPECT_RENDERER") {
+            assert!(renderer.contains(&required), "expected {required}");
+        }
+        assert!(gl.supported_extensions().contains("GL_EXT_disjoint_timer_query"));
+        gpu_transfers(gl, W, H);
+    }
     let (mode, size) = (LcdMode::Grayscale, 16);
     let finder = FontFinder::new().unwrap();
     let load = |face: FontMatch| FtFont::load(FaceSource::File(face), size, mode, LcdFilterMode::Default, None, HintingMode::Light).unwrap();
@@ -2622,6 +2724,14 @@ fn bench_pane_build() {
             gl.clear(glow::COLOR_BUFFER_BIT);
         }
         painter.draw(&pane, &view);
+        if timers {
+            gpu_samples(gl, name, || {
+                // SAFETY: clear the current pbuffer before each full redraw.
+                unsafe { gl.clear(glow::COLOR_BUFFER_BIT); }
+                painter.draw(&pane, &view);
+            });
+            continue;
+        }
         let mut hash = std::hash::DefaultHasher::new();
         let pixels = read_pixels(gl, W, H);
         hash.write(&pixels);

@@ -534,6 +534,17 @@ to check Super+Ctrl+0 alongside the Ctrl+0 binding, keypad press/release reports
 paste bytes, stationary edge scrolling, and ordinary horizontal selections.
 The drag case checks every copied line, including those outside the viewport.
 
+Run `cargo test --locked --release --bin bcon bench_gpu_timers -- --ignored --nocapture`
+on a surfaceless GLES3 driver with `GL_EXT_disjoint_timer_query`. Set
+`BCON_EXPECT_RENDERER` to a substring of the expected driver name to catch
+software fallback. This test measures warmed full-pane redraws, scroll
+copies, blits and RGBA image updates at 1080p and 4K. Each batch submits
+eight operations before waiting. GPU intervals can include idle time.
+The wall figure includes CPU work and completion, averaged per operation.
+Neither figure includes KMS presentation. `BCON_BENCH_ONLY` filters text
+cases only. Run without other GPU benchmarks and check GPU clock changes
+before comparing results.
+
 Set `BCON_TEST_DAMAGE_PNG=damage.png` when running the ignored `bench_gpu_text`
 test to save the updated region in blue for each ASCII edit. The test compares
 the full RGBA target with a fresh repaint before adding the tint.
