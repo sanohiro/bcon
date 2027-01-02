@@ -7,6 +7,10 @@ See [measurements, test coverage and hardware limits](research/x64-2x.ja.md).
 The first key could wait behind fcitx5 focus while Mozc loaded. The initial
 user session now prepares an unfocused context during GPU startup.
 BCON_LATENCY=1 reports the focus duration separately from key replies.
+The [follow-up CPU profiles and input measurements](research/x64-speed-2x.ja.md)
+cover x86 glyph placement, shaping, IME focus and AVX2 Sixel decoding.
+The startup runner now keeps the guest log and frame if a first-key echo
+times out. One baseline warmup timed out under concurrent VM load.
 No version bump, release or tag was requested. The remaining main loop split
 below is a separate task.
 
