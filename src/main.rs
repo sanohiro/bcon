@@ -1686,7 +1686,7 @@ Install seatd/logind or run as root (or set BCON_BACKEND=vt when root). Error: {
     let mut idle_fds = Vec::new();
     // Descriptors that had nothing to read when the last wait ended. Asking
     // each of them again would delay every key.
-    let mut last_quiet = Vec::new();
+    let (mut quiet, mut last_quiet) = (Vec::<i32>::new(), Vec::new());
 
     // Pane that owns the pointer state. A drag ends where it started.
     let mut mouse_pane: Option<pane::PaneId> = None;
@@ -1797,7 +1797,8 @@ Install seatd/logind or run as root (or set BCON_BACKEND=vt when root). Error: {
     utils::priority::raise_thread("main");
     'main_loop: loop {
         // Only a turn that directly follows the wait can rely on it.
-        let quiet: Vec<i32> = std::mem::take(&mut last_quiet);
+        std::mem::swap(&mut quiet, &mut last_quiet);
+        last_quiet.clear();
         let gl = renderer.gl();
         // Adjust available rect for tab bar (when 2+ tabs, reserve space at bottom)
         let tab_bar_visible = tab_mgr.tab_count() > 1;

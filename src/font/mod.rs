@@ -14,6 +14,7 @@ mod curves;
 pub mod emoji;
 pub mod fontconfig;
 pub mod freetype;
+mod glyph_table;
 mod han;
 mod helpers;
 pub mod lcd_atlas;

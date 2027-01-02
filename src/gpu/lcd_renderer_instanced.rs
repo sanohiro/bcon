@@ -351,6 +351,22 @@ use super::MAX_TEXT_QUADS;
 const CURVE_TONE: f32 = 2.0;
 const CELL_MASK: f32 = 3.0;
 
+/// `x.round()` for a position on the screen. Plain x86-64 has no such
+/// instruction and would call libm twice for every glyph.
+#[inline(always)]
+fn round_px(x: f32) -> f32 {
+    #[cfg(target_arch = "x86_64")]
+    {
+        use std::arch::x86_64::{_mm_cvttss_si32, _mm_set_ss};
+        // SAFETY: SSE2 is part of x86-64. Values out of range do not trap.
+        let whole = unsafe { _mm_cvttss_si32(_mm_set_ss(x)) } as f32;
+        let rest = x - whole;
+        whole + (rest >= 0.5) as i32 as f32 - (rest <= -0.5) as i32 as f32
+    }
+    #[cfg(not(target_arch = "x86_64"))]
+    x.round()
+}
+
 /// Center of the reserved solid texel
 const SOLID: [u16; 4] = [1, 1, 0, 0];
 
@@ -806,8 +822,8 @@ impl LcdTextRendererInstanced {
         }
 
         // Position and size
-        let gx = (x + glyph.bearing_x).round();
-        let gy = (y - bearing_y).round();
+        let gx = round_px(x + glyph.bearing_x);
+        let gy = round_px(y - bearing_y);
 
         let gw = glyph.width as f32;
         let gh = glyph.height as f32;
@@ -893,22 +909,27 @@ impl LcdTextRendererInstanced {
     /// Add a border character made of straight lines, if this is one
     pub fn push_box_lines(&mut self, ch: char, [x, y, w, h]: [f32; 4], light: f32, color: [f32; 4], atlas: &LcdGlyphAtlas) -> bool {
         let shape = self.box_lines.get(ch, w, h, atlas.cell_width, light);
-        for &[dx, dy, w, h] in shape.rects() { self.push_line(x + dx, y + dy, w, h, color, atlas); }
+        for &[dx, dy, w, h] in shape.rects() {
+            // Only a line from the left edge can continue the cell before it.
+            if dx != 0. || !self.extend_line(x, y + dy, w, h, color) { self.push_rect(x + dx, y + dy, w, h, color, atlas); }
+        }
         !shape.rects().is_empty()
     }
 
-    /// Continue the same line from the cell before it, or start a new one.
-    fn push_line(&mut self, x: f32, y: f32, w: f32, h: f32, color: [f32; 4], atlas: &LcdGlyphAtlas) {
+    /// Continue the same opaque line that ends at `x`.
+    fn extend_line(&mut self, x: f32, y: f32, w: f32, h: f32, color: [f32; 4]) -> bool {
         // A double line has two rails for each cell.
-        let len = self.instances.len();
-        for line in self.instances[len.saturating_sub(2)..].iter_mut().rev() {
-            if line.atlas != SOLID || line.fg != color || color[3] != 1. { break; }
-            if line.rect[1] == y && line.rect[3] == h && line.rect[0] + line.rect[2] == x {
+        let start = self.instances.len().saturating_sub(2);
+        for line in self.instances[start..].iter_mut().rev() {
+            if line.rect[1] == y && line.rect[3] == h && line.rect[0] + line.rect[2] == x
+                && line.atlas == SOLID && line.fg == color && color[3] == 1.
+            {
                 line.rect[2] += w;
-                return;
+                return true;
             }
+            if line.atlas != SOLID { break; }
         }
-        self.push_rect(x, y, w, h, color, atlas);
+        false
     }
 
     /// Add rectangle with specific background
@@ -1150,3 +1171,18 @@ impl LcdTextRendererInstanced {
 }
 
 use super::bytemuck_cast_slice;
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn positions_round_like_the_standard_library() {
+        for bits in (0..8192f32.to_bits()).step_by(97) {
+            let x = f32::from_bits(bits);
+            for x in [x, -x] { assert_eq!(super::round_px(x), x.round(), "{x}"); }
+        }
+        for half in -20000..20000 {
+            let x = half as f32 / 2.;
+            for x in [x, x.next_up(), x.next_down()] { assert_eq!(super::round_px(x), x.round(), "{x}"); }
+        }
+    }
+}

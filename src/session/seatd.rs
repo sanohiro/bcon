@@ -35,6 +35,8 @@ struct SeatState {
 pub struct SeatSession {
     /// libseat handle
     seat: Seat,
+    /// The connection to the seat daemon, the same one for the whole session
+    fd: Option<RawFd>,
     /// The last dispatch found nothing and libseat has not been called since.
     settled: bool,
     /// Shared state (kept for callback lifetime)
@@ -96,6 +98,7 @@ impl SeatSession {
             event_rx,
             devices: HashMap::new(),
             settled: false,
+            fd: None,
         })
     }
 
@@ -122,8 +125,10 @@ impl SeatSession {
 
     /// Get pollable file descriptor for event loop integration
     pub fn get_fd(&mut self) -> Result<RawFd> {
-        let borrowed_fd = self.seat.get_fd().context("Failed to get seat fd")?;
-        Ok(borrowed_fd.as_raw_fd())
+        if let Some(fd) = self.fd { return Ok(fd); }
+        let fd = self.seat.get_fd().context("Failed to get seat fd")?.as_raw_fd();
+        self.fd = Some(fd);
+        Ok(fd)
     }
 
     /// Dispatch pending events. `quiet` says that the descriptor has just been

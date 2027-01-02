@@ -461,12 +461,13 @@ impl PanePainter<'_, '_> {
             for col in 0..grid.cols() {
                 let cell = cells.get(col).unwrap_or_else(|| Cell::empty_ref());
                 if cell.width == 0 { continue; }
-                if previous.is_some_and(|p| cell.grapheme.len() == 1 && cell.bg == p.bg && cell.fg == p.fg
+                let same = previous.is_some_and(|p| cell.bg == p.bg && cell.fg == p.fg
                     && cell.attrs == p.attrs && cell.hyperlink.is_none()
-                    && cell.underline_style == UnderlineStyle::None)
-                {
-                    continue;
-                }
+                    && cell.underline_style == UnderlineStyle::None);
+                if same && cell.grapheme.len() == 1 { continue; }
+                let ch = cell.ch();
+                let letter = is_letter(ch);
+                if same && letter { continue; }
                 previous = uniform.then_some(cell);
 
                 if cell.underline_style != UnderlineStyle::None || cell.hyperlink.is_some() {
@@ -476,8 +477,7 @@ impl PanePainter<'_, '_> {
 
                 // Powerline symbols and block elements have empty
                 // parts. The text pass paints the background of their cells.
-                let ch = cell.ch();
-                if !is_letter(ch) && is_transition_char(ch) && ink_visible(cell.attrs, scene.blink_visible) {
+                if !letter && is_transition_char(ch) && ink_visible(cell.attrs, scene.blink_visible) {
                     previous = None;
                     if let Some((start, color)) = run.take() { flush(start, col, color, f32::floor); }
                     continue;

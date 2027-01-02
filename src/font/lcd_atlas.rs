@@ -6,6 +6,7 @@ use log::{debug, info, warn};
 use smol_str::SmolStr;
 type HashMap<K, V> = std::collections::HashMap<K, V, foldhash::fast::RandomState>;
 
+use super::glyph_table::GlyphTable;
 use super::freetype::{FtFont, FtGlyph, HintingMode, LcdFilterMode, LcdMode, NerdSymbol, SubpixelPhase};
 use crate::drawing::cell_mask::Shape;
 
@@ -22,10 +23,9 @@ pub struct GlyphKey {
     pub joined: bool,
 }
 
-// Looked up for every drawn glyph, so mix all fields in one step.
-impl std::hash::Hash for GlyphKey {
-    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
-        state.write_u32(u32::from(self.joined) << 24 | u32::from(self.font_idx) << 16 | u32::from(self.glyph_id));
+impl From<GlyphKey> for u32 {
+    fn from(key: GlyphKey) -> Self {
+        Self::from(key.font_idx) << 17 | Self::from(key.joined) << 16 | Self::from(key.glyph_id)
     }
 }
 
@@ -436,7 +436,7 @@ pub struct LcdGlyphAtlas {
     full: bool,
     texture: glow::Texture,
     /// Glyphs without subpixel phase (backward compatible)
-    glyphs: HashMap<char, GlyphInfo>,
+    glyphs: GlyphTable,
     tofu_aliases: TofuAliases,
     ascii: [Option<GlyphInfo>; 128],
     /// None marks a symbol that already fits its cell.
@@ -446,15 +446,15 @@ pub struct LcdGlyphAtlas {
     clusters: HashMap<(SmolStr, FontStyle), Option<Vec<GlyphInfo>>>,
     /// Glyphs with subpixel phase (1/3px precision)
     phased_glyphs: HashMap<PhasedGlyphKey, GlyphInfo>,
-    glyph_id_map: HashMap<GlyphKey, GlyphInfo>,
+    glyph_id_map: GlyphTable,
     /// Bold glyphs (synthetic embolden)
-    bold_glyphs: HashMap<char, GlyphInfo>,
+    bold_glyphs: GlyphTable,
     bold_phased_glyphs: HashMap<PhasedGlyphKey, GlyphInfo>,
     /// Italic glyphs (synthetic shear)
-    italic_glyphs: HashMap<char, GlyphInfo>,
+    italic_glyphs: GlyphTable,
     italic_phased_glyphs: HashMap<PhasedGlyphKey, GlyphInfo>,
     /// Bold+Italic glyphs
-    bold_italic_glyphs: HashMap<char, GlyphInfo>,
+    bold_italic_glyphs: GlyphTable,
     bold_italic_phased_glyphs: HashMap<PhasedGlyphKey, GlyphInfo>,
     pub atlas_width: u32,
     pub atlas_height: u32,
@@ -555,7 +555,7 @@ impl LcdGlyphAtlas {
         let format = AtlasFormat::for_context(gl, lcd_mode);
         let mut atlas_data = format.empty(atlas_width);
 
-        let mut glyphs = HashMap::default();
+        let mut glyphs = GlyphTable::default();
 
         // Shelf packing initial position
         let pad = GLYPH_GAP;
@@ -625,7 +625,7 @@ impl LcdGlyphAtlas {
 
         Ok(Self {
             texture,
-            ascii: std::array::from_fn(|b| glyphs.get(&(b as u8 as char)).copied()),
+            ascii: std::array::from_fn(|b| glyphs.get(b as u32).copied()),
             glyphs,
             tofu_aliases: Default::default(),
             fitted_icons: HashMap::default(),
@@ -634,12 +634,12 @@ impl LcdGlyphAtlas {
             clusters: HashMap::default(),
             full: false,
             phased_glyphs: HashMap::default(),
-            glyph_id_map: HashMap::default(),
-            bold_glyphs: HashMap::default(),
+            glyph_id_map: GlyphTable::default(),
+            bold_glyphs: GlyphTable::default(),
             bold_phased_glyphs: HashMap::default(),
-            italic_glyphs: HashMap::default(),
+            italic_glyphs: GlyphTable::default(),
             italic_phased_glyphs: HashMap::default(),
-            bold_italic_glyphs: HashMap::default(),
+            bold_italic_glyphs: GlyphTable::default(),
             bold_italic_phased_glyphs: HashMap::default(),
             atlas_width,
             atlas_height,
@@ -775,7 +775,7 @@ impl LcdGlyphAtlas {
     pub(crate) fn assert_same_glyphs(&self, other: &Self) {
         // The order in the atlas may differ, but neither ink nor placement.
         let glyph = |atlas: &Self, ch| {
-            let info = atlas.glyphs[ch];
+            let info = *atlas.glyphs.get(ch).unwrap();
             let bytes = AtlasFormat::new(atlas.lcd_mode).channels;
             let [x, y, w, h] = info.atlas.map(|v| usize::from(v) / 2);
             let ink: Vec<u8> = (y..y + h).flat_map(|row| {
@@ -785,7 +785,7 @@ impl LcdGlyphAtlas {
             (format!("{:?}", GlyphInfo { atlas: [0; 4], ..info }), ink)
         };
         assert_eq!(self.glyphs.len(), other.glyphs.len());
-        for ch in self.glyphs.keys() { assert!(glyph(self, ch) == glyph(other, ch), "{ch}"); }
+        for ch in self.glyphs.keys() { assert!(glyph(self, ch) == glyph(other, ch), "{ch:x}"); }
     }
 
     /// Whether a CJK glyph was prepared since the last call.
@@ -867,7 +867,7 @@ impl LcdGlyphAtlas {
                 // All fallbacks exhausted - use tofu
                 if ch != TOFU {
                     self.ensure_glyph(TOFU);
-                    if let Some(&tofu) = self.glyphs.get(&TOFU) {
+                    if let Some(&tofu) = self.glyphs.get(TOFU) {
                         if ch.is_ascii() {
                             self.ascii[ch as usize] = Some(tofu);
                         } else {
@@ -902,7 +902,7 @@ impl LcdGlyphAtlas {
         let result = self.fit_icon(ch);
         // A missing icon uses no atlas space, even if the fallback
         // fonts also lack the white square. Don't cache those misses.
-        if !self.full && (result.is_some() || self.glyphs.contains_key(&ch)) {
+        if !self.full && (result.is_some() || self.glyphs.contains(ch)) {
             self.fitted_icons.insert(ch, result);
         }
         result
@@ -915,7 +915,7 @@ impl LcdGlyphAtlas {
             return info;
         }
         let result = self.widen_icon(ch);
-        if !self.full && (result.is_some() || self.glyphs.contains_key(&ch)) {
+        if !self.full && (result.is_some() || self.glyphs.contains(ch)) {
             self.wide_icons.insert(ch, result);
         }
         result
@@ -1126,8 +1126,8 @@ impl LcdGlyphAtlas {
         if ch.is_ascii() {
             self.ascii[ch as usize].as_ref()
         } else {
-            self.glyphs.get(&ch).or_else(|| {
-                if self.tofu_aliases.contains(ch, FontStyle::Regular) { self.glyphs.get(&TOFU) } else { None }
+            self.glyphs.get(ch).or_else(|| {
+                if self.tofu_aliases.contains(ch, FontStyle::Regular) { self.glyphs.get(TOFU) } else { None }
             })
         }
     }
@@ -1254,7 +1254,7 @@ impl LcdGlyphAtlas {
         }
 
         // Non-phased glyph: check if already cached
-        let has_base = self.styled_maps(style).0.contains_key(&ch);
+        let has_base = self.styled_maps(style).0.contains(ch);
         if !has_base && !self.tofu_aliases.contains(ch, style) {
             let ft_glyph = self.rasterize_styled_from_chain(ch, style);
             if let Some(g) = ft_glyph {
@@ -1320,7 +1320,7 @@ impl LcdGlyphAtlas {
         }
 
         glyphs
-            .get(&ch)
+            .get(ch)
             .or_else(|| self.get_glyph_phased(ch, x_frac))
     }
 
@@ -1329,7 +1329,7 @@ impl LcdGlyphAtlas {
         &self,
         style: FontStyle,
     ) -> (
-        &HashMap<char, GlyphInfo>,
+        &GlyphTable,
         &HashMap<PhasedGlyphKey, GlyphInfo>,
     ) {
         match style {
@@ -1345,7 +1345,7 @@ impl LcdGlyphAtlas {
         &mut self,
         style: FontStyle,
     ) -> (
-        &mut HashMap<char, GlyphInfo>,
+        &mut GlyphTable,
         &mut HashMap<PhasedGlyphKey, GlyphInfo>,
     ) {
         match style {
@@ -1670,7 +1670,7 @@ impl LcdGlyphAtlas {
 
     /// Resolve a shaped glyph with one lookup on the common cache hit.
     pub fn resolve_glyph_id(&mut self, key: GlyphKey) -> Option<GlyphInfo> {
-        if let Some(info) = self.glyph_id_map.get(&key) {
+        if let Some(info) = self.glyph_id_map.get(key) {
             return Some(*info);
         }
         self.ensure_glyph_id(key);
@@ -1679,7 +1679,7 @@ impl LcdGlyphAtlas {
 
     /// Rasterizes from the selected face using glyph ID and caches in glyph_id_map
     pub fn ensure_glyph_id(&mut self, key: GlyphKey) {
-        if self.full || self.glyph_id_map.contains_key(&key) {
+        if self.full || self.glyph_id_map.contains(key) {
             return;
         }
 
@@ -1700,7 +1700,7 @@ impl LcdGlyphAtlas {
 
     /// Get cached glyph by glyph ID
     pub fn get_glyph_by_id(&self, key: &GlyphKey) -> Option<&GlyphInfo> {
-        self.glyph_id_map.get(key)
+        self.glyph_id_map.get(*key)
     }
 
     pub fn bind(&self, gl: &glow::Context, unit: u32) {
@@ -2183,7 +2183,7 @@ mod tests {
             assert_eq!(atlas.glyphs.len(), count);
             assert!(atlas.fitted_icons.is_empty());
             for style in [Bold, Italic, BoldItalic] {
-                assert!(atlas.styled_maps(style).0.is_empty());
+                assert!(atlas.styled_maps(style).0.len() == 0);
             }
             atlas.resize(20.);
             assert!(atlas.get_glyph(missing[0]).is_none());

@@ -2453,8 +2453,13 @@ fn bench_new_glyphs() {
             }
             for (name, style) in [("bold", FontStyle::Bold), ("italic", FontStyle::Italic), ("bold italic", FontStyle::BoldItalic)] {
                 let start = Instant::now();
+                atlas.ensure_glyph_styled('A', style, 0.);
+                let latin = start.elapsed();
+                atlas.ensure_glyph_styled('一', style, 0.);
+                let first = start.elapsed() - latin;
                 for ch in ('一'..='鿿').step_by(20) { atlas.ensure_glyph_styled(ch, style, 0.); }
-                eprintln!("{size}px {name} kanji: 1050 glyphs {:.2} ms", start.elapsed().as_secs_f64() * 1e3);
+                eprintln!("{size}px {name}: first Latin {:.2} ms, first kanji {:.2}, 1050 kanji {:.2}",
+                    latin.as_secs_f64() * 1e3, first.as_secs_f64() * 1e3, start.elapsed().as_secs_f64() * 1e3);
             }
             let mut emoji = EmojiAtlas::new(None);
             let mut times: Vec<_> = ('\u{1f600}'..='\u{1f64f}').map(|ch| {
