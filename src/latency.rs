@@ -265,7 +265,7 @@ pub fn flip_done() {
 
 // Keep nested initialization markers local to their thread. Workers transfer
 // their buffers at join. No clock reads or allocation with tracing disabled.
-type Marks = Vec<(std::borrow::Cow<'static, str>, u128)>;
+pub type Marks = Vec<(std::borrow::Cow<'static, str>, u128)>;
 thread_local! {
     static STAGES: RefCell<Option<(Instant, Marks)>> = const { RefCell::new(None) };
 }
@@ -318,7 +318,17 @@ fn take_marks() -> Marks {
     STAGES.with(|slot| slot.take().unwrap().1)
 }
 
-pub struct Startup(Option<(Instant, u64)>);
+fn print_marks(mut marks: Marks) {
+    marks.sort_by_key(|&(_, us)| us);
+    for (stage, elapsed) in marks {
+        eprintln!("BCON_STARTUP_US {stage} {elapsed}");
+    }
+}
+
+pub struct Startup {
+    trace: Option<(Instant, u64)>,
+    traced: bool,
+}
 
 pub fn timed<T>(
     clock: Option<Instant>,
@@ -338,11 +348,14 @@ pub fn timed<T>(
 
 impl Startup {
     pub fn clock(&self) -> Option<Instant> {
-        self.0.map(|(start, _)| start)
+        self.trace.map(|(start, _)| start)
     }
 
     pub fn merge(&self, worker: Marks) {
-        if self.0.is_some() {
+        if self.trace.is_none() {
+            // The input devices may be ready only after the first frame.
+            if self.traced { print_marks(worker); }
+        } else {
             STAGES.with(|slot| {
                 let mut trace = slot.borrow_mut();
                 let marks = &mut trace.as_mut().unwrap().1;
@@ -357,31 +370,27 @@ impl Startup {
     }
 
     pub fn new() -> Self {
-        Self(
-            (std::env::var_os("BCON_STARTUP_TIMING").as_deref() == Some("1".as_ref())).then(|| {
-                let start = Instant::now();
-                let epoch = monotonic_usec().unwrap_or_default();
-                collect(start);
-                (start, epoch)
-            }),
-        )
+        let traced = std::env::var_os("BCON_STARTUP_TIMING").as_deref() == Some("1".as_ref());
+        let trace = traced.then(|| {
+            let start = Instant::now();
+            let epoch = monotonic_usec().unwrap_or_default();
+            collect(start);
+            (start, epoch)
+        });
+        Self { trace, traced }
     }
 
     pub fn mark(&self, stage: &'static str) {
-        if self.0.is_some() {
+        if self.trace.is_some() {
             startup_mark(stage);
         }
     }
 
     pub fn finish(&mut self) {
-        if let Some((start, epoch)) = self.0.take() {
+        if let Some((start, epoch)) = self.trace.take() {
             let end = start.elapsed().as_micros();
-            let mut marks = take_marks();
-            marks.sort_by_key(|&(_, us)| us);
             eprintln!("BCON_MAIN_MONOTONIC_US {epoch}");
-            for (stage, elapsed) in marks {
-                eprintln!("BCON_STARTUP_US {stage} {elapsed}");
-            }
+            print_marks(take_marks());
             eprintln!("BCON_STARTUP_US retired {end}");
         }
     }
@@ -391,7 +400,7 @@ impl Startup {
 fn startup_workers_share_epoch_and_keep_first_marker() {
     let start = Instant::now();
     collect(start);
-    let mut trace = Startup(Some((start, 0)));
+    let mut trace = Startup { trace: Some((start, 0)), traced: true };
     trace.mark("main");
     let (_, marks) = std::thread::spawn(move || {
         timed(Some(start), "begin", "end", || {

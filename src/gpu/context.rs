@@ -31,15 +31,15 @@ impl GbmDevice {
         Ok(Self { device, prepared: None })
     }
 
-    pub fn prepare(file: std::fs::File, input_pending: &AtomicBool, mode: LcdMode) -> Result<Self> {
+    pub fn prepare(file: std::fs::File, main_busy: &AtomicBool, mode: LcdMode) -> Result<Self> {
         let mut device = Self::new(file)?;
         crate::latency::startup_mark("gbm");
         let prepare = || -> Result<_> {
             let context = EglContext::prepare(device.device())?;
-            // A scheduling hint only. The scoped join synchronizes ownership.
-            // Avoid the extra context switch if input is already available.
-            let renderers = if input_pending.load(Ordering::Relaxed) {
-                context.prepare_renderers(input_pending, mode)?
+            // A scheduling hint only. Joining the thread synchronizes ownership.
+            // Avoid the extra context switch if the main thread already waits.
+            let renderers = if main_busy.load(Ordering::Relaxed) {
+                context.prepare_renderers(main_busy, mode)?
             } else {
                 None
             };
@@ -215,7 +215,7 @@ impl EglContext {
 }
 
 impl Prepared {
-    fn prepare_renderers(&self, input_pending: &AtomicBool, mode: LcdMode) -> Result<Option<super::Renderers>> {
+    fn prepare_renderers(&self, main_busy: &AtomicBool, mode: LcdMode) -> Result<Option<super::Renderers>> {
         let instance = self.instance.as_ref().unwrap();
         if !instance.query_string(Some(self.display), egl::EXTENSIONS)
             .is_ok_and(|s| s.to_bytes().split(|&b| b == b' ').any(|ext| ext == b"EGL_KHR_surfaceless_context"))
@@ -235,7 +235,7 @@ impl Prepared {
         if let Ok(renderers) = &mut result {
             // llvmpipe compiles its raster pipeline on the first draw. Hide
             // that work only when seat enumeration still blocks presentation.
-            if input_pending.load(Ordering::Relaxed)
+            if main_busy.load(Ordering::Relaxed)
                 && unsafe { gl.get_parameter_string(glow::RENDERER) }.starts_with("llvmpipe")
             {
                 renderers.text.prime(&gl, mode);

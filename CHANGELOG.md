@@ -56,6 +56,7 @@ Files from 1.x keep working. See [Upgrading from 1.x](docs/configuration.md#upgr
 - Scrolling history by pixels redraws only the part that comes into view. Without a GPU, colorful and mixed-script text now scrolls much more smoothly.
 - Screens full of emoji, kanji or Hangul that have not been shown before appear with a shorter pause. bcon prepares them on several CPU cores, and each emoji takes about half the time.
 - Large images and long output arrive faster. In a virtual machine, a photo sent over the terminal takes about half the time.
+- bcon appears sooner after you start it as a regular user, in less than half the time with a USB mouse. Each USB mouse delayed the first screen by over 50 ms.
 - PNG images decode up to twice as fast and zlib compressed Kitty images about three times as fast. Large images appear sooner.
 - Scrolling history with two fingers, coasting and half-page steps move evenly from frame to frame, without a stutter when the fingers leave the touchpad.
 - Large images shown at less than an eighth of their size keep fine lines and smooth edges.

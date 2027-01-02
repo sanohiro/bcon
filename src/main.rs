@@ -33,6 +33,7 @@ mod overlay;
 mod pane;
 mod pane_view;
 mod session;
+mod startup;
 mod terminal;
 mod screenshot;
 mod ui;
@@ -972,6 +973,7 @@ fn main() -> Result<()> {
     drm::setup_panic_hook();
 
     info!("Signal handlers ready");
+    let fonts = startup::Fonts::spawn(&cfg.font, startup.clock())?;
 
     // Phase 0: Session management
     // - seatd: Use libseat for rootless operation (user session)
@@ -1189,6 +1191,18 @@ Install seatd/logind or run as root (or set BCON_BACKEND=vt when root). Error: {
         }
     }
 
+    // The first frame of an unprivileged shell does not wait for the input
+    // devices. A login prompt does. Until they are ready, the thread that
+    // opens them owns the seat.
+    #[cfg(all(target_os = "linux", feature = "seatd"))]
+    let mut seat_input = match seat_session.take_if(|_| !is_root && initial_drm_master && !safe_start) {
+        Some(seat) => {
+            seat.borrow_mut().defer_disable_until_suspended();
+            Some(startup::SeatInput::spawn(startup::InputConfig::new(&cfg), seat, startup.clock())?)
+        }
+        None => None,
+    };
+
     // Config file change watcher (Linux only)
     // Watch the actual loaded config path, not just the default path
     #[cfg(target_os = "linux")]
@@ -1207,6 +1221,16 @@ Install seatd/logind or run as root (or set BCON_BACKEND=vt when root). Error: {
             None
         }
     };
+    let lcd_subpixel = font::freetype::LcdSubpixel::from_str(&cfg.font.lcd_subpixel);
+    let lcd_mode = if cfg.font.render_mode.eq_ignore_ascii_case("grayscale") {
+        font::freetype::LcdMode::Grayscale
+    } else {
+        lcd_subpixel.to_lcd_mode()
+    };
+    // Loading the driver holds the dynamic loader lock, which every new thread
+    // needs for a moment. Start the input and watcher threads before it.
+    let gpu = startup::Gpu::spawn(drm_device.dup_fd()?, lcd_mode, startup.clock())?;
+
     startup.mark("connectors_start");
     #[cfg(target_os = "linux")]
     let mut last_connector_snapshot =
@@ -1227,28 +1251,12 @@ Install seatd/logind or run as root (or set BCON_BACKEND=vt when root). Error: {
     );
 
     startup.mark("display");
-    // Load font (supports both file paths and font family names via fontconfig)
-    // Falls back to system monospace if the configured font cannot be resolved
-    let mut font_data: font::fontconfig::FontData = if cfg.font.main.is_empty() {
-        font::atlas::load_system_font()?
-    } else {
-        font::fontconfig::resolve_font(&cfg.font.main).or_else(|e| {
-            warn!("Cannot load configured font {}: {e}", cfg.font.main);
-            font::atlas::load_system_font()
-        })?
-    };
-
+    let mut font_data = fonts.main()?;
     startup.mark("font_data");
     let mut font_size = cfg.font_size(display_config.width, display_config.height);
 
     // LCD filter settings (from config)
     let lcd_filter = font::freetype::LcdFilterMode::from_str(&cfg.font.lcd_filter);
-    let lcd_subpixel = font::freetype::LcdSubpixel::from_str(&cfg.font.lcd_subpixel);
-    let lcd_mode = if cfg.font.render_mode.eq_ignore_ascii_case("grayscale") {
-        font::freetype::LcdMode::Grayscale
-    } else {
-        lcd_subpixel.to_lcd_mode()
-    };
     let subpixel_bgr = lcd_subpixel.is_bgr();
     let hinting_mode = font::freetype::HintingMode::from_str(&cfg.font.lcd_hinting);
 
@@ -1325,177 +1333,46 @@ Install seatd/logind or run as root (or set BCON_BACKEND=vt when root). Error: {
         None
     };
 
-    let (compile_keymap, keymap) = input::layout::prepare(&cfg.keyboard);
-    let setup_input = || -> Result<_> {
-        info!("Initializing keyboard and evdev...");
-        // Auto-scale mouse speed for high-resolution displays
-        // libinput's relative deltas are calibrated for ~1080p; scale up for higher resolutions
-        // Mouse speed: if explicitly set in config, use that value directly.
-        // If default (1.0), auto-scale for high-resolution displays.
-        let mouse_config = {
-            let mut mc = cfg.mouse.clone();
-            if (mc.speed - 1.0).abs() > f64::EPSILON {
-                // Explicitly configured — use as-is
-                info!("Mouse speed: {:.1} (configured)", mc.speed);
-            } else {
-                // Default — auto-scale by resolution
-                let scale = (screen_h as f64 / 1080.0).max(1.0);
-                mc.speed = scale;
-                if scale > 1.0 {
-                    info!("Mouse speed: {:.1} (auto-scaled for {}p)", scale, screen_h);
-                }
-            }
-            mc
-        };
-
-        let evdev_keyboard = match input::EvdevKeyboard::new(
-            display_config.width,
-            display_config.height,
-            &cfg.keyboard,
-            &mouse_config,
-            &cfg.touchpad,
-            #[cfg(all(target_os = "linux", feature = "seatd"))]
-            seat_session.clone(),
-            keymap,
-        ) {
-            Ok(kb) => {
-                info!("evdev input initialized (keyboard + mouse)");
-                Some(kb)
-            }
-            Err(e) => {
-                info!("evdev input unavailable, trying terminal input: {}", e);
-                None
-            }
-        };
-
-        // With libseat and evdev the input loop never reads stdin. Raw
-        // mode and O_NONBLOCK would also affect the launching shell if
-        // SIGKILL prevents Keyboard::drop from restoring them. The direct
-        // VT backend still needs stdin for keyboard hotplug fallback.
-        let keyboard = if use_seatd && evdev_keyboard.is_some() {
-            None
-        } else {
+    // With libseat and evdev the input loop never reads stdin. Raw mode and
+    // O_NONBLOCK would also affect the launching shell if SIGKILL prevents
+    // Keyboard::drop from restoring them. The direct VT backend still needs
+    // stdin for keyboard hotplug fallback.
+    let tty_keyboard = |evdev: Result<input::EvdevKeyboard>| -> Result<_> {
+        let evdev = evdev.inspect(|_| info!("evdev input initialized (keyboard + mouse)"))
+            .inspect_err(|e| info!("evdev input unavailable, trying terminal input: {e}")).ok();
+        let keyboard = if use_seatd && evdev.is_some() { None } else {
             Some(input::Keyboard::new().context("Failed to initialize keyboard")?)
         };
-        startup.mark("tty_keyboard");
-        Ok((keyboard, evdev_keyboard))
+        Ok((keyboard, evdev))
     };
-
-    // Font lookup sends only paths and face indices. FreeType and the
-    // seat session remain on the main thread.
-    let resolve_faces = || {
-        // Load CJK font (supports file paths and font names, continue on failure)
-        let cjk_font_data: Option<font::fontconfig::FontMatch> = if !cfg.font.cjk.is_empty() {
-            match font::fontconfig::resolve_face(&cfg.font.cjk) {
-                Ok(d) => Some(d),
-                Err(e) => {
-                    warn!("CJK font \"{}\" not found ({}), disabled", cfg.font.cjk, e);
-                    None
-                }
-            }
-        } else {
-            font::atlas::find_cjk_font()
-        };
-
-        latency::startup_mark("cjk_lookup");
-        // Create emoji atlas (resolve font name to path if needed)
-        let emoji_resolved_path: Option<(String, u32)> = if !cfg.font.emoji.is_empty() {
-            let p = std::path::Path::new(&cfg.font.emoji);
-            if p.is_file() {
-                Some((cfg.font.emoji.clone(), 0))
-            } else {
-                // Try resolving as font family name via fontconfig
-                let finder = font::fontconfig::FontFinder::new().ok();
-                finder
-                    .and_then(|f| f.find_font(&cfg.font.emoji))
-                    .map(|m| (m.path.to_string_lossy().to_string(), m.index))
-                    .or_else(|| {
-                        warn!("Emoji font not found: {}", cfg.font.emoji);
-                        None
-                    })
-            }
-        } else {
-            None
-        }.or_else(|| {
-            font::fontconfig::FontFinder::new().ok()?.find_emoji()
-                .map(|m| (m.path.to_string_lossy().into_owned(), m.index))
-        });
-        latency::startup_mark("emoji_lookup");
-        // Load symbols/Nerd Font (supports file paths and font names, continue on failure)
-        let symbols_font_data: Option<font::fontconfig::FontMatch> = if !cfg.font.symbols.is_empty() {
-            match font::fontconfig::resolve_face(&cfg.font.symbols) {
-                Ok(d) => Some(d),
-                Err(e) => {
-                    warn!(
-                        "Symbols font \"{}\" not found ({}), disabled",
-                        cfg.font.symbols, e
-                    );
-                    None
-                }
-            }
-        } else {
-            // Auto-detect Nerd Font via fontconfig
-            font::fontconfig::find_nerd_font_fc()
-        };
-
-        (cjk_font_data, emoji_resolved_path, symbols_font_data)
-    };
-
-    // Join both workers even on input setup errors.
-    let gbm_file = drm_device.dup_fd()?;
-    let clock = startup.clock();
-    let input_pending = std::sync::atomic::AtomicBool::new(true);
-    let (mut gbm_device, (keyboard, mut evdev_keyboard), fallback) = std::thread::scope(|scope| -> Result<_> {
-        info!("Creating GBM device...");
-        // Start lookup before the driver can hold the dynamic loader lock
-        // during thread startup. Join it first so face loading can overlap EGL.
-        let faces = std::thread::Builder::new().name("font-lookup".into())
-            .spawn_scoped(scope, move || latency::timed(clock, "lookup_start", "fallback_fonts", || {
-                compile_keymap();
-                latency::startup_mark("fonts_start");
-                resolve_faces()
-            }));
-        let input_pending = &input_pending;
-        let worker = std::thread::Builder::new().name("gbm-init".into())
-            .spawn_scoped(scope, move || {
-                latency::timed(clock, "gbm_start", "gpu_ready", || {
-                    gpu::GbmDevice::prepare(gbm_file, input_pending, lcd_mode)
-                })
-            })?;
+    #[cfg(all(target_os = "linux", feature = "seatd"))]
+    let input_later = seat_input.is_some();
+    #[cfg(not(all(target_os = "linux", feature = "seatd")))]
+    let input_later = false;
+    let (mut keyboard, mut evdev_keyboard) = if input_later { (None, None) } else {
         startup.mark("input_start");
-        let input = setup_input();
-        input_pending.store(false, std::sync::atomic::Ordering::Relaxed);
+        let input = tty_keyboard(startup::InputConfig::new(&cfg).open(
+            #[cfg(all(target_os = "linux", feature = "seatd"))]
+            seat_session.clone(),
+        ))?;
         startup.mark("input");
-        let (resolved, fonts_done) = match faces {
-            Ok(worker) => worker.join().map_err(|_| anyhow::anyhow!("font lookup panicked"))?,
-            Err(_) => {
-                startup.mark("fonts_start");
-                let faces = resolve_faces();
-                startup.mark("fallback_fonts");
-                (faces, Vec::new())
-            }
-        };
-        // Open fallback faces on the main thread while the GPU worker
-        // finishes driver and context setup. Keep FreeType objects local.
-        let (cjk, emoji, symbols) = resolved;
-        let open = |face, name| {
-            font::freetype::FtFont::load(
-                font::freetype::FaceSource::File(face), font_size, lcd_mode,
-                lcd_filter, cfg.font.lcd_weights, hinting_mode,
-            ).map_err(|e| warn!("Failed to load {name} font: {e}")).ok()
-        };
-        startup.mark("faces_start");
-        let symbols = symbols.and_then(|face| open(face, "symbols"));
-        startup.mark("symbols_face");
-        let cjk = cjk.and_then(|face| open(face, "CJK"));
-        startup.mark("cjk_face");
-        let (device, gbm_done) = worker.join().map_err(|_| anyhow::anyhow!("GBM initialization panicked"))?;
-        startup.merge(gbm_done);
-        startup.merge(fonts_done);
-        Ok((device?, input?, (cjk, emoji, symbols)))
-    })?;
+        input
+    };
 
-    let (font_cjk, emoji_resolved_path, font_symbols) = fallback;
+    // Open fallback faces here while the GPU worker finishes driver and
+    // context setup. Keep FreeType objects local.
+    let fallbacks = fonts.fallbacks(&startup)?;
+    let open = |face: Option<_>, name| font::freetype::FtFont::load(
+        font::freetype::FaceSource::File(face?), font_size, lcd_mode,
+        lcd_filter, cfg.font.lcd_weights, hinting_mode,
+    ).map_err(|e| warn!("Failed to load {name} font: {e}")).ok();
+    startup.mark("faces_start");
+    let font_symbols = open(fallbacks.symbols, "symbols");
+    startup.mark("symbols_face");
+    let font_cjk = open(fallbacks.cjk, "CJK");
+    startup.mark("cjk_face");
+    let emoji_resolved_path = fallbacks.emoji;
+    let mut gbm_device = gpu.finish(&startup)?;
     startup.mark("devices_and_fonts");
     let mut create_window = |config: &drm::DisplayConfig| -> Result<_> {
         startup.mark("surface_start");
@@ -1731,10 +1608,13 @@ Install seatd/logind or run as root (or set BCON_BACKEND=vt when root). Error: {
     }
 
     // Propagate display rotation to evdev so mouse coords land in logical space.
-    if let Some(ref mut kb) = evdev_keyboard {
-        kb.set_rotation(display_config.rotation);
-        kb.resize_display(display_config.width, display_config.height, cfg.mouse.speed);
+    let configure_input = |kb: &mut input::EvdevKeyboard, cfg: &config::Config, display: &drm::DisplayConfig| {
+        kb.set_rotation(display.rotation);
+        kb.resize_display(display.width, display.height, cfg.mouse.speed);
         kb.display_keys.configure(&cfg.keybinds);
+    };
+    if let Some(ref mut kb) = evdev_keyboard {
+        configure_input(kb, &cfg, &display_config);
         if !initial_drm_master { kb.suspend(); }
     }
 
@@ -1893,8 +1773,8 @@ Install seatd/logind or run as root (or set BCON_BACKEND=vt when root). Error: {
     // Only a confirmed disable should bypass display recovery. Leave the
     // event queued for the normal suspend, acknowledgement and resume path.
     #[cfg(all(target_os = "linux", feature = "seatd"))]
-    let seat_disabled_during_present = |error: &anyhow::Error| -> Result<bool> {
-        let Some(seat) = &seat_session else { return Ok(false) };
+    let seat_disabled_during_present = |seat: &Option<Rc<RefCell<session::SeatSession>>>, error: &anyhow::Error| -> Result<bool> {
+        let Some(seat) = seat else { return Ok(false) };
         if error.downcast_ref::<std::io::Error>().and_then(|e| e.raw_os_error()) != Some(libc::EACCES) {
             return Ok(false);
         }
@@ -1906,6 +1786,8 @@ Install seatd/logind or run as root (or set BCON_BACKEND=vt when root). Error: {
     let mut pacing = drm::pacing::Pacing::default();
     let mut image_changed: Option<Instant> = None;
     let mut in_memory = false;
+    #[cfg(all(target_os = "linux", feature = "seatd"))]
+    let mut need_seat = false;
     // The helpers of the startup above keep normal priority.
     utils::priority::raise_thread("main");
     'main_loop: loop {
@@ -2003,6 +1885,13 @@ Install seatd/logind or run as root (or set BCON_BACKEND=vt when root). Error: {
         // Borrow the active terminal for this iteration.
         // The borrow is released at the end of each iteration (or via `continue 'main_loop`).
         let term = tab_mgr.active_terminal_mut();
+
+        #[cfg(all(target_os = "linux", feature = "seatd"))]
+        if let Some((seat, input)) = startup::SeatInput::take(&mut seat_input, need_seat, &startup)? {
+            seat_session = Some(seat);
+            (keyboard, evdev_keyboard) = tty_keyboard(input)?;
+            if let Some(kb) = &mut evdev_keyboard { configure_input(kb, &cfg, &display_config); }
+        }
 
         // Poll for session events (VT switching)
         #[cfg(all(target_os = "linux", feature = "seatd"))]
@@ -3738,7 +3627,11 @@ Install seatd/logind or run as root (or set BCON_BACKEND=vt when root). Error: {
             let ime_timer = pending_ime.as_ref().is_some_and(|(_, _, job)| !job.register(&mut idle_fds));
             let screenshot_timer = screenshot_job.as_ref().is_some_and(|job| !job.register(&mut idle_fds));
             let history_timer = ui.history_job.as_ref().is_some_and(|(_, job)| !job.register(&mut idle_fds));
-            if ime_timer || screenshot_timer || history_timer || !pending_input.is_empty() {
+            #[cfg(all(target_os = "linux", feature = "seatd"))]
+            let seat_timer = seat_input.as_ref().is_some_and(|input| !input.register(&mut idle_fds));
+            #[cfg(not(all(target_os = "linux", feature = "seatd")))]
+            let seat_timer = false;
+            if seat_timer || ime_timer || screenshot_timer || history_timer || !pending_input.is_empty() {
                 deadline = deadline.min(now + Duration::from_millis(8));
             }
             wait_for_terminals(&mut idle_fds, deadline, &tab_mgr);
@@ -3874,7 +3767,7 @@ Install seatd/logind or run as root (or set BCON_BACKEND=vt when root). Error: {
                 }
                 Err(e) => {
                     #[cfg(all(target_os = "linux", feature = "seatd"))]
-                    if seat_disabled_during_present(&e)? { continue 'main_loop; }
+                    if seat_disabled_during_present(&seat_session, &e)? { continue 'main_loop; }
                     log::debug!("KMS video update rejected: {e}");
                     scanout.reject(region);
                 }
@@ -4436,7 +4329,16 @@ Install seatd/logind or run as root (or set BCON_BACKEND=vt when root). Error: {
                 }
                 Err(e) => {
                     #[cfg(all(target_os = "linux", feature = "seatd"))]
-                    if seat_disabled_during_present(&e)? { continue 'main_loop; }
+                    if seat_disabled_during_present(&seat_session, &e)? { continue 'main_loop; }
+                    // The thread that opens the input devices has the seat.
+                    // Ask it first whether the session is still active.
+                    #[cfg(all(target_os = "linux", feature = "seatd"))]
+                    if seat_input.is_some() {
+                        need_seat = true;
+                        ui.redraw = true;
+                        tab_mgr.active_tab_mut().mark_all_dirty();
+                        continue;
+                    }
                     let now = Instant::now();
                     if last_present_warning.is_none_or(|last| now.duration_since(last) >= Duration::from_secs(5)) {
                         warn!("Display presentation failed, keeping sessions active: {e}");
