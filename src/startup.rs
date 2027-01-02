@@ -176,36 +176,56 @@ impl InputConfig {
     }
 }
 
-/// Input devices being opened through the seat while the main thread draws the
-/// first frame. The thread owns the seat until it hands both back.
+/// Input devices being opened through the seat while the main thread draws.
+/// The thread owns the seat until it hands both back.
 #[cfg(all(target_os = "linux", feature = "seatd"))]
 pub struct SeatInput(Background<(Exclusive<Seated>, Marks)>);
 
 #[cfg(all(target_os = "linux", feature = "seatd"))]
-pub type Seated = (Rc<RefCell<SeatSession>>, Result<EvdevKeyboard>);
+pub type Seat = Rc<RefCell<SeatSession>>;
+#[cfg(all(target_os = "linux", feature = "seatd"))]
+pub type Seated = (Seat, Result<EvdevKeyboard>);
 
 #[cfg(all(target_os = "linux", feature = "seatd"))]
 struct Exclusive<T>(T);
 
-// SAFETY: SeatInput moves the only Rc of the seat, and the devices opened
-// with it, so one thread at a time holds every libseat, libinput and xkb
-// handle. None of these libraries ties a handle to the thread that made it.
+// SAFETY: SeatInput moves every Rc of the seat together with the devices
+// opened through it, so one thread at a time holds the libseat, libinput and
+// xkb handles. None of these libraries ties a handle to the thread that made it.
 #[cfg(all(target_os = "linux", feature = "seatd"))]
 unsafe impl<T> Send for Exclusive<T> {}
 
 #[cfg(all(target_os = "linux", feature = "seatd"))]
 impl SeatInput {
-    pub fn spawn(config: InputConfig, seat: Rc<RefCell<SeatSession>>, clock: Option<Instant>) -> Result<Self> {
-        anyhow::ensure!(Rc::strong_count(&seat) == 1 && Rc::weak_count(&seat) == 0, "The seat is already in use");
+    /// Open the devices for the first time.
+    pub fn open(config: InputConfig, seat: Seat, clock: Option<Instant>) -> Result<Self> {
+        anyhow::ensure!(Rc::strong_count(&seat) == 1, "The seat is already in use");
+        Ok(Self::spawn(seat, clock, move |seat| config.open(Some(seat.clone()))))
+    }
+
+    /// Open the devices again after the session was inactive.
+    pub fn resume(seat: Seat, input: EvdevKeyboard) -> Self {
+        // The other reference belongs to the callbacks of these devices.
+        assert_eq!(Rc::strong_count(&seat), 2, "the seat is shared");
+        let input = Exclusive(input);
+        Self::spawn(seat, None, move |_| {
+            let mut input = input;
+            input.0.resume();
+            Ok(input.0)
+        })
+    }
+
+    fn spawn(seat: Seat, clock: Option<Instant>,
+             work: impl FnOnce(&Seat) -> Result<EvdevKeyboard> + Send + 'static) -> Self {
         let seat = Exclusive(seat);
-        Ok(Self(Background::spawn("input-init", move || {
+        Self(Background::spawn_or_run("input-init", move || {
             // Capture the wrapper, not the Rc inside.
             let seat = seat;
             latency::timed(clock, "input_start", "input", || {
-                let input = config.open(Some(seat.0.clone()));
+                let input = work(&seat.0);
                 Exclusive((seat.0, input))
             })
-        })?))
+        }))
     }
 
     /// Wakes a poll when the devices are ready, as `Background::register`.

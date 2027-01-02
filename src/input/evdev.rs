@@ -70,6 +70,30 @@ impl DeviceFds {
     }
 }
 
+/// Every close of an evdev node waits about 10 ms for an RCU grace period,
+/// and libinput also closes the devices it has no use for.
+fn close_later(files: Vec<OwnedFd>) {
+    // The files are dropped here if no thread can start.
+    let _ = std::thread::Builder::new().name("input-close".into()).spawn(move || drop(files));
+}
+
+/// Open all devices at once and keep them open while libinput opens them
+/// again one after the other. The kernel sleeps for 50 ms in the first open
+/// of each USB mouse.
+fn with_open_devices<T>(work: impl FnOnce() -> T) -> T {
+    let nodes: Vec<_> = std::fs::read_dir("/dev/input").into_iter().flatten().flatten()
+        .filter(|node| node.file_name().as_encoded_bytes().starts_with(b"event")).collect();
+    let held = std::thread::scope(|scope| {
+        let opens: Vec<_> = nodes.iter().filter_map(|node| std::thread::Builder::new().spawn_scoped(scope, || {
+            OpenOptions::new().read(true).custom_flags(libc::O_NONBLOCK | libc::O_NOCTTY).open(node.path()).ok()
+        }).ok()).collect();
+        opens.into_iter().filter_map(|open| open.join().ok().flatten()).map(OwnedFd::from).collect()
+    });
+    let result = work();
+    close_later(held);
+    result
+}
+
 /// LibinputInterface implementation for libinput
 struct InputInterface(DeviceFds);
 
@@ -91,7 +115,7 @@ impl LibinputInterface for InputInterface {
 
     fn close_restricted(&mut self, fd: OwnedFd) {
         self.0.remove(fd.as_raw_fd());
-        drop(fd);
+        close_later(vec![fd]);
     }
 }
 
@@ -730,6 +754,8 @@ fn scroll_factor(factor: f64) -> f64 {
 pub struct EvdevKeyboard {
     /// libinput context
     input: Libinput,
+    /// Devices are opened here, not by a seat manager.
+    direct_access: bool,
     devices: DeviceFds,
     /// xkbcommon keymap and effective modifier state
     mods: ModifierState,
@@ -813,24 +839,25 @@ impl EvdevKeyboard {
         // Register the seat exactly once, including hotplug monitoring.
         crate::latency::startup_mark("libinput_start");
         let devices = DeviceFds::default();
-        let direct = || (Libinput::new_with_udev(InputInterface(devices.clone())), "seat0".to_owned());
+        let direct = || (Libinput::new_with_udev(InputInterface(devices.clone())), "seat0".to_owned(), true);
         #[cfg(all(target_os = "linux", feature = "seatd"))]
-        let (mut input, seat) = if let Some(session) = session {
+        let (mut input, seat, direct_access) = if let Some(session) = session {
             let seat = session.borrow_mut().name().to_owned();
             let interface = SeatInputInterface {
                 devices: devices.clone(),
                 closes: session.borrow().close_queue(),
                 session: session.clone(),
             };
-            (Libinput::new_with_udev(interface), seat)
+            (Libinput::new_with_udev(interface), seat, false)
         } else {
             direct()
         };
         #[cfg(not(all(target_os = "linux", feature = "seatd")))]
-        let (mut input, seat) = direct();
+        let (mut input, seat, direct_access) = direct();
 
         crate::latency::startup_mark("libinput_assign");
-        input.udev_assign_seat(&seat)
+        let mut assign = || input.udev_assign_seat(&seat);
+        if direct_access { with_open_devices(assign) } else { assign() }
             .map_err(|_| anyhow!("Failed to assign udev {seat} to libinput"))?;
         crate::latency::startup_mark("libinput");
         info!("evdev: libinput udev context initialized ({seat})");
@@ -848,6 +875,7 @@ impl EvdevKeyboard {
 
         Ok(Self {
             input,
+            direct_access,
             devices,
             mods,
             fd,
@@ -1401,7 +1429,8 @@ impl EvdevKeyboard {
     pub fn resume(&mut self) {
         info!("Resuming libinput");
         self.retry_resume = None;
-        if let Err(e) = self.input.resume() {
+        let mut resume = || self.input.resume();
+        if let Err(e) = if self.direct_access { with_open_devices(resume) } else { resume() } {
             warn!("Failed to resume libinput: {e:?}, retrying");
             self.retry_resume = Some(Instant::now() + Duration::from_secs(1));
         }

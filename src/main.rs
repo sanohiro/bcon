@@ -1198,7 +1198,7 @@ Install seatd/logind or run as root (or set BCON_BACKEND=vt when root). Error: {
     let mut seat_input = match seat_session.take_if(|_| !is_root && initial_drm_master && !safe_start) {
         Some(seat) => {
             seat.borrow_mut().defer_disable_until_suspended();
-            Some(startup::SeatInput::spawn(startup::InputConfig::new(&cfg), seat, startup.clock())?)
+            Some(startup::SeatInput::open(startup::InputConfig::new(&cfg), seat, startup.clock())?)
         }
         None => None,
     };
@@ -1609,6 +1609,7 @@ Install seatd/logind or run as root (or set BCON_BACKEND=vt when root). Error: {
 
     // Propagate display rotation to evdev so mouse coords land in logical space.
     let configure_input = |kb: &mut input::EvdevKeyboard, cfg: &config::Config, display: &drm::DisplayConfig| {
+        kb.reload(&cfg.keyboard, &cfg.mouse, &cfg.touchpad);
         kb.set_rotation(display.rotation);
         kb.resize_display(display.width, display.height, cfg.mouse.speed);
         kb.display_keys.configure(&cfg.keybinds);
@@ -1888,12 +1889,15 @@ Install seatd/logind or run as root (or set BCON_BACKEND=vt when root). Error: {
 
         #[cfg(all(target_os = "linux", feature = "seatd"))]
         if let Some((seat, input)) = startup::SeatInput::take(&mut seat_input, need_seat, &startup)? {
+            need_seat = false;
             seat_session = Some(seat);
             (keyboard, evdev_keyboard) = tty_keyboard(input)?;
             if let Some(kb) = &mut evdev_keyboard { configure_input(kb, &cfg, &display_config); }
         }
 
         // Poll for session events (VT switching)
+        #[cfg(all(target_os = "linux", feature = "seatd"))]
+        let mut resume_input = false;
         #[cfg(all(target_os = "linux", feature = "seatd"))]
         if let Some(ref seat_session) = seat_session {
             // Dispatch libseat events (drop borrow before processing events).
@@ -1930,6 +1934,7 @@ Install seatd/logind or run as root (or set BCON_BACKEND=vt when root). Error: {
                         }
 
                         ui.mouse_mods = Default::default();
+                        resume_input = false;
                         // Suspend input devices.
                         if let Some(ref mut evdev) = evdev_keyboard {
                             pending_input.clear();
@@ -1985,9 +1990,7 @@ Install seatd/logind or run as root (or set BCON_BACKEND=vt when root). Error: {
                         }
 
                         // Resume input devices (only when active).
-                        if let Some(ref mut evdev) = evdev_keyboard {
-                            evdev.resume();
-                        }
+                        resume_input = evdev_keyboard.is_some();
 
                         if !restore.master {
                             if seatd_manages_drm {
@@ -2040,6 +2043,13 @@ Install seatd/logind or run as root (or set BCON_BACKEND=vt when root). Error: {
                 }
             } else if failed && foreground() && drm_device.master_denied() {
                 verify_seat = Some(Instant::now() + Duration::from_secs(1));
+            }
+        }
+        // Show the console again without waiting for slow devices.
+        #[cfg(all(target_os = "linux", feature = "seatd"))]
+        if let Some(seat) = seat_session.take_if(|_| resume_input) {
+            if let Some(kb) = evdev_keyboard.take() {
+                seat_input = Some(startup::SeatInput::resume(seat, kb));
             }
         }
 
