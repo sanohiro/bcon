@@ -6486,7 +6486,6 @@ Install seatd/logind or run as root (or set BCON_BACKEND=vt when root). Error: {
         let text_only = grid.image_placements.is_empty();
         let edit = if direct_frame && promoted.is_none() && display_config.rotation == 0
             && hw_cursor.is_some() && restore.master
-            && tab_mgr.tab_count() == 1 && tab_mgr.active_tab().pane_count() == 1
             && term.selection.is_none() && term.copy_mode.is_none() && term.search.is_none()
             && url_menu.is_none() && key_mode.is_none() && !notification_panel_open && toast_notifications.is_empty() && bell_flash_until.is_none()
             && preedit.is_empty() && candidate_state.is_none() && term.progress.visible().is_none()
@@ -9030,7 +9029,7 @@ Install seatd/logind or run as root (or set BCON_BACKEND=vt when root). Error: {
                 let Some(&(row, start, _)) = target.spans.first() else { continue };
                 // The letters still to type cover the start of the target.
                 let rest = &label[hints.typed()..];
-                let (x, y) = cell(row, start);
+                let (x, y) = cell(row, start.min(term.grid.cols().saturating_sub(rest.len())));
                 for ch in rest.chars() { glyph_atlas.ensure_glyph(ch); }
                 text_renderer.push_rect(x, y, rest.len() as f32 * cell_w, cell_h, mark, &glyph_atlas);
                 text_renderer.push_text_with_bg(rest, x, y + ascent, ink, [mark[0], mark[1], mark[2]], &glyph_atlas);
