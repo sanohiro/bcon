@@ -1187,6 +1187,71 @@ mod tests {
         }
     }
 
+    /// Send identical bytes through a real raw PTY. Compare transport with
+    /// transport plus parsing and grid updates, without a display or shell.
+    #[test]
+    #[ignore = "local PTY throughput measurement, run with --release --ignored --nocapture"]
+    fn bench_pty_pipeline() -> Result<()> {
+        use nix::sys::termios::{cfmakeraw, tcgetattr, tcsetattr, SetArg};
+        use std::io::Write;
+        use std::time::Instant;
+
+        let size = Winsize { ws_row: 48, ws_col: 160, ws_xpixel: 0, ws_ypixel: 0 };
+        let mut buffer = [0; 24 * 1024];
+        for (name, line) in [
+            ("ascii", "abcdefghij".repeat(7)),
+            ("colors", "\x1b[32mPASS\x1b[0m \x1b[93mwarning\x1b[m ".repeat(3)),
+            ("style", "\x1b[1;3;4;38;2;90;140;210mtext\x1b[0m ".repeat(3)),
+            ("cjk", "日本語の表示を確認する。".repeat(3)),
+            ("emoji", "🦀 👩‍💻 ❤️ 🇯🇵 ".repeat(3)),
+        ] {
+            let bytes = format!("{line}\r\n").repeat(20000);
+            let mut times = [Vec::new(), Vec::new(), Vec::new()];
+            for round in 0..9 {
+                for i in 0..3 {
+                    let mode = (round + i) % 3;
+                    let pair = open_pty(&size)?;
+                    let mut attrs = tcgetattr(&pair.slave)?;
+                    cfmakeraw(&mut attrs);
+                    tcsetattr(&pair.slave, SetArg::TCSANOW, &attrs)?;
+                    let mut slave = std::fs::File::from(pair.slave);
+                    let mut term = crate::terminal::Terminal::test_with_scrollback(160, 48, 1000);
+                    term.pty = Pty::with_sink(pair.master.into());
+                    let elapsed = std::thread::scope(|scope| -> Result<_> {
+                        let writer = scope.spawn(|| slave.write_all(bytes.as_bytes()));
+                        let start = Instant::now();
+                        let mut consumed = 0;
+                        while consumed < bytes.len() {
+                            let n = match mode {
+                                0 => match nix::unistd::read(term.pty.master_fd(), &mut buffer) {
+                                    Ok(n) => n,
+                                    Err(nix::errno::Errno::EAGAIN) => 0,
+                                    Err(e) => return Err(e.into()),
+                                },
+                                1 => term.pty.read(&mut buffer)?,
+                                _ => term.process_pty_output(4096)?,
+                            };
+                            consumed += n;
+                            if n == 0 { assert!(readable(term.output_fd())); }
+                        }
+                        let elapsed = start.elapsed();
+                        writer.join().unwrap()?;
+                        assert_eq!(consumed, bytes.len());
+                        Ok(elapsed)
+                    })?;
+                    if mode == 2 { assert_eq!(term.grid.scrollback_total(), 20000 - 47); }
+                    times[mode].push(elapsed);
+                }
+            }
+            let [direct, read, grid] = times.map(|mut t| {
+                t.sort();
+                bytes.len() as f64 / t[4].as_secs_f64() / 1e6
+            });
+            eprintln!("{name} direct {direct:.1} read {read:.1} grid {grid:.1} MB/s");
+        }
+        Ok(())
+    }
+
     #[test]
     fn credentials_require_complete_real_and_effective_ids() {
         assert_eq!(Pty::parse_uids(b"Name:\ttest\nUid:\t1000\t0\t0\t0\nGid:"), Some((1000, 0)));
