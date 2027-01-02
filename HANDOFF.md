@@ -62,7 +62,7 @@ important ones, are in the [notes](research/audit-2x.ja.md). Do not work
 through that list again. Not checked on hardware: a driver that refuses VRR
 without a modeset, and GPUs whose first overlay plane is below the primary one.
 
-## Own search for bugs and speed (in progress)
+## Own search for bugs and speed (done)
 
 On January 2, 2027 the user asked to look for bugs and speed gains from several
 angles, fix them, refactor where it is easy and repeat until a pass finds
@@ -71,11 +71,13 @@ nothing. See the [results](research/self-audit-2x.ja.md).
 - Partial copies (`blit_rows`) and scroll copies (`scrolling`) in `src/main.rs`
   now also work with a tab bar and split panes. Compare reused with full frames
   after changing either.
-- Closed panes get `CLOSE_GRACE`, exit and logout `EXIT_GRACE` (`pty.rs`).
+- Closed panes get `CLOSE_GRACE`, exit and logout `EXIT_GRACE` (`pty.rs`). The
+  process and foreground job of a shared login get `LOGIN_GRACE`, so that its
+  supervisor can end the shells first. Repeat such tests under load.
 - Not decided by the user: `Ctrl+Backspace` sends `7f` while xterm, kitty, foot,
   Ghostty and Alacritty send `08`, and the search bar covers a match on the
   last row.
-- Not run: a GPU, SELinux in force, a real suspend, the QEMU cases.
+- Not run: a GPU, SELinux in force, a real suspend or `/bin/login`, the QEMU cases.
 
 ## Motion, previews and memory (done)
 

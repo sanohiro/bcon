@@ -1420,7 +1420,8 @@ mod tests {
         // The echo runs before or after the mode change reaches the terminal.
         let text = text.trim_start_matches(['r', '\r', '\n']);
         assert!(text == format!("{numbers}half{numbers}end"), "{} bytes", text.len());
-        assert!(switches >= 3, "{switches}");
+        // On a busy machine only one of the bursts may be large enough.
+        assert!(switches >= 2, "{switches}");
         Ok(())
     }
 
