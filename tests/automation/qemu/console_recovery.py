@@ -332,7 +332,7 @@ def build_fault_binary():
                 """ + flip)
         # Simulate a press already read by libinput but delayed behind a
         # blocked key. The post-recovery SGR check rejects any extra press.
-        cancel = "pointer.cancel(tab_mgr.active_terminal());\n            // Input already queued"
+        cancel = "ui.pointer.cancel(tab_mgr.active_terminal());\n            // Input already queued"
         assert source.count(cancel) == 1
         path.write_text(source.replace(cancel, """if std::fs::remove_file("/home/tester/queued-press").is_ok() {
             pending_input.push_back(input::evdev::InputEvent::Mouse(input::MouseEvent::ButtonPress {
