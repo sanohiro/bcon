@@ -699,6 +699,9 @@ pub struct ImeClient {
     wake: std::os::unix::net::UnixStream,
     notified: Arc<AtomicBool>,
     focus: tokio::sync::watch::Sender<bool>,
+    // Only the main loop sends focus. Avoid locking the watch channel
+    // on every pointer sample, PTY batch and idle wakeup.
+    last_focus: std::cell::Cell<bool>,
     /// Key event sender channel
     key_tx: tokio::sync::mpsc::Sender<RawKeyEvent>,
     /// Dropping the sender cancels even a pending D-Bus connection.
@@ -754,6 +757,7 @@ impl PendingClient {
             key_tx,
             wake,
             focus,
+            last_focus: std::cell::Cell::new(false),
             _cancel: cancel,
             thread,
         };
@@ -786,11 +790,9 @@ impl ImeClient {
     }
 
     pub fn set_focus(&self, active: bool) {
-        self.focus.send_if_modified(|old| {
-            let changed = *old != active;
-            *old = active;
-            changed
-        });
+        if self.last_focus.replace(active) != active {
+            self.focus.send_replace(active);
+        }
     }
 
     pub fn disconnected(&self) -> bool {
@@ -1386,10 +1388,27 @@ mod launcher_tests {
             wake,
             focus: tokio::sync::watch::channel(false).0,
             key_tx: tokio::sync::mpsc::channel(1).0,
+            last_focus: std::cell::Cell::new(false),
             _cancel: cancel,
             thread: std::thread::spawn(move || { let _ = cancelled.blocking_recv(); }),
         };
         Ok((event_tx, client))
+    }
+
+    #[test]
+    fn focus_changes_notify_once_per_transition() -> Result<()> {
+        let (_, client) = test_client()?;
+        let mut receiver = client.focus.subscribe();
+        client.set_focus(false);
+        assert!(!receiver.has_changed()?);
+        for active in [true, false, true] {
+            client.set_focus(active);
+            assert!(receiver.has_changed()?);
+            assert_eq!(*receiver.borrow_and_update(), active);
+            client.set_focus(active);
+            assert!(!receiver.has_changed()?);
+        }
+        Ok(())
     }
 
     #[test]

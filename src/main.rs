@@ -563,8 +563,8 @@ fn apply_ime_events(term: &mut terminal::Terminal, state: &mut input::ime::PaneI
     let Some(client) = &state.client else { return (false, false) };
     client.set_focus(focused);
     let disconnected = client.disconnected();
-    let owner = state.uid.unwrap_or_else(|| nix::unistd::Uid::effective().as_raw());
     let allowed = |term: &terminal::Terminal| {
+        let owner = state.uid.unwrap_or_else(|| nix::unistd::Uid::effective().as_raw());
         (!is_root || state.uid.is_some() && state.uid == term.logged_in_uid())
             && term.ime_foreground_allowed(owner)
     };
@@ -3027,9 +3027,9 @@ Install seatd/logind or run as root (or set BCON_BACKEND=vt when root). Error: {
                         input::evdev::InputEvent::Mouse(input::MouseEvent::Move { .. })));
                 had_input = true;
                 if let Some(state) = ime_states.get_mut(&ime_target) {
-                    let owner = state.uid.unwrap_or_else(|| nix::unistd::Uid::effective().as_raw());
                     if state.client.is_some() && pending_input.iter().any(|e| matches!(e, input::evdev::InputEvent::Key(_)))
-                        && ((is_root && state.uid != term.logged_in_uid()) || !term.ime_foreground_allowed(owner)) {
+                        && ((is_root && state.uid != term.logged_in_uid())
+                            || !term.ime_foreground_allowed(state.uid.unwrap_or_else(|| nix::unistd::Uid::effective().as_raw()))) {
                         reset_pane_ime(term, state, search);
                         term.grid.mark_all_dirty();
                         ui.redraw = true;
