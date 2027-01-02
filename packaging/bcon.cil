@@ -144,6 +144,12 @@
 (allow bcon_t user_tmp_t (file (read getattr)))
 ; The screenshot writer creates a temporary PNG and persists it without clobbering.
 (typetransition bcon_helper_t user_home_dir_t file user_home_t)
+(typetransition bcon_helper_t tmp_t file user_tmp_t)
+(allow bcon_helper_t tmp_t (dir (add_name)))
+(allow bcon_helper_t user_tmp_t (file (create write)))
+(allow bcon_helper_t bcon_t (fifo_file (write)))
+(allow bcon_t self (capability (ipc_lock sys_nice)))
+(allow bcon_t self (process (setsched)))
 (allow bcon_helper_t user_home_dir_t (dir (search write add_name remove_name)))
 (allow bcon_helper_t user_home_t (lnk_file (read)))
 (allow bcon_helper_t user_tmp_t (lnk_file (read)))

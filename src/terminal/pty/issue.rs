@@ -97,6 +97,18 @@ fn address(name: Option<&str>, v4: bool) -> Option<std::net::IpAddr> {
         .map(|(_, ip)| ip)
 }
 
+/// Lines for `\\a`: the addresses of each interface, global ones if any.
+fn interfaces() -> String {
+    use nix::net::if_::InterfaceFlags as F;
+    let names: std::collections::BTreeSet<String> = nix::ifaddrs::getifaddrs().into_iter().flatten()
+        .filter(|i| i.flags.contains(F::IFF_UP) && !i.flags.contains(F::IFF_LOOPBACK))
+        .map(|i| i.interface_name).collect();
+    names.iter().filter_map(|name| {
+        let found: Vec<_> = [true, false].into_iter().filter_map(|v4| address(Some(name), v4)).map(|ip| ip.to_string()).collect();
+        (!found.is_empty()).then(|| format!("{name}: {}\r\n", found.join(" ")))
+    }).collect()
+}
+
 fn release_fields(text: &str) -> BTreeMap<String, String> {
     let mut fields = BTreeMap::new();
     for line in text.lines() {
@@ -201,13 +213,40 @@ impl Banner {
                         out.push_str(&ip.to_string());
                     }
                 }
-                '\\' => out.push('\\'),
-                other => {
-                    out.push('\\');
-                    if local || !other.is_control() {
-                        out.push(other);
-                    }
+                'a' | 'A' => out.push_str(&interfaces()),
+                'e' => {
+                    let name = chars.as_str().strip_prefix('{').and_then(|s| s.split_once('}'));
+                    if let Some((_, rest)) = name { chars = rest.chars(); }
+                    let code = match name.map(|(name, _)| name) {
+                        None => "",
+                        Some("black") => "[30m",
+                        Some("blink") => "[5m",
+                        Some("blue") => "[34m",
+                        Some("bold") => "[1m",
+                        Some("brown") => "[33m",
+                        Some("cyan") => "[36m",
+                        Some("darkgray") => "[1;30m",
+                        Some("gray" | "lightgray") => "[37m",
+                        Some("green") => "[32m",
+                        Some("halfbright") => "[2m",
+                        Some("lightblue") => "[1;34m",
+                        Some("lightcyan") => "[1;36m",
+                        Some("lightgreen") => "[1;32m",
+                        Some("lightmagenta") => "[1;35m",
+                        Some("lightred") => "[1;31m",
+                        Some("magenta") => "[35m",
+                        Some("red") => "[31m",
+                        Some("reset") => "[0m",
+                        Some("reverse") => "[7m",
+                        Some("yellow") => "[1;33m",
+                        Some(_) => continue,
+                    };
+                    // Only the local file may control the terminal.
+                    if local { out.push('\x1b'); out.push_str(code); }
                 }
+                // Like agetty, keep the character after the backslash.
+                other if local || !other.is_control() => out.push(other),
+                _ => {}
             }
         }
         if out.len() > LIMIT {
@@ -223,6 +262,13 @@ impl Banner {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn codes_of_stock_banners_are_expanded() {
+        let mut banner = Banner::default();
+        banner.append("\\e{red}x\\e{reset} \\a|\\u|\\U|\\O|\\b\n", "tty2", false);
+        assert!(!banner.output.contains('\\'), "{:?}", banner.output);
+    }
 
     #[test]
     fn address_codes_are_expanded() {

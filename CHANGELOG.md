@@ -91,6 +91,12 @@ Files from 1.x keep working. See [Upgrading from 1.x](docs/configuration.md#upgr
 - Smaller differences from xterm: `CSI e` ignores the scroll region, `CSI 1 K` and `CSI 1 J` keep a pending line wrap, and a rectangle that starts outside the screen changes nothing.
 - Kitty keyboard: releasing a digit or operator on the keypad is reported.
 - On screens wider than 223 cells, a click beyond that column no longer acts on column 223 in programs that use the oldest mouse format.
+- Closing a pane gives its programs up to 30 seconds to save their work. They were killed after half a second.
+- With shared logins, the last login and the message of the day no longer go missing from the pane.
+- On systems with SELinux, `history_file` works, and bcon may lock its memory and use real-time priority. The policy denied both.
+- The login screen shows `\a` (addresses of the network interfaces) and colors such as `\e{red}` from `/etc/issue`, as on openSUSE Tumbleweed.
+- Waking from sleep sets up the display only once.
+- A final release replaces an installed prerelease `.deb`.
 
 ## [1.12.1] - 2026-12-30
 

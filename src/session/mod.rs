@@ -20,6 +20,7 @@ pub struct ResumeDetector {
     offset: Option<u64>,
     next_check: u64,
     counters: Option<[u64; 2]>,
+    uncounted: bool,
 }
 
 // Some virtual clocks advance through s2idle. Also check the kernel's
@@ -54,8 +55,15 @@ impl ResumeDetector {
             return false;
         }
         self.next_check = after + 500_000;
-        let changed = self.update_counts(suspend_counts());
-        elapsed || changed
+        self.report(elapsed, suspend_counts())
+    }
+
+    fn report(&mut self, elapsed: bool, counts: Option<[u64; 2]>) -> bool {
+        let changed = self.update_counts(counts);
+        // The kernel counts a suspend only after it has thawed programs.
+        let counted = changed && std::mem::take(&mut self.uncounted);
+        self.uncounted |= elapsed && !changed;
+        elapsed || changed && !counted
     }
 
     fn update_counts(&mut self, current: Option<[u64; 2]>) -> bool {
@@ -94,4 +102,14 @@ fn detects_s2idle_without_a_clock_gap() {
     assert!(detector.update_counts(Some([5, 1])));
     assert!(!detector.update_counts(Some([5, 1])));
     assert!(detector.update_counts(Some([5, 2])));
+}
+
+#[test]
+fn one_suspend_is_reported_once() {
+    let mut detector = ResumeDetector::default();
+    assert!(!detector.report(false, Some([4, 0])));
+    // Programs run again before the kernel counts the suspend.
+    assert!(detector.report(true, Some([4, 0])));
+    assert!(!detector.report(false, Some([5, 0])));
+    assert!(detector.report(false, Some([6, 0])));
 }

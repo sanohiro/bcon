@@ -118,6 +118,9 @@ impl Pty {
         let Some(listener) = &self.listener else {
             return Ok(None);
         };
+        // The pane still has to show what login printed, such as the message
+        // of the day. The supervisor waits for its first request.
+        if self.unread_output() { return Ok(None); }
         let socket = match listener.accept() {
             Ok((socket, _)) => socket,
             Err(e) if e.kind() == io::ErrorKind::WouldBlock => return Ok(None),
@@ -375,6 +378,38 @@ mod tests {
         ] {
             assert!(!eligible(user, shell.as_ref()));
         }
+    }
+
+    /// login prints the last login and the message of the day right before
+    /// it starts the supervisor.
+    #[test]
+    fn requires_pty_login_messages_stay_in_the_pane() -> Result<()> {
+        if !Uid::effective().is_root() { return Ok(()); }
+        let mut cmd = Command::new("perl");
+        cmd.args(["-e", r#"use Socket; $| = 1; print "Last login: today\n"; socket(S, AF_UNIX, SOCK_STREAM, 0) or die;
+            connect(S, pack_sockaddr_un("\0" . $ENV{BCON_LOGIN_SOCKET})) or die $!; sleep 5"#]);
+        unsafe {
+            cmd.pre_exec(|| { prepare_child_tty()?; nix::unistd::setuid(Uid::from_raw(1000))?; Ok(()) });
+        }
+        let listener = listen(&mut cmd)?;
+        let size = Winsize { ws_row: 24, ws_col: 80, ws_xpixel: 0, ws_ypixel: 0 };
+        let mut pty = Pty::spawn_command(cmd, open_pty(&size)?, "xterm", &[])?;
+        pty.listener = Some(listener);
+        let mut shown = Vec::new();
+        let end = std::time::Instant::now() + std::time::Duration::from_secs(3);
+        // The main loop wakes, looks for the supervisor and then reads output.
+        let anchor = loop {
+            assert!(std::time::Instant::now() < end, "no session");
+            let mut fd = pty.session_poll().unwrap();
+            unsafe { libc::poll(&mut fd, 1, 1000) };
+            if let Some(anchor) = pty.start_session()? { break anchor; }
+            let mut buf = [0; 4096];
+            let n = pty.read(&mut buf)?;
+            shown.extend_from_slice(&buf[..n]);
+        };
+        assert!(!anchor.unread_output());
+        assert_eq!(shown, b"Last login: today\r\n");
+        Ok(())
     }
 
     #[test]

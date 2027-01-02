@@ -1051,6 +1051,11 @@ pub(super) fn end_helper(child: &mut std::process::Child) {
     let _ = reap(child);
 }
 
+/// How long a closed pane's programs may take to save their work. foot also
+/// waits 30 seconds. At exit or logout the user waits, so end them sooner.
+const CLOSE_GRACE: std::time::Duration = std::time::Duration::from_secs(30);
+const EXIT_GRACE: std::time::Duration = std::time::Duration::from_millis(500);
+
 fn reaper() -> &'static Option<std::sync::mpsc::Sender<Reap>> {
     static REAPER: std::sync::OnceLock<Option<std::sync::mpsc::Sender<Reap>>> =
         std::sync::OnceLock::new();
@@ -1072,21 +1077,28 @@ fn reaper() -> &'static Option<std::sync::mpsc::Sender<Reap>> {
                     let msg = if idle {
                         rx.recv().ok()
                     } else {
-                        match rx.recv_timeout(Duration::from_millis(10)) {
+                        match rx.recv_timeout(Duration::from_millis(if finishing.is_empty() { 100 } else { 10 })) {
                             Ok(msg) => Some(msg),
                             Err(RecvTimeoutError::Timeout) => None,
                             Err(RecvTimeoutError::Disconnected) => break,
                         }
                     };
+                    let grace = if finishing.is_empty() { CLOSE_GRACE } else { EXIT_GRACE };
                     match msg {
                         Some(Reap::Child(pid)) => {
-                            children.push((pid, Some(Instant::now() + Duration::from_millis(500))))
+                            children.push((pid, Some(Instant::now() + grace)))
                         }
                         #[cfg(target_os = "linux")]
                         Some(Reap::Foreground(job)) => {
-                            jobs.push((job, Instant::now() + Duration::from_millis(500)));
+                            jobs.push((job, Instant::now() + grace));
                         }
-                        Some(Reap::Finish(done)) => finishing.push(done),
+                        Some(Reap::Finish(done)) => {
+                            finishing.push(done);
+                            let end = Instant::now() + EXIT_GRACE;
+                            for (_, deadline) in &mut children { *deadline = deadline.map(|at| at.min(end)); }
+                            #[cfg(target_os = "linux")]
+                            for (_, deadline) in &mut jobs { *deadline = (*deadline).min(end); }
+                        }
                         None if idle => break,
                         None => {}
                     }
@@ -1132,7 +1144,13 @@ fn reaper() -> &'static Option<std::sync::mpsc::Sender<Reap>> {
     })
 }
 
+/// Tests share the reaper: finishing in one cuts the time of another short.
+#[cfg(test)]
+static FINISHING: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
 pub fn finish_reaping() {
+    #[cfg(test)]
+    let _turn = FINISHING.lock();
     let (done, rx) = std::sync::mpsc::channel();
     if let Some(tx) = reaper() {
         if tx.send(Reap::Finish(done)).is_ok() {
@@ -1227,6 +1245,39 @@ mod tests {
             Pty::process_uids(std::process::id() as i32),
             Some((Uid::current().as_raw(), Uid::effective().as_raw())),
         );
+    }
+
+    #[test]
+    fn requires_pty_closing_a_pane_lets_programs_save() -> Result<()> {
+        let _turn = FINISHING.lock();
+        for (name, body, wrap) in [
+            ("shell", "trap 'sleep 1; echo saved > FILE; exit' HUP; echo ready; while :; do sleep 0.05; done", false),
+            ("foreground job", "trap 'sleep 1; echo saved > FILE; exit' HUP; echo ready; while :; do sleep 0.05; done", true),
+        ] {
+            let dir = tempfile::tempdir()?;
+            let file = dir.path().join("saved");
+            let script = dir.path().join("script");
+            std::fs::write(&script, body.replace("FILE", file.to_str().unwrap()))?;
+            let run = format!("bash {}", script.display());
+            let mut pty = if wrap { Pty::bash(80, 24, &["-i"])? } else { Pty::bash(80, 24, &[script.to_str().unwrap()])? };
+            if wrap { pty.write_all(format!("{run}\n").as_bytes())?; }
+            let mut out = String::new();
+            let end = std::time::Instant::now() + std::time::Duration::from_secs(5);
+            let mut buf = [0; 4096];
+            while !out.contains("ready") && std::time::Instant::now() < end {
+                let n = pty.read(&mut buf)?;
+                out.push_str(&String::from_utf8_lossy(&buf[..n]));
+                std::thread::sleep(std::time::Duration::from_millis(5));
+            }
+            assert!(out.contains("ready"), "{out}");
+            drop(pty);
+            let end = std::time::Instant::now() + std::time::Duration::from_secs(10);
+            while !file.exists() && std::time::Instant::now() < end {
+                std::thread::sleep(std::time::Duration::from_millis(20));
+            }
+            assert!(file.exists(), "{name}");
+        }
+        Ok(())
     }
 
     #[test]
