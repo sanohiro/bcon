@@ -2310,35 +2310,8 @@ impl Terminal {
     /// Mirrors the unhook logic in parser.rs but operates on Terminal fields.
     fn finish_dcs_sixel(&mut self) {
         self.grid.output_changed = true;
-        // SixelDecoder is already imported at module level (use sixel::SixelDecoder)
         if let Some(DcsHandler::Sixel(decoder)) = self.dcs_handler.take() {
-            let id = self.images.unnamed_id();
-            if let Some(sixel_img) = decoder.finish_with_registers(id, self.grid.sixel_registers.as_mut()) {
-                info!(
-                    "Sixel image decode complete: {}x{} (id={})",
-                    sixel_img.width, sixel_img.height, sixel_img.id
-                );
-                let term_img = TerminalImage::new(sixel_img.id, sixel_img.width, sixel_img.height, sixel_img.data);
-                let img_id = self.images.insert_for_grid(&self.grid, term_img, false);
-                self.images.prune_evicted(&mut self.grid);
-                self.dirty_image_ids.insert(img_id);
-                // The next image in this batch must not evict this one.
-                self.images.placed.insert(img_id);
-                if let Some(image) = self.images.get(img_id) {
-                    let superseded = self.grid.place_sixel(
-                        img_id,
-                        image.width,
-                        image.height,
-                        self.cell_width,
-                        self.cell_height,
-                    );
-                    for old_id in superseded {
-                        if !self.images.unnamed.contains(&old_id) || self.grid.references_image(old_id) { continue; }
-                        self.images.remove(old_id);
-                        self.dirty_image_ids.insert(old_id);
-                    }
-                }
-            }
+            performer!(self).finish_sixel(decoder);
         }
     }
 
@@ -5747,7 +5720,7 @@ mod animation_tests {
         t.search.as_mut().unwrap().query = "def".into();
         assert!(t.submit_search());
         assert_eq!(t.current_match_line(), Some((0, 3)));
-        feed_output(&mut t, b"\x1b[H\n");
+        feed_output(&mut t, b"\x1b[H\x1b[K");
         t.navigate_search(false);
         assert_eq!(t.current_match_line(), None);
     }
@@ -6454,7 +6427,7 @@ mod animation_tests {
         assert!(term.grid.modes.application_cursor_keys);
         assert!(term.grid.modes.insert_mode);
         assert_eq!(term.grid.keyboard.kitty_flags, 1);
-        assert_eq!(term.grid.shell.prompt_row, Some(0));
+        assert!(term.grid.shell.pending_prompt.is_some());
         feed_output(&mut term, b"q");
         assert!(term.grid.output_changed);
         assert_eq!(term.grid.cell(0, 0).ch(), '─');
@@ -7444,6 +7417,75 @@ mod review_regression_tests {
         while term.has_buffered_output() {
             term.process_pty_output(bytes.len()).unwrap();
         }
+    }
+
+    fn lines(cols: usize, rows: usize, data: &str) -> String {
+        let mut t = Terminal::test_with_scrollback(cols, rows, 100);
+        feed(&mut t, data.as_bytes());
+        t.history_text()
+    }
+
+    /// bash and fish move down inside a wrapped command with a line feed.
+    #[test]
+    fn moving_through_a_wrapped_command_keeps_it_one_line() {
+        let moves = "\x1b[A\r\x1b[C\x1b[C\r\n\r\x1b[7C";
+        assert_eq!(lines(10, 5, &format!("$ echo abcdefghij{moves}")), "$ echo abcdefghij\n");
+        let mut t = Terminal::test_with_scrollback(10, 5, 100);
+        feed(&mut t, format!("\x1b]133;A\x07$ \x1b]133;B\x07echo abcdefghij{moves}").as_bytes());
+        assert!(t.prompt_click_keys(0, 4).is_some());
+        // Rows filled again up to the margin are lines of their own.
+        assert_eq!(lines(10, 5, "aaaaaaaaaabb\r\x1b[Abbbbbbbbbb\r\ncc"), "bbbbbbbbbb\ncc\n");
+    }
+
+    #[test]
+    fn row_edits_do_not_join_unrelated_lines() {
+        for (rows, data, want) in [
+            (5, "aaaaaaaaaabb\r\nnext\x1b[2;1H\x1b[M", "aaaaaaaaaa\nnext\n"),
+            (5, "aaaaaaaaaabb\x1b[2;1H\x1b[Lnew", "aaaaaaaaaa\nnew\nbb\n"),
+            (5, "aaaaaaaaaabb\r\nx\r\ny\x1b[2;4r\x1b[4;1H\nnew", "aaaaaaaaaa\nx\ny\nnew\n"),
+            (2, "aaaaaaaaaabbbbbbbbbbcc\x1b[2;1H\x1b[1J\x1b[Hnew", "aaaaaaaaaa\nnew\n c\n"),
+            (3, "\r\naaaaaaaaaabb\x1b[H\x1b[L\x1b[3;1H\nnew", "\n\naaaaaaaaaa\nnew\n"),
+            (3, "\r\naaaaaaaaaabb\x1b[T\x1b[3;1H\nnew", "\n\naaaaaaaaaa\nnew\n"),
+            // Text that wraps at the bottom of a region stays together.
+            (4, "\x1b[1;3r\x1b[3;1Haaaaaaaaaabb", "\n\naaaaaaaaaabb\n"),
+        ] {
+            assert_eq!(lines(10, rows, data), want, "{data:?}");
+        }
+    }
+
+    #[test]
+    fn narrowing_keeps_the_end_of_output_inside_trailing_spaces() {
+        let mut t = Terminal::test_with_scrollback(16, 3, 100);
+        feed(&mut t, b"\x1b]133;A\x07$ \x1b]133;B\x07x\r\n\x1b]133;C\x07abc \x1b]133;D\x07");
+        t.resize_with_cells(3, 3, 8, 16);
+        assert!(t.last_output_text().is_some());
+    }
+
+    #[test]
+    fn erasing_to_the_left_keeps_a_pending_wrap_and_off_page_rectangles_are_empty() {
+        for erase in ["\x1b[1K", "\x1b[1J"] { assert_eq!(lines(5, 3, &format!("abcde{erase}Q")), "     Q\n"); }
+        for erase in ["\x1b[9;1;9;5$z", "\x1b[1;9;2;9$z", "\x1b[120;9;9;9;9$x"] {
+            assert_eq!(lines(5, 2, &format!("abcde\r\nfghij{erase}")), "abcde\nfghij\n");
+        }
+    }
+
+    /// Like xterm, kitty and libvterm.
+    #[test]
+    fn scosc_shares_the_saved_cursor_and_vpr_ignores_the_scroll_region() {
+        let at = |data: &str| {
+            let mut t = Terminal::test_with_scrollback(20, 6, 0);
+            feed(&mut t, data.as_bytes());
+            feed(&mut t, b"X");
+            let (row, col) = (t.grid.cursor_row, t.grid.cursor_col - 1);
+            (row, col, t.grid.row_cells(row)[col].fg)
+        };
+        let red = grid::Color::Indexed(1);
+        assert_eq!(at("abc\x1b[31m\x1b[u"), (0, 0, grid::Color::Default));
+        assert_eq!(at("abc\x1b[31m\x1b[s\x1b[m\x1b[5;5H\x1b[u"), (0, 3, red));
+        assert_eq!(at("abc\x1b[31m\x1b7\x1b[m\x1b[5;5H\x1b[u"), (0, 3, red));
+        assert_eq!(at("\x1b[2;3r\x1b[9e").0, 5);
+        assert_eq!(at("\x1b[2;3r\x1b[9B").0, 2);
+        assert_eq!(at("\x1b[2;3r\x1b[?6h\x1b[9e").0, 2);
     }
 
     #[test]

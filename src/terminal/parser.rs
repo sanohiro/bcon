@@ -250,7 +250,7 @@ impl<'a> Perform for Performer<'a> {
             }
             ('e', []) => {
                 // VPR - Vertical Position Relative
-                self.grid.move_cursor_down(param_or_default(param0, 1));
+                self.grid.move_cursor_down_absolute(param_or_default(param0, 1));
             }
             ('I', []) => {
                 // CHT - Cursor Forward Tabulation
@@ -330,11 +330,11 @@ impl<'a> Perform for Performer<'a> {
             }
             ('s', []) => {
                 // SCOSC - Save Cursor Position
-                self.grid.save_cursor();
+                self.grid.save_dec_cursor();
             }
             ('u', []) => {
                 // SCORC - Restore Cursor Position
-                self.grid.restore_cursor();
+                self.grid.restore_dec_cursor();
             }
             ('n', []) => {
                 // DSR - Device Status Report
@@ -946,45 +946,7 @@ impl<'a> Perform for Performer<'a> {
                     // Generate DECRQSS response
                     self.handle_decrqss(&buffer);
                 }
-                DcsHandler::Sixel(decoder) => {
-                    let id = self.images.unnamed_id();
-                    if let Some(sixel_img) = decoder.finish_with_registers(id, self.grid.sixel_registers.as_mut()) {
-                        info!(
-                            "Sixel image decode complete: {}x{} (id={})",
-                            sixel_img.width, sixel_img.height, sixel_img.id
-                        );
-                        self.grid.output_changed = true;
-                        // Convert SixelImage to TerminalImage
-                        let term_img = TerminalImage::new(sixel_img.id, sixel_img.width, sixel_img.height, sixel_img.data);
-                        let img_id = self.images.insert_for_grid(self.grid, term_img, false);
-                        self.images.prune_evicted(self.grid);
-                        // Mark for GPU texture upload — without this the
-                        // renderer never sees the new pixel data and the
-                        // placement renders as a solid black rectangle.
-                        self.dirty_image_ids.insert(img_id);
-                        // Place image on grid
-                        if let Some(image) = self.images.get(img_id) {
-                            let superseded = self.grid.place_sixel(
-                                img_id,
-                                image.width,
-                                image.height,
-                                self.cell_width,
-                                self.cell_height,
-                            );
-                            // `mpv --vo=sixel` replays the same absolute
-                            // cell every frame because it resets the cursor
-                            // before each DCS. Reclaim the RGBA backing
-                            // buffer and GPU texture of the frame we just
-                            // superseded so neither the image registry nor
-                            // the texture cache grows unbounded.
-                            for old_id in superseded {
-                                if !self.images.unnamed.contains(&old_id) { continue; }
-                                self.images.remove(old_id);
-                                self.dirty_image_ids.insert(old_id);
-                            }
-                        }
-                    }
-                }
+                DcsHandler::Sixel(decoder) => self.finish_sixel(decoder),
             }
         }
     }
@@ -1870,7 +1832,6 @@ impl<'a> Performer<'a> {
                     .chars().filter(|c| !c.is_control()).take(200).collect();
                 self.grid.shell.running = Some((command, std::time::Instant::now()));
                 self.grid.shell.output = [Some(position), None];
-                self.grid.shell.command_row = Some(self.grid.cursor_row);
             }
             "D" => {
                 // Command finished: D or D;exit_code
@@ -1895,7 +1856,6 @@ impl<'a> Performer<'a> {
                         }
                     }
                 }
-                self.grid.shell.last_exit_code = exit_code;
                 if let Some((command, start)) = self.grid.shell.running.take() {
                     let time = start.elapsed();
                     let finished = &mut self.grid.shell.finished;
@@ -1903,7 +1863,6 @@ impl<'a> Performer<'a> {
                         finished.push(super::grid::FinishedCommand { command, time, exit_code });
                     }
                 }
-                self.grid.shell.command_row = None;
             }
             _ => {
                 trace!("Unhandled OSC 133: marker={}", marker);
@@ -2211,6 +2170,29 @@ impl<'a> Performer<'a> {
         *self.notification_seq += 1;
         if self.notifications.len() > super::MAX_NOTIFICATIONS {
             self.notifications.pop_front();
+        }
+    }
+
+    /// Store a finished Sixel image and place it at the cursor.
+    pub(super) fn finish_sixel(&mut self, decoder: SixelDecoder) {
+        let id = self.images.unnamed_id();
+        let Some(image) = decoder.finish_with_registers(id, self.grid.sixel_registers.as_mut()) else { return };
+        info!("Sixel image decode complete: {}x{} (id={})", image.width, image.height, image.id);
+        self.grid.output_changed = true;
+        let (width, height) = (image.width, image.height);
+        let image = TerminalImage::new(image.id, width, height, image.data);
+        let id = self.images.insert_for_grid(self.grid, image, false);
+        self.images.prune_evicted(self.grid);
+        self.dirty_image_ids.insert(id);
+        // The next image in this batch must not evict this one.
+        self.images.placed.insert(id);
+        if self.images.get(id).is_none() { return; }
+        // `mpv --vo=sixel` draws every frame over the same cell. Free the
+        // images this one replaced so they do not pile up.
+        for old in self.grid.place_sixel(id, width, height, self.cell_width, self.cell_height) {
+            if !self.images.unnamed.contains(&old) || self.grid.references_image(old) { continue; }
+            self.images.remove(old);
+            self.dirty_image_ids.insert(old);
         }
     }
 

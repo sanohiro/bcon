@@ -84,6 +84,12 @@ Files from 1.x keep working. See [Upgrading from 1.x](docs/configuration.md#upgr
 - Kitty keyboard: programs that ask for every key learn whether Caps Lock and Num Lock are on. Menu, Pause, Print Screen, Scroll Lock and F13 to F35 are reported.
 - A list of single keys that was open when you switched to another console no longer takes the first key after you return.
 - In split panes, parts of glyphs that reach out of their cell, such as circled digits at the left edge and stacked accents on the first line, no longer stay on screen after the text is erased.
+- A wrapped command stays one line after moving through it in bash or fish. Copying it no longer adds a line break, and a click on its first row moves the cursor again.
+- Inserting, deleting or scrolling rows below a wrapped line no longer joins it with the line that takes the place of its rest.
+- The output of the last command can still be copied after the window became narrower than its last line.
+- `CSI u` without a saved cursor goes to the top left, and `CSI s` and `CSI u` also save and restore colors, as in xterm and kitty.
+- Smaller differences from xterm: `CSI e` ignores the scroll region, `CSI 1 K` and `CSI 1 J` keep a pending line wrap, and a rectangle that starts outside the screen changes nothing.
+- Kitty keyboard: releasing a digit or operator on the keypad is reported.
 
 ## [1.12.1] - 2026-12-30
 

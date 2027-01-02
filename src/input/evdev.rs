@@ -1981,7 +1981,7 @@ fn encode_kitty_keyboard(
         // Disambiguation only covers keypad keys that produce no text.
         // Digits and operators stay text until every key is reported.
         let text_key = (57399..=57416).contains(&code) && code != 57414;
-        if text_key && !all_keys && !disambiguate_mods {
+        if text_key && !all_keys && !disambiguate_mods && !(report_events && action == KeyAction::Release) {
             return None;
         }
         let suffix = if code == 57427 { '~' } else { 'u' };
@@ -2270,7 +2270,7 @@ mod keypad_navigation_tests {
         assert_eq!(send(KEY_KP_9, "9", 24, Press, false), b"\x1b[57408;1;57u");
         assert_eq!(send(KEY_KP_9, "9", 1, Press, false), b"9");
         assert_eq!(send(KEY_KP_Add, "+", 3, Repeat, false), b"+");
-        assert_eq!(send(KEY_KP_9, "", 3, Release, false), b"");
+        assert_eq!(send(KEY_KP_9, "", 3, Release, false), b"\x1b[57408;1:3u");
         assert_eq!(send(KEY_KP_9, "9", 1, Press, true), b"\x1b[57408;9u");
         assert_eq!(send(KEY_KP_Enter, "\r", 1, Press, false), b"\x1b[57414u");
         assert_eq!(send(KEY_KP_9, "9", 26, Release, false), b"\x1b[57408;1:3u");

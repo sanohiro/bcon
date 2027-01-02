@@ -1989,12 +1989,6 @@ pub struct FinishedCommand {
 /// Shell integration state (OSC 133)
 #[derive(Debug, Clone, Default)]
 pub struct ShellState {
-    /// Prompt start row
-    pub prompt_row: Option<usize>,
-    /// Command execution start row
-    pub command_row: Option<usize>,
-    /// Last command exit code
-    pub last_exit_code: Option<i32>,
     /// How the prompt on screen takes clicks, until its command starts
     pub(super) click: Option<PromptClick>,
     /// Where the prompt ended (OSC 133 B)
@@ -2137,8 +2131,6 @@ pub struct Grid {
     scrollback_wrapped: VecDeque<bool>,
     /// Maximum scrollback lines
     pub max_scrollback: usize,
-    /// Saved cursor position
-    saved_cursor: Option<(usize, usize)>,
     /// Last printed character for REP. NUL means nothing has been printed.
     last_char: char,
     /// Top of scroll region (0-indexed)
@@ -2348,7 +2340,6 @@ impl Grid {
             scrollback: VecDeque::new(),
             scrollback_wrapped: VecDeque::new(),
             max_scrollback,
-            saved_cursor: None,
             last_char: '\0',
             scroll_top: 0,
             scroll_bottom: rows - 1,
@@ -2862,9 +2853,9 @@ impl Grid {
         }
     }
 
-    /// The cursor row no longer continues the line above it.
-    fn break_wrap_above(&mut self) {
-        let Some(above) = self.cursor_row.checked_sub(1) else { return self.break_history_wrap() };
+    /// `row` no longer continues the line above it.
+    fn break_wrap_above(&mut self, row: usize) {
+        let Some(above) = row.checked_sub(1) else { return self.break_history_wrap() };
         if std::mem::take(&mut self.wrapped_lines[above]) { self.note_edit(above); }
     }
 
@@ -2923,12 +2914,11 @@ impl Grid {
     }
 
     pub fn mark_prompt(&mut self) {
-        self.shell.prompt_row = Some(self.cursor_row);
         if self.alternate_screen.is_none() {
             // Zsh pads an unfinished line until it wraps. The prompt below
             // it is a new line and must not join it on resize.
             if self.cursor_col == 0 {
-                self.break_wrap_above();
+                self.break_wrap_above(self.cursor_row);
             }
             self.cells[self.cursor_row].prompt = true;
             self.shell.pending_prompt = Some((self.scrollback_total + self.cursor_row as u64, 0));
@@ -3118,6 +3108,10 @@ impl Grid {
     /// next character to wrap. Any other cursor or editing operation cancels
     /// that pending wrap and acts on the last column, as in xterm.
     fn cancel_pending_wrap(&mut self) {
+        // The row was filled again and ends here.
+        if self.cursor_col == self.cols && std::mem::take(&mut self.wrapped_lines[self.cursor_row]) {
+            self.note_edit(self.cursor_row);
+        }
         self.cursor_col = self.cursor_col.min(self.cols - 1);
     }
 
@@ -3938,6 +3932,13 @@ impl Grid {
         self.cursor_row = self.cursor_row.saturating_add(n).min(bottom);
     }
 
+    /// Move cursor down without regard to the scroll region (CSI e)
+    pub fn move_cursor_down_absolute(&mut self, n: usize) {
+        self.cancel_pending_wrap();
+        let bottom = if self.modes.origin_mode { self.scroll_bottom } else { self.rows - 1 };
+        self.cursor_row = self.cursor_row.saturating_add(n).min(bottom);
+    }
+
     /// Move cursor to a column (CHA / HPA, 1-based); the row is unchanged.
     pub fn move_cursor_to_col(&mut self, col: usize) {
         self.cursor_col = col.saturating_sub(1).min(self.cols - 1);
@@ -4012,14 +4013,14 @@ impl Grid {
     /// Uses current SGR background color per ECMA-48
     pub fn erase_in_display(&mut self, mode: u16) {
         if mode <= 2 {
-            self.cancel_pending_wrap();
+            if mode != 1 { self.cancel_pending_wrap(); }
             let first = if mode == 0 { self.cursor_row } else { 0 };
             let last = if mode == 1 { self.cursor_row } else { self.rows - 1 };
             // Erasing a continuation row from its first cell ends the line above.
-            if mode == 0 && self.cursor_col == 0 && self.cursor_row > 0 { self.break_wrap_above(); }
+            if mode == 0 && self.cursor_col == 0 && self.cursor_row > 0 { self.break_wrap_above(self.cursor_row); }
             if (first..=last).all(|row| {
                 let start = if mode == 0 && row == first { self.cursor_col } else { 0 };
-                let end = if mode == 1 && row == last { self.cursor_col + 1 } else { self.cols };
+                let end = if mode == 1 && row == last { (self.cursor_col + 1).min(self.cols) } else { self.cols };
                 self.already_blank(row, start, end)
             }) {
                 if mode == 2 || (mode == 0 && (self.cursor_row, self.cursor_col) == (0, 0)) {
@@ -4044,6 +4045,7 @@ impl Grid {
             }
             1 => {
                 // Erase from start to cursor
+                self.break_history_wrap();
                 for row in 0..self.cursor_row {
                     self.clear_row_with_bg(row);
                     self.wrapped_lines[row] = false;
@@ -4105,10 +4107,11 @@ impl Grid {
     /// mode: 0=from cursor, 1=to cursor, 2=entire line
     /// Uses current SGR background color per ECMA-48
     pub fn erase_in_line(&mut self, mode: u16) {
-        self.cancel_pending_wrap();
+        // Erasing to the left keeps a pending wrap, as in xterm.
+        if mode != 1 { self.cancel_pending_wrap(); }
         let row = self.cursor_row;
         let start = if mode == 0 { self.cursor_col } else { 0 };
-        let end = if mode == 1 { self.cursor_col + 1 } else { self.cols };
+        let end = if mode == 1 { (self.cursor_col + 1).min(self.cols) } else { self.cols };
         if self.already_blank(row, start, end) { return; }
         self.output_changed = true;
         let blank = self.blank_cell();
@@ -4278,7 +4281,10 @@ impl Grid {
             self.scroll_up(n);
             self.scroll_top = bottom + 1 - n;
             let images = std::mem::take(&mut self.image_placements);
+            // The last row may have just wrapped into the gap.
+            let above = self.scroll_top.checked_sub(1).filter(|&row| self.wrapped_lines[row]);
             self.scroll_down(n);
+            if let Some(row) = above { self.wrapped_lines[row] = true; }
             self.image_placements = images;
             (self.scroll_top, self.scroll_bottom) = (0, bottom);
             return;
@@ -4297,7 +4303,7 @@ impl Grid {
         }
         let first = if to_scrollback { self.rows } else { top };
         self.note_edit(first);
-        if top == 0 && n != 0 && !to_scrollback { self.break_history_wrap(); }
+        if n != 0 && !to_scrollback { self.break_wrap_above(top); }
         if to_scrollback {
             // The history limit can be reduced after the grid is created.
             while self.scrollback.len() > self.max_scrollback {
@@ -4552,10 +4558,6 @@ impl Grid {
     /// Line feed (LF)
     pub fn linefeed(&mut self) {
         self.cancel_pending_wrap();
-        // Breaking a logical line changes search results even without new ink.
-        if std::mem::take(&mut self.wrapped_lines[self.cursor_row]) {
-            self.note_edit(self.cursor_row);
-        }
         if self.cursor_row == self.scroll_bottom {
             // Scrolling changes pixels even with a hidden cursor.
             self.output_changed = true;
@@ -4578,6 +4580,7 @@ impl Grid {
 
     /// Carriage return (CR)
     pub fn carriage_return(&mut self) {
+        self.cancel_pending_wrap();
         self.cursor_col = 0;
     }
 
@@ -4854,9 +4857,7 @@ impl Grid {
         self.cursor_col = 0;
         let n = n.min(bottom - self.cursor_row + 1);
         let start = self.cursor_row;
-        if start == 0 {
-            self.break_history_wrap();
-        }
+        self.break_wrap_above(start);
 
         // Move rows from start+n to bottom to start
         self.discard_moved_output(start, bottom);
@@ -5021,13 +5022,12 @@ impl Grid {
         let bottom = self.scroll_bottom;
         let region_height = bottom - top + 1;
         let n = n.min(region_height);
-        if top == 0 {
-            self.break_history_wrap();
-        }
+        self.break_wrap_above(top);
 
         // Shift rows down within scroll region
         self.discard_moved_output(top, bottom);
         self.rotate_rows(top, bottom, bottom + 1 - top - n);
+        self.wrapped_lines[bottom] = false;
 
         // Fill top with spaces (using current background)
         for row in top..(top + n) {
@@ -5057,20 +5057,7 @@ impl Grid {
         }
     }
 
-    /// Save cursor position (CSI s / SCOSC)
-    pub fn save_cursor(&mut self) {
-        self.saved_cursor = Some((self.cursor_row, self.cursor_col));
-    }
-
-    /// Restore cursor position (CSI u / SCORC)
-    pub fn restore_cursor(&mut self) {
-        if let Some((row, col)) = self.saved_cursor {
-            self.cursor_row = row.min(self.rows - 1);
-            self.cursor_col = if col == self.cols && self.modes.auto_wrap { col } else { col.min(self.cols - 1) };
-        }
-    }
-
-    /// Save cursor state (DECSC / ESC 7)
+    /// Save cursor state (DECSC / ESC 7, SCOSC / CSI s)
     /// Saves position, pen, charset, origin mode, auto-wrap per VT220 spec
     pub fn save_dec_cursor(&mut self) {
         self.saved_dec_cursor = Some(SavedCursor {
@@ -5086,7 +5073,7 @@ impl Grid {
         });
     }
 
-    /// Restore cursor state (DECRC / ESC 8)
+    /// Restore cursor state (DECRC / ESC 8, SCORC / CSI u)
     pub fn restore_dec_cursor(&mut self) {
         if let Some(saved) = self.saved_dec_cursor.clone() {
             self.cursor_row = saved.row.min(self.rows - 1);
@@ -5154,7 +5141,6 @@ impl Grid {
         self.active_charset = 0;
         // Reset saved cursor
         self.saved_dec_cursor = None;
-        self.saved_cursor = None;
         // Reset keyboard modes
         self.keyboard.kitty_flags = 0;
         self.keyboard.kitty_stack.clear();
@@ -5284,13 +5270,14 @@ impl Grid {
     }
 
     /// DEC rectangles are inclusive and one-based, relative to the margins in DECOM.
+    /// One that starts outside the page is empty, as in xterm.
     pub(super) fn rectangle(&self, [top, left, bottom, right]: [usize; 4])
         -> Option<(std::ops::Range<usize>, std::ops::Range<usize>)>
     {
         let (base, last) = if self.modes.origin_mode { self.scroll_region() } else { (0, self.rows - 1) };
-        let start = base + top.saturating_sub(1).min(last - base);
+        let start = base + top.saturating_sub(1);
         let end = if bottom == 0 { last + 1 } else { (base + bottom).min(last + 1) };
-        let left = left.saturating_sub(1).min(self.cols - 1);
+        let left = left.saturating_sub(1);
         let right = if right == 0 { self.cols } else { right.min(self.cols) };
         (start < end && left < right).then_some((start..end, left..right))
     }
@@ -5557,13 +5544,21 @@ impl Grid {
 
     /// Switch to alternate screen buffer (?1049 set)
     pub fn enter_alternate_screen(&mut self) {
-        self.note_edit(0);
-        if self.alternate_screen.is_some() {
-            return; // Already in alternate screen
+        if self.alternate_screen.is_none() {
+            // Save DECSC cursor before switching (per xterm ?1049 spec)
+            self.save_dec_cursor();
         }
-        // Save DECSC cursor before switching (per xterm ?1049 spec)
-        self.save_dec_cursor();
-        // Save current state (including pen and scroll region per xterm spec)
+        if self.enter_alternate_screen_1047() {
+            // 1049 inherits the active position, including pending wrap.
+            self.pen = Pen::default();
+        }
+    }
+
+    /// Switch to alternate screen without cursor save (?1047 set).
+    /// Returns whether the main screen was shown before.
+    pub fn enter_alternate_screen_1047(&mut self) -> bool {
+        self.note_edit(0);
+        if self.alternate_screen.is_some() { return false; }
         let saved = AlternateScreen {
             saved_dec_cursor: self.saved_dec_cursor.take(),
             cols: self.cols,
@@ -5592,129 +5587,63 @@ impl Grid {
         };
         self.alternate_screen = Some(saved);
         self.saved_dec_cursor = self.inactive_alt_cursor.take();
-        // Clear screen and reset state for alternate buffer
         self.cells = vec![Row::blank(self.cols); self.rows].into();
         self.wrapped_lines = vec![false; self.rows].into();
-        // 1049 inherits the active position, including pending wrap.
-        self.pen = Pen::default();
         self.scroll_top = 0;
         self.scroll_bottom = self.rows - 1;
-        // Mark all rows dirty for FBO cache invalidation
         self.mark_all_dirty();
+        true
     }
 
     /// Return to main screen buffer (?1049 reset)
     pub fn leave_alternate_screen(&mut self) {
-        if let Some(saved) = self.alternate_screen.take() {
-            self.note_edit(0);
-            self.inactive_alt_cursor = self.saved_dec_cursor.take();
-            self.saved_dec_cursor = saved.saved_dec_cursor;
-            let (cols, rows) = (self.cols, self.rows);
-            // Damage and pending scroll copies belong to the alternate screen.
-            self.dirty_rows.resize(saved.rows, true);
-            self.mark_all_dirty();
-            self.cols = saved.cols;
-            self.rows = saved.rows;
-            self.cells = saved.cells;
-            self.wrapped_lines = saved.wrapped_lines;
-            self.cursor_row = saved.cursor_row;
-            self.cursor_col = saved.cursor_col;
-            self.pen = saved.pen;
-            self.scroll_top = saved.scroll_top;
-            self.scroll_bottom = saved.scroll_bottom;
-            self.charset_g0 = saved.charset_g0;
-            self.charset_g1 = saved.charset_g1;
-            self.active_charset = saved.active_charset;
+        self.show_main_screen(true);
+    }
+
+    /// Return from alternate screen (?1047 reset)
+    pub fn leave_alternate_screen_1047(&mut self) {
+        self.show_main_screen(false);
+    }
+
+    /// `restore` also brings back the modes and the DECSC cursor (?1049).
+    fn show_main_screen(&mut self, restore: bool) {
+        let Some(saved) = self.alternate_screen.take() else {
+            // xterm restores the cursor even when already on the main screen.
+            if restore { self.restore_dec_cursor(); }
+            return;
+        };
+        self.note_edit(0);
+        self.inactive_alt_cursor = self.saved_dec_cursor.take();
+        self.saved_dec_cursor = saved.saved_dec_cursor;
+        let (cols, rows) = (self.cols, self.rows);
+        // Damage and pending scroll copies belong to the alternate screen.
+        self.dirty_rows.resize(saved.rows, true);
+        self.mark_all_dirty();
+        self.cols = saved.cols;
+        self.rows = saved.rows;
+        self.cells = saved.cells;
+        self.wrapped_lines = saved.wrapped_lines;
+        self.cursor_row = saved.cursor_row;
+        self.cursor_col = saved.cursor_col;
+        self.pen = saved.pen;
+        self.scroll_top = saved.scroll_top;
+        self.scroll_bottom = saved.scroll_bottom;
+        self.charset_g0 = saved.charset_g0;
+        self.charset_g1 = saved.charset_g1;
+        self.active_charset = saved.active_charset;
+        if restore {
             self.modes.origin_mode = saved.modes_snapshot.origin_mode;
             self.modes.insert_mode = saved.modes_snapshot.insert_mode;
             self.modes.reverse_video = saved.modes_snapshot.reverse_video;
             self.modes.auto_wrap = saved.modes_snapshot.auto_wrap;
-            self.restore_screen_placements(saved.image_placements);
-            (self.keyboard.kitty_flags, self.keyboard.kitty_stack) = saved.keyboard;
-            // Restore DECSC cursor (per xterm ?1049 spec)
-            self.restore_dec_cursor();
-            // History is reflowed only now, so every search hit may move.
-            if (cols, rows) != (self.cols, self.rows) { self.edited_from = 0; }
-            self.resize(cols, rows);
-            // Mark all rows dirty for FBO cache invalidation
-            self.mark_all_dirty();
-        } else {
-            // xterm restores the cursor even when already on the main screen.
-            self.restore_dec_cursor();
         }
-    }
-
-    /// Switch to alternate screen without cursor save (?1047 set)
-    pub fn enter_alternate_screen_1047(&mut self) {
-        self.note_edit(0);
-        if self.alternate_screen.is_some() {
-            return;
-        }
-        let saved = AlternateScreen {
-            saved_dec_cursor: self.saved_dec_cursor.take(),
-            cols: self.cols,
-            rows: self.rows,
-            cells: std::mem::take(&mut self.cells),
-            wrapped_lines: std::mem::take(&mut self.wrapped_lines),
-            cursor_row: self.cursor_row,
-            cursor_col: self.cursor_col,
-            pen: self.pen.clone(),
-            scroll_top: self.scroll_top,
-            scroll_bottom: self.scroll_bottom,
-            charset_g0: self.charset_g0,
-            charset_g1: self.charset_g1,
-            active_charset: self.active_charset,
-            modes_snapshot: ModeSnapshot {
-                origin_mode: self.modes.origin_mode,
-                insert_mode: self.modes.insert_mode,
-                reverse_video: self.modes.reverse_video,
-                auto_wrap: self.modes.auto_wrap,
-            },
-            image_placements: self.take_screen_placements(),
-            keyboard: (
-                std::mem::take(&mut self.keyboard.kitty_flags),
-                std::mem::take(&mut self.keyboard.kitty_stack),
-            ),
-        };
-        self.alternate_screen = Some(saved);
-        self.saved_dec_cursor = self.inactive_alt_cursor.take();
-        self.cells = vec![Row::blank(self.cols); self.rows].into();
-        self.wrapped_lines = vec![false; self.rows].into();
-        self.scroll_top = 0;
-        self.scroll_bottom = self.rows - 1;
+        self.restore_screen_placements(saved.image_placements);
+        (self.keyboard.kitty_flags, self.keyboard.kitty_stack) = saved.keyboard;
+        if restore { self.restore_dec_cursor(); }
+        // History is reflowed only now, so every search hit may move.
+        if (cols, rows) != (self.cols, self.rows) { self.edited_from = 0; }
+        self.resize(cols, rows);
         self.mark_all_dirty();
-    }
-
-    /// Return from alternate screen (?1047 reset)
-    /// Clears alternate screen before switching back (per xterm spec)
-    pub fn leave_alternate_screen_1047(&mut self) {
-        if let Some(saved) = self.alternate_screen.take() {
-            self.note_edit(0);
-            self.inactive_alt_cursor = self.saved_dec_cursor.take();
-            self.saved_dec_cursor = saved.saved_dec_cursor;
-            let (cols, rows) = (self.cols, self.rows);
-            // Damage and pending scroll copies belong to the alternate screen.
-            self.dirty_rows.resize(saved.rows, true);
-            self.mark_all_dirty();
-            self.cols = saved.cols;
-            self.rows = saved.rows;
-            self.cells = saved.cells;
-            self.wrapped_lines = saved.wrapped_lines;
-            self.cursor_row = saved.cursor_row;
-            self.cursor_col = saved.cursor_col;
-            self.pen = saved.pen;
-            self.scroll_top = saved.scroll_top;
-            self.scroll_bottom = saved.scroll_bottom;
-            self.charset_g0 = saved.charset_g0;
-            self.charset_g1 = saved.charset_g1;
-            self.active_charset = saved.active_charset;
-            self.restore_screen_placements(saved.image_placements);
-            (self.keyboard.kitty_flags, self.keyboard.kitty_stack) = saved.keyboard;
-            // History is reflowed only now, so every search hit may move.
-            if (cols, rows) != (self.cols, self.rows) { self.edited_from = 0; }
-            self.resize(cols, rows);
-            self.mark_all_dirty();
-        }
     }
 
     pub fn pointer_shape(&self) -> super::pointer_shape::PointerShape {
@@ -5736,13 +5665,12 @@ impl Grid {
         // The cursor moves to the left margin (VT510, xterm)
         self.cursor_col = 0;
         let n = n.min(bottom - self.cursor_row + 1);
-        if self.cursor_row == 0 {
-            self.break_history_wrap();
-        }
+        self.break_wrap_above(self.cursor_row);
 
         // Shift down
         self.discard_moved_output(self.cursor_row, bottom);
         self.rotate_rows(self.cursor_row, bottom, bottom + 1 - self.cursor_row - n);
+        self.wrapped_lines[bottom] = false;
         self.move_sixel_rows(self.cursor_row, bottom, n, false);
 
         // Clear inserted rows (using current background)
@@ -6200,9 +6128,6 @@ impl Grid {
                 if let Some(saved) = &mut self.saved_dec_cursor {
                     saved.row = saved.row.saturating_sub(pushed);
                 }
-                if let Some((row, _)) = &mut self.saved_cursor {
-                    *row = row.saturating_sub(pushed);
-                }
             }
             self.cells.resize_with(new_rows, Row::default);
             for row in &mut self.cells {
@@ -6218,11 +6143,10 @@ impl Grid {
         if !reflowed {
             if !self.is_alternate_screen() {
                 let limit = self.scrollback_total + new_rows as u64;
-                self.shell.commands.retain(|cmd| cmd.iter().all(|&(r, c)| r < limit && c <= new_cols));
+                self.shell.commands.retain(|cmd| cmd.iter().all(|&(r, _)| r < limit));
+                for (_, c) in self.shell.commands.iter_mut().flatten() { *c = (*c).min(new_cols); }
                 for pos in self.shell.output.iter_mut().chain([&mut self.shell.pending_prompt, &mut self.shell.input]) {
-                    if pos.is_some_and(|(r, c)| r >= self.scrollback_total + new_rows as u64 || c > new_cols) {
-                        *pos = None;
-                    }
+                    *pos = pos.filter(|&(r, _)| r < limit).map(|(r, c)| (r, c.min(new_cols)));
                 }
             }
             let lost = self.scrollback_total - self.scrollback.len() as u64 - oldest;
@@ -6344,11 +6268,12 @@ impl Grid {
         // Bound padding even for extreme aspect ratios or many overlapping images.
         let mut padding_budget = history_len + new_rows;
 
-        // The cursor, both saved cursors and the old top of the screen.
+        // The cursor, the saved cursor and the old top of the screen, then
+        // the positions of the user and the output of the last command.
+        const OWN_MARKS: usize = 3;
         let mut marks = [
             Some((history_len + self.cursor_row, self.cursor_col)),
             self.saved_dec_cursor.as_ref().map(|c| (history_len + c.row, c.col)),
-            self.saved_cursor.map(|(row, col)| (history_len + row, col)),
             Some((history_len, 0)),
             positions[0], positions[1], positions[2], positions[3], positions[4],
             self.shell.output[0].and_then(|(r, c)| r.checked_sub(oldest_line).map(|r| (r as usize, c))),
@@ -6401,7 +6326,7 @@ impl Grid {
                 reflowed_wrapped.resize(reflowed_rows.len(), false);
             } else if start < source_end && reflowed_rows.len() >= dest_end && !marked && !old_row(start).bookmark && here.is_empty()
                 && end == start + 1 && !logical.cells.iter().any(is_content_cell)
-                && !marks[..4].iter().flatten().any(|&(row, _)| row == start)
+                && !marks[..OWN_MARKS].iter().flatten().any(|&(row, _)| row == start)
             {
                 continue;
             }
@@ -6450,10 +6375,8 @@ impl Grid {
                 } else if let Some(index) = logical.cell_index(row, col) {
                     let chunk = starts.partition_point(|&s| s <= index).saturating_sub(1);
                     let mut col = index - starts[chunk];
-                    if fixed { col = col.min(new_cols); }
-                    if col <= new_cols {
-                        history[i] = Some((oldest_line + (reflowed_rows.len() + chunk) as u64, col));
-                    }
+                    col = col.min(new_cols);
+                    history[i] = Some((oldest_line + (reflowed_rows.len() + chunk) as u64, col));
                 }
             }
             // A position maps to the output row holding its source cell.
@@ -6466,13 +6389,11 @@ impl Grid {
                     // A cursor in blank padding can land exactly at the new
                     // margin. Only preserve wrap after an actual full row.
                     if i >= output_start {
-                        if col <= new_cols {
-                            *new_mark = Some((reflowed_rows.len() + chunk, col));
-                        }
+                        *new_mark = Some((reflowed_rows.len() + chunk, col.min(new_cols)));
                         *mark = None;
                         continue;
                     }
-                    if i >= 4 && col >= new_cols { continue; }
+                    if i >= OWN_MARKS && col >= new_cols { continue; }
                     let wrap = i == 0 && col == new_cols
                         && (self.cursor_col == self.cols || row_content_len(&chunks[chunk]) == new_cols);
                     let col = if wrap { col } else { col.min(new_cols.saturating_sub(1)) };
@@ -6496,7 +6417,7 @@ impl Grid {
                 }
             }
         }
-        let [new_cursor, new_saved_dec, new_saved, old_top, ..] = new_marks;
+        let [new_cursor, new_saved_dec, old_top, ..] = new_marks;
         let (new_cursor_row, new_cursor_col) = new_cursor.unwrap_or((0, 0));
         let old_top = old_top.map_or(0, |(row, _)| row);
 
@@ -6543,7 +6464,7 @@ impl Grid {
         // Count even the rows evicted by the history limit. An image can
         // start before the oldest retained row and still have a visible tail.
         let lost = screen_start - self.scrollback.len();
-        for (position, mapped) in positions.iter_mut().zip(&new_marks[4..]) {
+        for (position, mapped) in positions.iter_mut().zip(&new_marks[OWN_MARKS..]) {
             *position = mapped.and_then(|(r, c)| {
                 let r = r.checked_sub(lost)?;
                 (r < self.scrollback.len() + new_rows).then_some((r, c))
@@ -6582,9 +6503,6 @@ impl Grid {
         if let (Some(saved), Some(pos)) = (&mut self.saved_dec_cursor, new_saved_dec) {
             (saved.row, saved.col) = screen_pos(pos);
             saved.cols = new_cols;
-        }
-        if let (Some(saved), Some(pos)) = (&mut self.saved_cursor, new_saved) {
-            *saved = screen_pos(pos);
         }
         true
     }
@@ -7358,24 +7276,24 @@ mod tests {
         g.set_scroll_region(2, 4);
         g.scroll_down(1);
         assert_eq!(rows_text(&g), ["bbbb", "    ", "cccc", "dddd", "    "]);
-        assert_eq!(g.wrapped_lines, [true, false, true, true, false]);
+        assert_eq!(g.wrapped_lines, [false, false, true, false, false]);
         g.move_cursor_to(2, 1);
         g.delete_lines(1);
-        assert_eq!(g.wrapped_lines, [true, true, true, false, false]);
+        assert_eq!(g.wrapped_lines, [false, true, false, false, false]);
         g.insert_lines(1);
-        assert_eq!(g.wrapped_lines, [true, false, true, true, false]);
+        assert_eq!(g.wrapped_lines, [false, false, true, false, false]);
         g.set_scroll_region(0, 0);
         g.scroll_down(1);
         g.enter_alternate_screen();
         g.scroll_up(3);
         g.leave_alternate_screen();
         assert_eq!(rows_text(&g), ["    ", "bbbb", "    ", "cccc", "dddd"]);
-        assert_eq!(g.wrapped_lines, [false, true, false, true, true]);
+        assert_eq!(g.wrapped_lines, [false, false, false, true, false]);
         assert_eq!(g.scrollback_len(), 1);
         g.resize(4, 7);
-        assert_eq!(g.cell(4, 0).ch(), 'd');
-        assert!(g.is_line_wrapped(4));
-        assert!(!g.is_line_wrapped(5));
+        assert_eq!(g.cell(3, 0).ch(), 'c');
+        assert!(g.is_line_wrapped(3));
+        assert!(!g.is_line_wrapped(4));
     }
 
     #[test]
