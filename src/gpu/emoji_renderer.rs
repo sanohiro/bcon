@@ -121,9 +121,24 @@ use super::{INDICES_PER_QUAD, VERTICES_PER_QUAD};
 
 /// Vertex data: position(2) + UV(2) = 4 floats
 const VERTEX_FLOATS: usize = 4;
-/// Maximum emoji per batch
-/// Quads per draw call (the index buffer's size); more are drawn in batches
-const MAX_EMOJI: usize = 1024;
+// Grow the index buffer only for dense screens. Streaming a new VBO for
+// every 1024 emoji is expensive on drivers that synchronize each upload.
+const INITIAL_BATCH: usize = 1024;
+const LARGE_BATCH: usize = 8192;
+const _: () = assert!(LARGE_BATCH * VERTICES_PER_QUAD <= u16::MAX as usize);
+
+/// The emoji VAO and its element buffer must be bound.
+fn upload_indices(gl: &glow::Context, count: usize) {
+    let mut indices = Vec::with_capacity(count * INDICES_PER_QUAD);
+    for i in 0..count as u16 {
+        let base = i * 4;
+        indices.extend_from_slice(&[base, base + 1, base + 2, base, base + 2, base + 3]);
+    }
+    // SAFETY: the caller owns the current context and the bound EBO.
+    unsafe {
+        gl.buffer_data_u8_slice(glow::ELEMENT_ARRAY_BUFFER, bytemuck_cast_slice(&indices), glow::STATIC_DRAW);
+    }
+}
 
 /// Emoji shader
 struct EmojiShader {
@@ -189,6 +204,7 @@ pub struct EmojiRenderer {
     vertices: Vec<f32>,
     /// Current character count in buffer
     glyph_count: usize,
+    batch_size: usize,
     rotation: u32,
 }
 
@@ -208,19 +224,7 @@ impl EmojiRenderer {
             // EBO
             gl.bind_buffer(glow::ELEMENT_ARRAY_BUFFER, Some(ebo));
 
-            // Pre-generate index data
-            let mut indices: Vec<u16> = Vec::with_capacity(MAX_EMOJI * INDICES_PER_QUAD);
-            for i in 0..MAX_EMOJI as u16 {
-                let base = i * 4;
-                indices.push(base);
-                indices.push(base + 1);
-                indices.push(base + 2);
-                indices.push(base);
-                indices.push(base + 2);
-                indices.push(base + 3);
-            }
-            let index_bytes = bytemuck_cast_slice(&indices);
-            gl.buffer_data_u8_slice(glow::ELEMENT_ARRAY_BUFFER, index_bytes, glow::STATIC_DRAW);
+            upload_indices(gl, INITIAL_BATCH);
 
             // Set vertex attributes
             let stride = (VERTEX_FLOATS * 4) as i32;
@@ -242,8 +246,9 @@ impl EmojiRenderer {
                 vao,
                 vbo,
                 ebo,
-                vertices: Vec::with_capacity(MAX_EMOJI * VERTICES_PER_QUAD * VERTEX_FLOATS),
+                vertices: Vec::with_capacity(INITIAL_BATCH * VERTICES_PER_QUAD * VERTEX_FLOATS),
                 glyph_count: 0,
+                batch_size: INITIAL_BATCH,
                 rotation: 0,
             })
         }
@@ -337,9 +342,14 @@ impl EmojiRenderer {
             // Bind VAO
             gl.bind_vertex_array(Some(self.vao));
 
+            if self.batch_size < LARGE_BATCH && self.glyph_count > self.batch_size {
+                upload_indices(gl, LARGE_BATCH);
+                self.batch_size = LARGE_BATCH;
+            }
+
             // Upload and draw in batches the index buffer covers
             gl.bind_buffer(glow::ARRAY_BUFFER, Some(self.vbo));
-            for batch in self.vertices.chunks(MAX_EMOJI * VERTICES_PER_QUAD * VERTEX_FLOATS) {
+            for batch in self.vertices.chunks(self.batch_size * VERTICES_PER_QUAD * VERTEX_FLOATS) {
                 let vertex_bytes = bytemuck_cast_slice(batch);
                 // Fresh storage each upload: the previous draw may still read the old one.
                 gl.buffer_data_u8_slice(glow::ARRAY_BUFFER, vertex_bytes, glow::STREAM_DRAW);

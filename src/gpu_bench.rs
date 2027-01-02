@@ -1696,6 +1696,34 @@ fn font_box_lines_join_between_cells() {
 
 #[test]
 #[ignore = "requires Mesa surfaceless EGL"]
+fn dense_emoji_keep_every_batch() {
+    use crate::font::emoji::{EmojiAtlas, EmojiGlyph};
+    with_gl(|gl| {
+        let mut renderer = crate::gpu::EmojiRenderer::new(gl).unwrap();
+        let mut atlas = EmojiAtlas::new(None);
+        let glyph = EmojiGlyph { width: 8, height: 8, data: vec![255; 8 * 8 * 4] };
+        let g = atlas.add_glyph(1, glyph, 4).unwrap();
+        atlas.upload_if_dirty(gl);
+        for count in [1024, 1025, 8192, 8193, 16385, 3] {
+            renderer.begin();
+            for i in 0..count {
+                renderer.push_emoji((i % 256) as f32, (i / 256) as f32, 1., 1.,
+                    g.uv_x, g.uv_y, g.uv_w, g.uv_h);
+            }
+            // SAFETY: with_gl owns the current 256x256 surface.
+            unsafe { gl.clear_color(0., 0., 0., 1.); gl.clear(glow::COLOR_BUFFER_BIT); }
+            renderer.flush(gl, &atlas, 256, 256);
+            for (index, pixel) in read(gl).chunks_exact(4).enumerate() {
+                assert_eq!(pixel[0] > 128, index < count, "count {count} pixel {index}");
+            }
+        }
+        atlas.destroy(gl);
+        renderer.destroy(gl);
+    });
+}
+
+#[test]
+#[ignore = "requires Mesa surfaceless EGL"]
 fn narrow_emoji_average_their_texels() {
     use crate::font::emoji::{EmojiAtlas, EmojiGlyph};
     with_gl(|gl| {
