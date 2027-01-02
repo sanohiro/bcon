@@ -4,13 +4,15 @@
 //! - CBDT/CBLC: Bitmap format (Noto Color Emoji, etc.)
 //! - COLR/CPAL: Vector format (layer compositing)
 
-use std::collections::{HashMap, HashSet};
+use std::collections::HashSet;
 use std::fs::File;
 use std::path::Path;
 use std::sync::Arc;
 
 use log::{info, trace, warn};
 use memmap2::Mmap;
+
+type HashMap<K, V> = std::collections::HashMap<K, V, foldhash::fast::RandomState>;
 
 /// Emoji_Presentation=Yes: characters that default to emoji (color)
 /// presentation. These get width=2 in the terminal grid without needing
@@ -701,14 +703,14 @@ impl EmojiLoader {
         let bytes = Arc::new(bytes);
         let data = &bytes[..];
         let mut loader = Self {
-            glyphs: HashMap::new(),
+            glyphs: HashMap::default(),
             data: Arc::clone(&bytes),
             face_index,
             cmap: 0..0,
             bitmap_tables: None,
             target_size,
             has_colrv1: false,
-            colr_layers: HashMap::new(),
+            colr_layers: HashMap::default(),
             cpal_colors: Vec::new(),
             fontdue_font: None,
         };
@@ -1298,6 +1300,7 @@ pub struct EmojiAtlas {
     texture_rows: u32,
     /// Glyph IDs are local to one face. Loader indices stay stable across resizes.
     glyphs: HashMap<(usize, u16), EmojiGlyphInfo>,
+    /// Face and glyph of each text drawn so far, usually a single character
     sequences: HashMap<smol_str::SmolStr, Option<(usize, u16)>>,
     full: bool,
     damage: super::AtlasDamage,
@@ -1533,10 +1536,10 @@ impl EmojiAtlas {
         Self {
             texture: None,
             texture_rows: 0,
-            sequences: HashMap::new(),
+            sequences: HashMap::default(),
             full: false,
             damage: Default::default(),
-            glyphs: HashMap::new(),
+            glyphs: HashMap::default(),
             width,
             height,
             data,
@@ -1590,21 +1593,24 @@ impl EmojiAtlas {
         None
     }
 
+    #[cfg(test)]
     pub fn ensure_glyph(&mut self, c: char, height: u32) -> Option<EmojiGlyphInfo> {
         self.lookup(height, |loader| loader.codepoint_to_glyph_id(c as u32)).map(|(_, info)| info)
     }
 
     pub fn ensure_grapheme(&mut self, text: &str, height: u32) -> Option<EmojiGlyphInfo> {
-        let mut chars = text.chars();
-        let first = chars.next()?;
-        if chars.next().is_none() { return self.ensure_glyph(first, height); }
         if let Some(&key) = self.sequences.get(text) {
             return self.ensure_id(key?, height);
         }
 
+        let mut chars = text.chars();
+        let first = chars.next()?;
+        let single = chars.next().is_none();
         // Prefer a complete sequence in any face over its first component.
-        let mut result = self.lookup(height, |loader| loader.shape_grapheme(text));
-        if result.is_none() && !self.full {
+        let mut result = self.lookup(height, |loader| {
+            if single { loader.codepoint_to_glyph_id(first as u32) } else { loader.shape_grapheme(text) }
+        });
+        if !single && result.is_none() && !self.full {
             for c in text.chars().filter(|&c| is_emoji(c)) {
                 result = self.lookup(height, |loader| loader.codepoint_to_glyph_id(c as u32));
                 if result.is_some() || self.full { break; }
@@ -1659,7 +1665,7 @@ impl EmojiAtlas {
             let Some(loader) = self.face(0, cell_height) else { return };
             let id = if single { loader.codepoint_to_glyph_id(first as u32) } else { loader.shape_grapheme(text) };
             let Some(id) = id.filter(|&id| id != 0 && loader.png(id).is_some()) else { continue };
-            if !single { sequences.push((text, id)); }
+            sequences.push((text, id));
             if !self.glyphs.contains_key(&(0, id)) && !keys.contains(&id) { keys.push(id); }
         }
         let Some(loader) = self.loaders.first() else { return };
@@ -1884,9 +1890,9 @@ mod tests {
     #[test]
     fn empty_bitmap_slots_do_not_alias_the_next_glyph() {
         let mut loader = EmojiLoader {
-            glyphs: HashMap::new(), data: Arc::new(memmap2::MmapMut::map_anon(64).unwrap().make_read_only().unwrap()),
+            glyphs: HashMap::default(), data: Arc::new(memmap2::MmapMut::map_anon(64).unwrap().make_read_only().unwrap()),
             cmap: 0..0, bitmap_tables: None, target_size: 16, face_index: 0, has_colrv1: false,
-            colr_layers: HashMap::new(), cpal_colors: Vec::new(), fontdue_font: None,
+            colr_layers: HashMap::default(), cpal_colors: Vec::new(), fontdue_font: None,
         };
         for (format, bytes) in [(1, 4), (3, 2)] {
             let mut data = [0; 64];

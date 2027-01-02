@@ -1132,6 +1132,13 @@ impl LcdGlyphAtlas {
         }
     }
 
+    /// Regular glyph without a subpixel phase, rasterized on the first use
+    pub fn resolve_glyph(&mut self, ch: char) -> Option<GlyphInfo> {
+        if let Some(info) = self.get_glyph(ch) { return Some(*info); }
+        self.ensure_glyph(ch);
+        self.get_glyph(ch).copied()
+    }
+
     fn cache_glyph(&mut self, ch: char, info: GlyphInfo) {
         if ch.is_ascii() {
             self.ascii[ch as usize] = Some(info);

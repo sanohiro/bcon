@@ -351,6 +351,9 @@ use super::MAX_TEXT_QUADS;
 const CURVE_TONE: f32 = 2.0;
 const CELL_MASK: f32 = 3.0;
 
+/// Center of the reserved solid texel
+const SOLID: [u16; 4] = [1, 1, 0, 0];
+
 // Logical atlas positions are integer texels or a half-texel sample
 // for solid rectangles. Keep geometry and colors at full precision.
 #[repr(C)]
@@ -385,6 +388,7 @@ pub struct LcdTextRendererInstanced {
     buffers: Vec<InstanceBuffer>,
     next_buffer: Cell<usize>,
     instances: Vec<Instance>,
+    box_lines: crate::drawing::box_lines::Cache,
     has_translucent_rect: bool,
     background_pixels: Vec<[u8; 4]>,
     background_copy: Option<(glow::Texture, glow::Framebuffer)>,
@@ -423,6 +427,7 @@ impl LcdTextRendererInstanced {
             buffers,
             next_buffer: Cell::new(0),
             instances: Vec::new(),
+            box_lines: Default::default(),
             has_translucent_rect: false,
             background_pixels: Vec::new(),
             background_copy: None,
@@ -521,18 +526,18 @@ impl LcdTextRendererInstanced {
         self.instances.len()
     }
 
-    /// Mark the pixel columns from `left` where these glyphs have ink in a band of rows.
+    /// Mark the pixel columns where these glyphs have ink in a band of rows.
     pub(crate) fn mark_ink(
-        &self, glyphs: std::ops::Range<usize>, [top, bottom]: [f32; 2], left: f32, ink: &mut [bool], atlas: &LcdGlyphAtlas,
+        &self, glyphs: std::ops::Range<usize>, [top, bottom]: [f32; 2], ink: &mut [bool], atlas: &LcdGlyphAtlas,
     ) {
         for glyph in &self.instances[glyphs] {
             let [x, y, w, h] = glyph.rect;
             // Rectangles have an empty atlas extent.
-            if glyph.atlas[2] == 0 || y >= bottom || y + h <= top || x + w <= left { continue; }
+            if glyph.atlas[2] == 0 || y >= bottom || y + h <= top || x + w <= 0. { continue; }
             let [ax, ay, aw, ah] = glyph.atlas.map(|v| f32::from(v) / 2.);
             let rows = (top.max(y) - y) as usize..(bottom.min(y + h) - y).ceil() as usize;
             for col in 0..w as usize {
-                let offset = x - left + col as f32;
+                let offset = x + col as f32;
                 let Some(mark) = ink.get_mut(offset as usize).filter(|_| offset >= 0.) else { continue };
                 let u = ax + (col as f32 + 0.5) * aw / w;
                 *mark |= rows.clone().any(|row| {
@@ -562,15 +567,20 @@ impl LcdTextRendererInstanced {
     // A shaped glyph can start several cells before its source column.
     // Split unscaled glyphs in submission order at real background
     // changes. Keep both the original pixel origin and the half-texel UVs.
+    // The glyphs already have the colors of their own cell in `col`.
     pub(crate) fn split_cell_glyph(
         &mut self,
         start: usize,
         origin: f32,
         cell_w: f32,
         cols: usize,
+        col: usize,
         mut background: impl FnMut(usize) -> ([f32; 3], f32),
     ) {
         if cols == 0 { return; }
+        // Most of them stay inside it.
+        let (left, right) = (origin.round() + col as f32 * cell_w, origin.round() + (col + 1) as f32 * cell_w);
+        if self.instances[start..].iter().all(|g| g.rect[0] >= left && g.rect[0] + g.rect[2] <= right) { return; }
         let mut index = start;
         while index < self.instances.len() {
             index = self.split_glyph(index, origin, cell_w, cols, &mut background);
@@ -880,6 +890,27 @@ impl LcdTextRendererInstanced {
         }
     }
 
+    /// Add a border character made of straight lines, if this is one
+    pub fn push_box_lines(&mut self, ch: char, [x, y, w, h]: [f32; 4], light: f32, color: [f32; 4], atlas: &LcdGlyphAtlas) -> bool {
+        let shape = self.box_lines.get(ch, w, h, atlas.cell_width, light);
+        for &[dx, dy, w, h] in shape.rects() { self.push_line(x + dx, y + dy, w, h, color, atlas); }
+        !shape.rects().is_empty()
+    }
+
+    /// Continue the same line from the cell before it, or start a new one.
+    fn push_line(&mut self, x: f32, y: f32, w: f32, h: f32, color: [f32; 4], atlas: &LcdGlyphAtlas) {
+        // A double line has two rails for each cell.
+        let len = self.instances.len();
+        for line in self.instances[len.saturating_sub(2)..].iter_mut().rev() {
+            if line.atlas != SOLID || line.fg != color || color[3] != 1. { break; }
+            if line.rect[1] == y && line.rect[3] == h && line.rect[0] + line.rect[2] == x {
+                line.rect[2] += w;
+                return;
+            }
+        }
+        self.push_rect(x, y, w, h, color, atlas);
+    }
+
     /// Add rectangle with specific background
     pub fn push_rect_with_bg(
         &mut self,
@@ -893,7 +924,7 @@ impl LcdTextRendererInstanced {
     ) {
         self.instances.push(Instance {
             rect: [x, y, w, h],
-            atlas: [1, 1, 0, 0], // Center of the reserved solid texel.
+            atlas: SOLID,
             fg,
             bg,
             lcd_disable: 0.,
@@ -928,7 +959,7 @@ impl LcdTextRendererInstanced {
         for instance in &self.instances {
             let [px, py, width, h] = instance.rect;
             if px != x || py != y || h != ch || instance.fg[3] != 1.
-                || width <= 0. || x + width > right || instance.atlas != [1, 1, 0, 0]
+                || width <= 0. || x + width > right || instance.atlas != SOLID
             {
                 return false;
             }
@@ -1023,7 +1054,7 @@ impl LcdTextRendererInstanced {
             gl.active_texture(glow::TEXTURE0);
             gl.bind_texture(glow::TEXTURE_2D, Some(tex));
             self.instances.push(Instance {
-                rect: [0., 0., 1., 1.], atlas: [1, 1, 0, 0],
+                rect: [0., 0., 1., 1.], atlas: SOLID,
                 fg: [0., 0., 0., 1.], bg: [0.; 3], lcd_disable: 0.,
             });
             gl.viewport(0, 0, 1, 1);

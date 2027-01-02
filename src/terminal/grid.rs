@@ -676,6 +676,7 @@ impl Cell {
     }
 
     /// Backward compatible: returns first character
+    #[inline]
     pub fn ch(&self) -> char {
         match self.grapheme.as_bytes() {
             [byte] => char::from(*byte),

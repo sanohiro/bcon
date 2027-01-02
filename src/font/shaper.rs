@@ -24,7 +24,11 @@ fn regular_char(cell: &Cell) -> char {
         let ch = cell.ch();
         // A multi-scalar cell needs its own glyphs and offsets. Keep it out
         // of both ligature runs and their single-scalar cache keys.
-        if cell.grapheme.len() != ch.len_utf8() || super::braille::is_pattern(ch)
+        if cell.grapheme.len() != ch.len_utf8() {
+            ' '
+        } else if crate::cell_ink::is_letter(ch) {
+            ch
+        } else if super::braille::is_pattern(ch)
             || super::lcd_atlas::is_box_glyph(ch)
             || crate::drawing::cell_mask::Shape::for_char(ch).is_some()
             || (ch >= '\u{1cc00}' && crate::constants::is_block_element(ch as u32)) {

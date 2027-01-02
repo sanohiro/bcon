@@ -1,7 +1,7 @@
 //! Cell-sized coverage for generated shapes. Coordinates are local to the
 //! cell so colors, cursor inversion and position do not affect the key.
 use crate::constants::{
-    AA_WIDTH_OUTLINE, ALPHA_THRESHOLD_OUTLINE, OUTLINE_STROKE_HALF, WEDGE_END, WEDGE_START,
+    AA_WIDTH_OUTLINE, ALPHA_THRESHOLD, ALPHA_THRESHOLD_OUTLINE, LINE_THICKNESS_SCALE, OUTLINE_STROKE_HALF, WEDGE_END, WEDGE_START,
 };
 
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
@@ -10,6 +10,8 @@ pub(crate) enum Shape {
     Wedge(u8),
     Symbol(u32),
     Branch(u32),
+    /// Rounded box corner, by the sides where its arms leave the cell
+    Corner { right: bool, down: bool },
 }
 
 impl Shape {
@@ -30,6 +32,7 @@ impl Shape {
         match self {
             Self::Wedge(index) => wedge(index, w, h, x, y),
             Self::Branch(cp) => super::branch::coverage(cp, w, h, x, y),
+            Self::Corner { right, down } => corner(right, down, w as f32, h as f32, x as f32, y as f32),
             Self::Symbol(cp) => super::blocks::shape_coverage(cp, w, h, x, y),
             Self::Powerline { right } => {
                 use super::geometry::distance_to_segment;
@@ -47,6 +50,24 @@ impl Shape {
             }
         }
     }
+}
+
+/// Thickness of light box lines, also where a corner meets them
+pub fn line_thickness(cell_h: f32) -> f32 {
+    (cell_h * LINE_THICKNESS_SCALE).clamp(1.0, 2.0).round()
+}
+
+fn corner(right: bool, down: bool, w: f32, h: f32, x: f32, y: f32) -> f32 {
+    let t = line_thickness(h);
+    // Distance along an arm, from the middle of its line
+    let along = |at: f32, size: f32, forward: bool| {
+        let d = at + 0.5 - (((size - t) * 0.5).round() + t * 0.5);
+        if forward { d } else { -d }
+    };
+    // Leave room for a straight join at the cell edge, even on odd grids.
+    let radius = ((w.min(h) - 2.0) * 0.5).max(0.5);
+    let a = crate::cell_ink::corner_coverage(along(x, w, right), along(y, h, down), radius, t);
+    if a > ALPHA_THRESHOLD { a } else { 0. }
 }
 
 // Each of the first 11 diagonals starts at the left edge. Entries give

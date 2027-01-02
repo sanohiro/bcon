@@ -661,7 +661,7 @@ fn render_text(egl: &BenchEgl) -> anyhow::Result<()> {
             tr.begin();
             let start = tr.instance_count();
             tr.push_glyph_with_info(&overhang, 2., 0., [1., 0., 0., 1.], [colors[1]; 3], 0.);
-            tr.split_cell_glyph(start, 0., 2., 2, |col| ([colors[col]; 3], 0.));
+            tr.split_cell_glyph(start, 0., 2., 2, 2, |col| ([colors[col]; 3], 0.));
             assert_eq!(tr.instance_count(), if colors[0] == colors[1] { 1 } else { 2 });
             tr.flush(&gl, &atlas, W, H);
             let mut strip = [0; 16];
@@ -863,7 +863,7 @@ fn check_tone(
                 tr.push_glyph_with_info(&glyph, 0., 0., [fg, fg, fg, 1.], [bg; 3], 0.);
                 // Change red by one code value to force two quads while
                 // keeping the measured green channel's endpoints fixed.
-                tr.split_cell_glyph(0, 0., 128., 2, |col| {
+                tr.split_cell_glyph(0, 0., 128., 2, 2, |col| {
                     ([bg - col as f32 / 255., bg, bg], col as f32)
                 });
                 assert_eq!(tr.instance_count(), 2);
@@ -2526,4 +2526,115 @@ fn glyph_batches_match_single_glyphs() {
         }
         together.assert_same_glyphs(&single);
     });
+}
+
+/// CPU time to prepare a full screen of each kind of content, and a hash of
+/// the pixels to compare two versions. BCON_BENCH_FONT selects the main font,
+/// BCON_BENCH_ONLY one kind of content. BCON_BENCH_SAVE names a directory for
+/// the pixels.
+#[test]
+#[ignore = "requires Mesa surfaceless EGL and the fonts of a desktop"]
+fn bench_pane_build() {
+    use crate::font::{fontconfig::{FontFinder, FontMatch}, freetype::FaceSource, shaper::TextShaper, FtFont};
+    use crate::{pane, pane_view};
+    use std::hash::Hasher;
+    const W: u32 = 1920;
+    const H: u32 = 1080;
+    let pick = |seed: &mut u32, from: &[&str]| {
+        *seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+        from[(*seed >> 8) as usize % from.len()].to_owned()
+    };
+    let kanji: Vec<String> = ('一'..='鿿').step_by(23).map(String::from).collect();
+    let kana = "あいうえおかきくけこさしすせそ、。アイウエオ「」ー".chars().map(String::from);
+    let japanese: Vec<_> = kanji.into_iter().chain(kana.cycle().take(900)).collect();
+    let japanese: Vec<_> = japanese.iter().map(String::as_str).collect();
+    let contents: &[(&str, &[&str])] = &[
+        ("ascii", &["a", "b", "e", "t", "o", " ", "(", "_", "x", ";"]),
+        ("ligatures", &["-> ", "=> ", "!= ", "== ", "foo ", "|> ", "a::b ", "fi "]),
+        ("code", &["\x1b[35mfn \x1b[m", "\x1b[34mname\x1b[m(", "value: ", "\x1b[33m&str\x1b[m) ", "\x1b[32m// text\x1b[m ", "    "]),
+        ("japanese", &japanese),
+        ("mixed", &["fn ", "日本語", "の", "main() ", "テスト", "、", "ab ", "\x1b[32m説明\x1b[m"]),
+        ("frames", &["┌──────────────┐", "│              │", "├──────┬───────┤", "║ ════════════ ", "╭───────╮  "]),
+        ("lines", &["─", "│", "┌", "┐", "└", "┘", "├", "┤", "┼", "═", "║", "╔", "╮"]),
+        ("blocks", &["▀", "▄", "█", "▌", "▐", "░", "▒", "▓", "⣿", "⡇", "⠿"]),
+        ("icons", &["\u{f015} a", "\u{f07b} b", "\u{f121} c", "\u{e0b0}", "\u{e718} d", "\u{f0e7} e"]),
+        ("emoji", &["😀", "😁", "🚀", "🎉", "🔥", "🐱", "🍣", "👩\u{200d}💻"]),
+        ("lines under text", &["\x1b[4mgyp\x1b[m ", "\x1b[4:3mword\x1b[m ", "\x1b[9mgone\x1b[m ", "\x1b[53mover\x1b[m ", "\x1b[21mjoy\x1b[m "]),
+        ("styles", &["\x1b[1mbold\x1b[m ", "\x1b[3mitalic\x1b[m ", "\x1b[2mfaint\x1b[m ", "\x1b[7minverse\x1b[m "]),
+        ("accents", &["e\u{301}", "a", "n\u{303}", "か\u{3099}", "o"]),
+    ];
+    let egl = bench_egl();
+    let _in_use = DISPLAY_USE.read().unwrap_or_else(|e| e.into_inner());
+    let _current = bench_context(egl, W as i32, H as i32).unwrap();
+    // SAFETY: the context of this thread stays current until the end.
+    let gl = &unsafe {
+        glow::Context::from_loader_function(|name| egl.get_proc_address(name).map_or(std::ptr::null(), |f| f as *const _))
+    };
+    let (mode, size) = (LcdMode::Grayscale, 16);
+    let finder = FontFinder::new().unwrap();
+    let load = |face: FontMatch| FtFont::load(FaceSource::File(face), size, mode, LcdFilterMode::Default, None, HintingMode::Light).unwrap();
+    let name = std::env::var("BCON_BENCH_FONT").unwrap_or_else(|_| "DejaVu Sans Mono".into());
+    let data = crate::font::fontconfig::resolve_font(&name).unwrap();
+    let main = load(finder.find_font(&name).unwrap());
+    let mut shaper = TextShaper::from_face(main.shaping_face(&data).unwrap());
+    let mut atlas = LcdGlyphAtlas::new(gl, main, size, finder.find_nerd_font().map(load),
+        finder.find_cjk().map(load), mode, LcdFilterMode::Default, None, false, HintingMode::Light).unwrap();
+    let mut emoji_atlas = crate::font::emoji::EmojiAtlas::new(None);
+    let mut renderers = crate::gpu::Renderers::new(gl, mode).unwrap();
+    let (cell_w, cell_h) = (atlas.cell_width, atlas.cell_height);
+    let (cols, rows) = ((W as f32 / cell_w) as usize, (H as f32 / cell_h) as usize);
+    let rect = pane::PaneRect::new(0., 0., W as f32, H as f32);
+    let (mut scratch, startup) = (pane_view::Scratch::default(), crate::latency::Startup::new());
+    eprintln!("{name}, {cols}x{rows} cells");
+    let only = std::env::var("BCON_BENCH_ONLY").ok();
+    for &(name, parts) in contents.iter().filter(|(name, _)| only.as_ref().is_none_or(|only| only == name)) {
+        let mut term = crate::terminal::Terminal::new(cols, rows).unwrap();
+        let (mut seed, mut text) = (7, String::from("\x1b[?25l\x1b[?7l"));
+        for row in 1..=rows {
+            text += &format!("\x1b[{row}H");
+            for _ in 0..cols { text += &pick(&mut seed, parts); }
+        }
+        term.test_output(text.as_bytes());
+        let pane = pane::Pane::new(pane::PaneId(1), term, rect);
+        let view = pane_view::View { active: true, origin: (0., 0.), shift: 0., exposed: None };
+        let mut painter = pane_view::PanePainter {
+            gl, curly: &mut renderers.curly, images: &mut renderers.image, shaper: Some(&mut shaper),
+            ink: pane_view::Ink {
+                text: &mut renderers.text, glyphs: &mut atlas, emoji: &mut renderers.emoji,
+                emoji_atlas: &mut emoji_atlas, font: &data,
+            },
+            scratch: &mut scratch, startup: &startup,
+            frame: pane_view::Frame {
+                screen: (W, H), cell: (cell_w, cell_h), canvas_bg: (0., 0., 0.), split: false, full_clear: true,
+                display: (0, W, H), edit: None, video: None, text_blink_visible: true, retained: None,
+            },
+        };
+        unsafe {
+            gl.viewport(0, 0, W as i32, H as i32);
+            gl.clear_color(0., 0., 0., 1.);
+            gl.clear(glow::COLOR_BUFFER_BIT);
+        }
+        painter.draw(&pane, &view);
+        let mut hash = std::hash::DefaultHasher::new();
+        let pixels = read_pixels(gl, W, H);
+        hash.write(&pixels);
+        if let Ok(dir) = std::env::var("BCON_BENCH_SAVE") { std::fs::write(format!("{dir}/{name}.rgba"), &pixels).unwrap(); }
+        let mut times: Vec<_> = (0..if only.is_some() { 3000 } else { 300 }).map(|_| {
+            let start = Instant::now();
+            painter.bench_build(&pane, &view);
+            start.elapsed().as_nanos() as f64 / 1e3
+        }).collect();
+        times.sort_unstable_by(f64::total_cmp);
+        eprintln!("{name:16} best {:7.1} us  median {:7.1}  pixels {:016x}", times[0], times[times.len() / 2], hash.finish());
+    }
+}
+
+fn read_pixels(gl: &glow::Context, width: u32, height: u32) -> Vec<u8> {
+    let mut pixels = vec![0; (width * height * 4) as usize];
+    // SAFETY: the buffer holds the whole area.
+    unsafe {
+        gl.read_pixels(0, 0, width as i32, height as i32, glow::RGBA, glow::UNSIGNED_BYTE, glow::PixelPackData::Slice(&mut pixels));
+        assert_eq!(gl.get_error(), glow::NO_ERROR);
+    }
+    pixels
 }

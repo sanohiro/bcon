@@ -2703,6 +2703,15 @@ impl Terminal {
     }
 
     #[cfg(test)]
+    pub(crate) fn test_output(&mut self, bytes: &[u8]) {
+        for bytes in bytes.chunks(self.read_buf.len()) {
+            self.read_buf[..bytes.len()].copy_from_slice(bytes);
+            self.pending_output = 0..bytes.len();
+            while self.has_buffered_output() { self.process_pty_output(bytes.len()).unwrap(); }
+        }
+    }
+
+    #[cfg(test)]
     pub(crate) fn bench_edit(&mut self, id: u32, rect: [u32; 4], color: [u8; 4], damage: Option<[u32; 4]>) {
         let image = self.images.images.get_mut(&id).unwrap();
         let [x, y, w, h] = rect;

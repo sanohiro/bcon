@@ -56,6 +56,8 @@ pub struct View {
 pub struct Scratch {
     rows: Vec<RowPaint>,
     ink: Vec<bool>,
+    /// Ink of a whole row where its single, double and curly underlines go
+    row_ink: [Vec<bool>; 3],
 }
 
 /// What the background pass found out about a row
@@ -303,6 +305,8 @@ impl<'s, 'a> Highlights<'s, 'a> {
 /// One cell in the text pass
 struct CellPaint<'c> {
     cell: &'c Cell,
+    /// Its first character
+    ch: char,
     row: usize,
     col: usize,
     x: f32,
@@ -311,9 +315,20 @@ struct CellPaint<'c> {
     fg: Rgba,
     bg: Rgb,
     lcd_mix: f32,
-    /// One byte is always a letter from a text font. It needs no checks for
-    /// drawn symbols, icons and emoji.
-    ascii: bool,
+    /// It always comes from a text font and needs no checks for drawn
+    /// symbols, icons and emoji.
+    letter: bool,
+}
+
+/// Cells from `col` on, in the style of the first one
+struct TextRun<'c> {
+    row: usize,
+    col: usize,
+    cells: &'c [Cell],
+    y: f32,
+    fg: Rgba,
+    bg: Rgb,
+    lcd_mix: f32,
 }
 
 /// Which atlases already got the glyphs of the remaining rows
@@ -340,14 +355,21 @@ impl PanePainter<'_, '_> {
             }
         }
         self.erase(&scene);
+        let tiles = self.build(&scene, images_in_view);
+        self.startup.mark("grid_built");
+        self.flush(&scene, tiles);
+    }
 
+    /// Collect the quads of all rows to repaint. Returns the image placeholders.
+    fn build(&mut self, scene: &Scene, images_in_view: bool) -> Vec<PlaceholderTile> {
+        let (term, grid) = (scene.term, scene.grid);
         let [r, g, b, _] = scene.default_bg;
         self.ink.text.begin();
         self.ink.text.set_bg_color(r, g, b);
         self.ink.emoji.begin();
         self.curly.begin();
 
-        let has_curly = self.backgrounds(&scene);
+        let has_curly = self.backgrounds(scene);
         if !scene.partial && !self.frame.split && scene.shift == 0. && !images_in_view && !has_curly
             && self.frame.video.is_none() && term.selection.is_none()
         {
@@ -355,17 +377,22 @@ impl PanePainter<'_, '_> {
             self.ink.text.draw_dense_background(self.gl, self.frame.retained, self.frame.screen.1,
                 (grid.cols(), scene.rows), [scene.left, scene.top, cell_w, cell_h]);
         }
-        if scene.active && term.search.is_some() { self.matches(&scene); }
+        if scene.active && term.search.is_some() { self.matches(scene); }
 
         let mut tiles = Vec::new();
         let (mut mix, mut prepared) = (LcdMix::new(), Prepared::default());
         let plain = [r, g, b];
         let plain = (plain, mix.of(scene.default_fg, plain));
         for row in 0..scene.rows {
-            if scene.repaints(row) { self.text_row(&scene, row, plain, &mut mix, &mut prepared, &mut tiles); }
+            if scene.repaints(row) { self.text_row(scene, row, plain, &mut mix, &mut prepared, &mut tiles); }
         }
-        self.startup.mark("grid_built");
-        self.flush(&scene, tiles);
+        tiles
+    }
+
+    /// The CPU part of drawing a whole pane
+    #[cfg(test)]
+    pub fn bench_build(&mut self, pane: &Pane, view: &View) {
+        self.build(&Scene::new(pane, view, &self.frame, false), false);
     }
 
     /// Clear the rows about to be drawn in the retained target
@@ -449,7 +476,8 @@ impl PanePainter<'_, '_> {
 
                 // Powerline symbols and block elements have empty
                 // parts. The text pass paints the background of their cells.
-                if is_transition_char(cell.ch()) && ink_visible(cell.attrs, scene.blink_visible) {
+                let ch = cell.ch();
+                if !is_letter(ch) && is_transition_char(ch) && ink_visible(cell.attrs, scene.blink_visible) {
                     previous = None;
                     if let Some((start, color)) = run.take() { flush(start, col, color, f32::floor); }
                     continue;
@@ -517,6 +545,8 @@ impl PanePainter<'_, '_> {
         }
     }
 
+    // Inlined into its caller, the loop runs out of registers.
+    #[inline(never)]
     fn text_row(&mut self, scene: &Scene, row: usize, (plain_bg, plain_mix): (Rgb, f32), mix: &mut LcdMix,
                 prepared: &mut Prepared, tiles: &mut Vec<PlaceholderTile>) {
         let (term, grid, (cell_w, cell_h)) = (scene.term, scene.grid, scene.cell);
@@ -569,8 +599,11 @@ impl PanePainter<'_, '_> {
         // Neighboring cells usually share a style. Reuse its colors
         // unless a highlight makes them depend on the column.
         let mut last_colors: Option<(&Cell, Rgba, Rgb, f32)> = None;
+        // The cells up to here are drawn as part of a run.
+        let mut run_end = 0;
         let cells = if first < cols { source.cells() } else { &[] };
         for col in first..cols {
+            if col < run_end { continue; }
             let cell = &cells[col];
             if cell.width == 0 || (cell.is_space() && !cell.attrs.intersects(CellAttrs::OVERLINE | CellAttrs::STRIKE)) {
                 continue;
@@ -585,13 +618,14 @@ impl PanePainter<'_, '_> {
             // Transition cells paint a background with their glyph, so
             // their overline comes after it.
             let overline = cell.attrs.contains(CellAttrs::OVERLINE);
-            let ascii = cell.grapheme.len() == 1;
-            let transition = !ascii && is_transition_char(cell.ch());
+            let ch = cell.ch();
+            let letter = is_letter(ch) && !cell.attrs.contains(CellAttrs::IS_EMOJI);
+            let transition = !letter && is_transition_char(ch);
             if overline && !transition {
                 ink.text.push_rect(x, y, width, line_h, highlights.fg(cell, col), ink.glyphs);
             }
 
-            if cell.ch() == IMAGE_PLACEHOLDER_CHAR {
+            if ch == IMAGE_PLACEHOLDER_CHAR {
                 let left = left_placeholder.filter(|&(c, _)| c + 1 == col).map(|(_, p)| p);
                 let placeholder = PlaceholderCell::decode(cell, left);
                 left_placeholder = Some((col, placeholder));
@@ -610,10 +644,17 @@ impl PanePainter<'_, '_> {
                         (fg, bg, mix)
                     }
                 };
-                let paint = CellPaint { cell, row, col, x, y, width, fg, bg, lcd_mix, ascii };
-                if !ascii && ink.drawn_symbol(&paint, transition, cell_h) {
+                if letter && !split_backgrounds && highlights.is_empty()
+                    && !cell.attrs.intersects(CellAttrs::OVERLINE | CellAttrs::STRIKE | CellAttrs::SIZED_TEXT)
+                {
+                    let run = TextRun { row, col, cells, y, fg, bg, lcd_mix };
+                    run_end = ink.run(scene, &run, shaped, &mut ligature_end, prepared);
+                    if run_end > col { continue; }
+                }
+                let paint = CellPaint { cell, ch, row, col, x, y, width, fg, bg, lcd_mix, letter };
+                if !letter && ink.drawn_symbol(&paint, transition, cell_h) {
                     if overline && transition { ink.text.push_rect(x, y, width, line_h, fg, ink.glyphs); }
-                } else if !ink.color_emoji(scene, &paint, prepared) {
+                } else if letter || !ink.color_emoji(scene, &paint, prepared) {
                     let start = ink.text.instance_count();
                     let (glyph, end) = (shaped.and_then(|glyphs| glyphs[col]), &mut ligature_end);
                     if ink.letter(scene, &highlights, &paint, glyph, end, prepared) {
@@ -622,7 +663,7 @@ impl PanePainter<'_, '_> {
                         if cell.attrs.contains(CellAttrs::SIZED_TEXT) {
                             ink.text.fit_text_width(start, x, width);
                         } else if split_backgrounds && cell.width == 1 {
-                            ink.text.split_cell_glyph(start, scene.left, cell_w, grid.cols(), |dst| {
+                            ink.text.split_cell_glyph(start, scene.left, cell_w, grid.cols(), col, |dst| {
                                 if dst == col { return (bg, lcd_mix); }
                                 let bg = highlights.bg(term.display_cell(row, dst), dst);
                                 (bg, mix.of(fg, bg))
@@ -653,7 +694,9 @@ impl PanePainter<'_, '_> {
         let (term, (cell_w, cell_h)) = (scene.term, scene.cell);
         let cols = scene.grid.cols();
         let Ink { text, glyphs: atlas, .. } = &mut self.ink;
-        let ink = &mut self.scratch.ink;
+        let Scratch { ink, row_ink, .. } = &mut *self.scratch;
+        let screen_w = self.frame.screen.0 as usize;
+        row_ink.iter_mut().for_each(Vec::clear);
         // Consecutive cells with the same style and color share a line.
         let style_of = |cell: &Cell, col: usize| {
             (cell.underline_style != UnderlineStyle::None || cell.hyperlink.is_some())
@@ -683,9 +726,14 @@ impl PanePainter<'_, '_> {
             // reach the line all the time, so it stays whole below them.
             let margin = line_h as usize;
             let mut mark = |renderer: &gpu::LcdTextRendererInstanced, top: f32, height: f32, sliver: usize| {
+                let row_ink = &mut row_ink[match style { UnderlineStyle::Double => 1, UnderlineStyle::Curly => 2, _ => 0 }];
+                if row_ink.is_empty() {
+                    row_ink.resize(screen_w, false);
+                    renderer.mark_ink(glyphs.clone(), [top, top + height], row_ink, atlas);
+                }
                 ink.clear();
+                ink.extend(row_ink.iter().skip(x.ceil() as usize).take(width.round() as usize));
                 ink.resize(width.round() as usize, false);
-                renderer.mark_ink(glyphs.clone(), [top, top + height], x, ink, atlas);
                 for col in start..end {
                     let cell = term.display_cell(row, col);
                     if cell.width != 1 || cell.ch() >= '\u{2500}' {
@@ -800,7 +848,7 @@ impl Ink<'_> {
     /// Symbols drawn to the pixel: a font leaves visible seams between them
     fn drawn_symbol(&mut self, paint: &CellPaint, transition: bool, cell_h: f32) -> bool {
         let &CellPaint { x, y, width, fg, bg, lcd_mix, .. } = paint;
-        let ch = paint.cell.ch();
+        let ch = paint.ch;
         // Uses the final cell background for antialiased corners.
         if ('─'..='╿').contains(&ch) && draw_box_drawing(ch, x, y, width, cell_h, fg, bg, self.glyphs, self.text) {
             return true;
@@ -842,19 +890,56 @@ impl Ink<'_> {
         drawn
     }
 
+    /// Letters of one style without the checks for each cell. Returns the
+    /// column where the style changes or something else needs to be drawn.
+    fn run(&mut self, scene: &Scene, run: &TextRun, shaped: Option<&[Option<ShapedGlyph>]>,
+           ligature_end: &mut usize, prepared: &mut Prepared) -> usize {
+        let &TextRun { row, col, cells, y, fg, bg, lcd_mix } = run;
+        let first = &cells[col];
+        let style = cell_font_style(first.attrs);
+        let by_char = style == FontStyle::Regular && !self.glyphs.is_subpixel_positioning_enabled();
+        let baseline = (y + self.glyphs.ascent).round();
+        for (col, cell) in cells.iter().enumerate().skip(col) {
+            if cell.attrs != first.attrs || cell.fg != first.fg || cell.bg != first.bg { return col; }
+            if cell.width == 0 || cell.is_space() || col < *ligature_end { continue; }
+            let ch = cell.ch();
+            if !is_letter(ch) || cell.grapheme.len() != ch.len_utf8() { return col; }
+            let info = match shaped.and_then(|glyphs| glyphs[col]).filter(|glyph| glyph.glyph_id != 0) {
+                Some(glyph) => self.glyphs.resolve_glyph_id(glyph.key(style)).map(|info| {
+                    *ligature_end = col + glyph.cell_span as usize;
+                    glyph.placed(info)
+                }),
+                None if by_char && ch != '_' => self.glyphs.resolve_glyph(ch),
+                None => None,
+            };
+            let Some(info) = info else { return col };
+            self.text.push_glyph_with_info(&info, scene.left + col as f32 * scene.cell.0, baseline, fg, bg, lcd_mix);
+            self.prepare_missed(scene, row, prepared);
+        }
+        cells.len()
+    }
+
+    /// After the first missing glyph, get those of the remaining rows too.
+    fn prepare_missed(&mut self, scene: &Scene, row: usize, prepared: &mut Prepared) {
+        if self.glyphs.take_missed() && !std::mem::replace(&mut prepared.glyphs, true) {
+            self.glyphs.prepare(scene.cells_from(row).filter(|cell| cell_font_style(cell.attrs) == FontStyle::Regular)
+                .map(|cell| cell.ch()));
+        }
+    }
+
     /// Text from a font. Returns whether its ink may need to be fitted.
     fn letter(&mut self, scene: &Scene, highlights: &Highlights, paint: &CellPaint, shaped: Option<ShapedGlyph>,
               ligature_end: &mut usize, prepared: &mut Prepared) -> bool {
-        let &CellPaint { cell, row, col, x, fg, bg, lcd_mix, ascii, .. } = paint;
+        let &CellPaint { cell, ch, row, col, x, fg, bg, lcd_mix, letter, .. } = paint;
         let baseline = (paint.y + self.glyphs.ascent).round();
-        if !ascii {
+        if !letter {
             if let Some(bar) = progress_bar(cell, self.glyphs) {
                 self.text.push_glyph_with_info(&bar, x, baseline, fg, bg, lcd_mix);
                 return false;
             }
         }
-        let style = if ascii { cell_font_style(cell.attrs) } else { rendered_style(cell, self.glyphs) };
-        if !ascii && is_narrow_icon(cell, style) {
+        let style = if letter { cell_font_style(cell.attrs) } else { rendered_style(cell, self.glyphs) };
+        if !letter && is_narrow_icon(cell, style) {
             let edge = |start: usize, end: usize| start == col + 1 || end == col + 1;
             // Keep a run of symbols such as ①②③ at one size.
             let spare = col + 1 < scene.grid.cols()
@@ -862,14 +947,21 @@ impl Ink<'_> {
                 && icon_has_space(cell, scene.term.display_cell(row, col + 1))
                 && !highlights.selection.is_some_and(|(start, end)| edge(start, end))
                 && !highlights.matches.iter().any(|&(start, end, _)| edge(start, end));
-            let icon = if spare { self.glyphs.wide_icon(cell.ch()) } else { self.glyphs.fitted_icon(cell.ch()) };
+            let icon = if spare { self.glyphs.wide_icon(ch) } else { self.glyphs.fitted_icon(ch) };
             if let Some(icon) = icon {
                 self.text.push_glyph_with_info(&icon, x, baseline, fg, bg, lcd_mix);
                 return false;
             }
         }
 
-        if !self.shaped(paint, style, baseline, shaped, ligature_end) {
+        if self.shaped(paint, style, baseline, shaped, ligature_end) {
+        } else if style == FontStyle::Regular && cell.grapheme.len() == ch.len_utf8()
+            && ch != '_' && !self.glyphs.is_subpixel_positioning_enabled()
+        {
+            if let Some(glyph) = self.glyphs.resolve_glyph(ch) {
+                self.text.push_glyph_with_info(&glyph, x, baseline, fg, bg, lcd_mix);
+            }
+        } else {
             for ch in cell.grapheme.chars().filter(|&ch| !font::lcd_atlas::is_selector(ch)) {
                 self.glyphs.ensure_glyph_styled(ch, style, x.fract());
             }
@@ -879,18 +971,15 @@ impl Ink<'_> {
                 self.text.push_text_with_bg_lcd_styled(&cell.grapheme, x, baseline, fg, bg, lcd_mix, style, self.glyphs);
             }
         }
-        if self.glyphs.take_missed() && !std::mem::replace(&mut prepared.glyphs, true) {
-            self.glyphs.prepare(scene.cells_from(row).filter(|cell| cell_font_style(cell.attrs) == FontStyle::Regular)
-                .map(|cell| cell.ch()));
-        }
+        self.prepare_missed(scene, row, prepared);
         true
     }
 
     /// Glyphs placed by the shaper, for ligatures and combining marks
     fn shaped(&mut self, paint: &CellPaint, style: FontStyle, baseline: f32, shaped: Option<ShapedGlyph>,
               ligature_end: &mut usize) -> bool {
-        let &CellPaint { cell, col, x, fg, bg, lcd_mix, .. } = paint;
-        if cell.grapheme.len() > cell.ch().len_utf8() {
+        let &CellPaint { cell, ch, col, x, fg, bg, lcd_mix, .. } = paint;
+        if cell.grapheme.len() > ch.len_utf8() {
             let Some(glyphs) = self.glyphs.resolve_cluster(&cell.grapheme, style, self.font) else { return false };
             for glyph in glyphs { self.text.push_glyph_with_info(glyph, x, baseline, fg, bg, lcd_mix); }
             return true;

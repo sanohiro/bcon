@@ -120,7 +120,48 @@ fn arms(ch: char) -> Option<[u8; 4]> {
     })
 }
 
-pub fn draw(
+/// The rectangles of each character for one cell size. Borders repeat a few
+/// characters all over the screen.
+#[derive(Default)]
+pub struct Cache {
+    size: [f32; 4],
+    shapes: Vec<Option<Shape>>,
+}
+
+#[derive(Clone, Copy, Default)]
+pub struct Shape {
+    len: usize,
+    rects: [[f32; 4]; 8],
+}
+
+impl Shape {
+    pub fn rects(&self) -> &[[f32; 4]] { &self.rects[..self.len] }
+}
+
+impl Cache {
+    /// Empty if the character has no straight strokes that fit into the cell
+    pub fn get(&mut self, ch: char, w: f32, h: f32, cell_width: f32, light: f32) -> Shape {
+        let size = [w, h, cell_width, light];
+        if self.size != size {
+            self.size = size;
+            self.shapes.clear();
+            self.shapes.resize(128, None);
+        }
+        let Some(slot) = (ch as usize).checked_sub(0x2500).and_then(|slot| self.shapes.get_mut(slot)) else {
+            return Shape::default();
+        };
+        *slot.get_or_insert_with(|| {
+            let mut shape = Shape::default();
+            draw(ch, w, h, cell_width, light, |x, y, w, h| {
+                shape.rects[shape.len] = [x, y, w, h];
+                shape.len += 1;
+            });
+            shape
+        })
+    }
+}
+
+fn draw(
     ch: char,
     w: f32,
     h: f32,
@@ -206,6 +247,19 @@ fn axis(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn cached_shapes_match_their_drawing_at_every_size() {
+        let mut cache = Cache::default();
+        for (w, h, cell, light) in [(8., 16., 8., 1.), (10., 21., 10., 2.), (20., 21., 10., 2.), (2., 4., 2., 1.), (8., 16., 8., 1.)] {
+            for ch in '\u{24ff}'..='\u{2581}' {
+                let mut direct = Vec::new();
+                let drawn = draw(ch, w, h, cell, light, |x, y, w, h| direct.push([x, y, w, h]));
+                for _ in 0..2 { assert_eq!(cache.get(ch, w, h, cell, light).rects(), direct, "{ch}"); }
+                assert_eq!(drawn, !direct.is_empty(), "{ch}");
+            }
+        }
+    }
 
     fn pixels(ch: char, w: usize, h: usize, t: usize) -> Vec<bool> {
         sized_pixels(ch, w, h, w, t)

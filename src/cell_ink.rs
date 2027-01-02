@@ -1,7 +1,7 @@
 //! Ink of single cells, for the text of a pane and the character under the
 //! cursor: lines, blocks, icons and the style of their glyphs.
 
-use crate::constants::{self, ALPHA_THRESHOLD, LINE_THICKNESS_SCALE};
+use crate::constants;
 use crate::font::lcd_atlas::FontStyle;
 use crate::terminal::grid::{Cell, CellAttrs, Grid};
 use crate::{drawing, font, gpu, rgb_f32};
@@ -38,6 +38,25 @@ pub fn linear_to_srgb(c: f32) -> f32 {
 #[inline]
 pub fn is_transition_char(ch: char) -> bool {
     constants::is_transition_char(ch as u32)
+}
+
+/// Letters that always come from a text font: Latin and other alphabets, kana,
+/// ideographs, hangul and fullwidth forms. Everything drawn without a font,
+/// narrow icons and private use are outside these ranges.
+#[inline]
+pub fn is_letter(ch: char) -> bool {
+    matches!(ch as u32, 0..=0x1fff | 0x3000..=0xd7ff | 0xff00..=0xffef)
+}
+
+#[test]
+fn letters_need_no_drawn_symbols_or_icons() {
+    for ch in (0..=0x10ffff).filter_map(char::from_u32).filter(|&ch| is_letter(ch)) {
+        let cell = Cell { grapheme: smol_str::SmolStr::new(ch.encode_utf8(&mut [0; 4])), ..Cell::empty() };
+        assert!(!is_transition_char(ch) && !is_narrow_icon(&cell, FontStyle::Regular) && !uses_emoji_font(&cell)
+            && !('\u{ee00}'..='\u{ee05}').contains(&ch) && !('─'..='╿').contains(&ch)
+            && !font::freetype::is_icon_pua(ch) && !font::braille::is_pattern(ch)
+            && !font::lcd_atlas::is_box_glyph(ch) && drawing::cell_mask::Shape::for_char(ch).is_none(), "{ch:?}");
+    }
 }
 
 // Pass 1 must paint the background when Pass 2 skips the foreground.
@@ -363,55 +382,16 @@ pub fn draw_box_drawing(
     cell_h: f32,
     fg: [f32; 4],
     bg: [f32; 3],
-    atlas: &font::LcdGlyphAtlas,
+    atlas: &mut font::LcdGlyphAtlas,
     tr: &mut gpu::LcdTextRendererInstanced,
 ) -> bool {
-    // Line thickness: proportional to cell height, clamped for visibility
-    let t = (cell_h * LINE_THICKNESS_SCALE).clamp(1.0, 2.0).round();
-    // Line centers - where the middle of the line stroke sits
-    let line_cx = (x + (cell_w - t) * 0.5).round() + t * 0.5;
-    let line_cy = (y + (cell_h - t) * 0.5).round() + t * 0.5;
-    if matches!(ch, '╭' | '╮' | '╰' | '╯') {
-        let sx = if matches!(ch, '╭' | '╰') { 1.0 } else { -1.0 };
-        let sy = if matches!(ch, '╭' | '╮') { 1.0 } else { -1.0 };
-        // Leave room for a straight join at the cell edge, even on odd grids.
-        let radius = ((cell_w.min(cell_h) - 2.0) * 0.5).max(0.5);
-        for row in 0..cell_h as i32 {
-            let v = sy * (y + row as f32 + 0.5 - line_cy);
-            if v < -t {
-                continue;
-            }
-            draw_coverage_row(x, y + row as f32, cell_w as i32, fg, bg, atlas, tr, |col| {
-                let u = sx * (x + col as f32 + 0.5 - line_cx);
-                corner_coverage(u, v, radius, t)
-            });
-        }
+    let rect = [x, y, cell_w, cell_h];
+    if let '╭' | '╮' | '╰' | '╯' = ch {
+        let shape = drawing::cell_mask::Shape::Corner { right: matches!(ch, '╭' | '╰'), down: matches!(ch, '╭' | '╮') };
+        tr.push_cell_mask(shape, rect, fg, bg, atlas);
         return true;
     }
-
-    drawing::box_lines::draw(ch, cell_w, cell_h, atlas.cell_width, t, |dx, dy, w, h| {
-        tr.push_rect(x + dx, y + dy, w, h, fg, atlas);
-    })
-}
-
-fn draw_coverage_row(
-    x: f32, y: f32, width: i32, fg: [f32; 4], bg: [f32; 3],
-    atlas: &font::LcdGlyphAtlas, tr: &mut gpu::LcdTextRendererInstanced,
-    coverage: impl Fn(i32) -> f32,
-) {
-    let mut start = 0;
-    let mut alpha = coverage(0);
-    for end in 1..=width {
-        let next = if end < width { coverage(end) } else { 0.0 };
-        if next != alpha {
-            if alpha > ALPHA_THRESHOLD {
-                let color = [fg[0], fg[1], fg[2], fg[3] * alpha];
-                tr.push_rect_with_bg(x + start as f32, y, (end - start) as f32, 1.0, color, bg, atlas);
-            }
-            start = end;
-            alpha = next;
-        }
-    }
+    tr.push_box_lines(ch, rect, drawing::cell_mask::line_thickness(cell_h), fg, atlas)
 }
 
 // Measure distance to a quarter circle and its two tangent rays.
