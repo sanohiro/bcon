@@ -3050,6 +3050,17 @@ This shifts initialization work earlier and may increase CPU and memory
 use in the shared daemon. Group discovery runs after connection and
 fails quietly on unsupported controllers.
 
+With IME enabled in an active non-root session, bcon starts preparing
+an unfocused input context on the existing session bus alongside GPU
+initialization. The first pane can use it if it is ready and the foreground
+group passes the usual ownership check. Otherwise the normal connection
+path runs. This leaves login consoles and private bus startup unchanged.
+
+The first key can queue behind the focus reply while the daemon loads
+Mozc. With `BCON_LATENCY=1`, compare the focus duration with the key
+round trip and the time to write to the PTY. The key round trip starts
+only after the IME thread can dispatch that key.
+
 Run `BCON_LATENCY=1 tests/automation/qemu/compare --term bcon --only ime latency`
 on fresh boots. The table compares earlier builds with the request
 enabled and disabled. The current build selects it automatically.
