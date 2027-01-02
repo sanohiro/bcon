@@ -1,6 +1,23 @@
 # Agent Handoff
 
-## Active task: features other terminals have
+## Active task: split main.rs before 2.0
+
+On January 2, 2027 the user asked to split `src/main.rs`, where `main()` alone
+has 7,412 lines, before the 2.0 release. Looks, keys, settings and speed must
+not change. Small commits, the branch stays releasable after each.
+
+1. Overlays (search bar, candidates, panel, tab bar, cursor, toasts) into their
+   own file. Overlay scenes must render the same bytes before and after.
+2. Drawing the contents of panes into its own file. Same check, plus partial
+   against full frames and timings.
+3. Keys, mouse and touchpad into functions by role. First add a test that
+   records and compares the results of key and mouse operations.
+4. **Open, for another machine:** display switching, resume, VT switches and
+   login handling in the main loop. The user wants to do this on a Linux machine
+   with KVM, where the QEMU cases can check it. Do not start it here. Run
+   `tests/automation/qemu/test` before and after, including `issue58`.
+
+## Features other terminals have (done)
 
 On January 1, 2027 the user asked to work through the
 [feature survey](research/features-2x.ja.md) in order of effect, any field.
