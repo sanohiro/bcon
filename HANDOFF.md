@@ -1,6 +1,14 @@
 # Agent Handoff
 
-## Active task: split main.rs before 2.0
+## Active task: none
+
+The January 2 x86-64 review and KVM release checks are complete on 2.x.
+See [measurements, test coverage and hardware limits](research/x64-2x.ja.md).
+The first key occasionally stalled on both builds in the 4K virgl guest.
+No version bump, release or tag was requested. The remaining main loop split
+below is a separate task.
+
+## Deferred: split main.rs before 2.0
 
 On January 2, 2027 the user asked to split `src/main.rs`, where `main()` alone
 has 7,412 lines, before the 2.0 release. Looks, keys, settings and speed must
