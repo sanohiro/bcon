@@ -575,8 +575,14 @@ PS1="$(printf 'bcon shell > \033]133;B\007')"
             display(f"\033[2J\033[H\033[?25l\033_Ga=T,i=51,f=24,s={width},v={height},c=6,r=1,o=z,q=2;" + data + "\033\\")
             input()
             display("\033_Ga=d,d=I,i=51,q=2;\033\\\033[?25h")
-        # One row plus a seven-pixel offset leaves a strip after a full scroll.
+        # An explicit row includes the offset and scrolls away completely.
         display("\033[2J\033[H\033[?25l\033_Ga=T,i=46,f=24,s=1,v=1,c=6,r=1,Y=7,q=2;/wAA\033\\"
+                "\033[H\033[S\033[3;1Hoffset")
+        input()
+        # A natural 20px image starts seven pixels down and leaves a strip.
+        data = base64.b64encode(zlib.compress(red * (60 * 20))).decode()
+        display("\033_Ga=d,d=I,i=46,q=2;\033\\\033[2J\033[H"
+                "\033_Ga=T,i=46,f=24,s=60,v=20,Y=7,o=z,q=2;" + data + "\033\\"
                 "\033[H\033[S\033[3;1Hstrip")
         input()
         display("\033_Ga=d,d=I,i=46,q=2;\033\\\033[?25h")

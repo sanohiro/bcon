@@ -1598,7 +1598,12 @@ mod tests {
         // A running program hides the directory from copy_path, which then
         // prefers a report, but a new pane still starts there.
         first.write_all(b"cd / && sleep 30\n").unwrap();
-        wait("sleep did not start", &|| first.shell_directory(false).is_none());
+        // Login profiles can also run foreground jobs before the prompt.
+        // Wait for our command before checking either directory policy.
+        wait("sleep did not start", &|| first.foreground_group().is_some_and(|pid| {
+            std::fs::read_to_string(format!("/proc/{pid}/comm")).is_ok_and(|name| name.trim() == "sleep")
+        }));
+        assert!(first.shell_directory(false).is_none());
         let dir = first.shell_directory(true).unwrap();
         assert_eq!(dir.metadata().unwrap().ino(), std::fs::metadata("/").unwrap().ino());
     }

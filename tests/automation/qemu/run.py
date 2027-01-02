@@ -567,7 +567,7 @@ class Guest:
                 time.sleep(.08)
             self.shell("sudo modprobe uinput && sudo python3 touchpad.py tap")
             self.keys("up down left right home end pgup pgdn delete f1 f5 tab backspace ctrl+a shift+a")
-            self.keys("alt+shift+up alt+shift+down alt+shift+right alt+shift+left ctrl+shift+p")
+            self.keys("alt+shift+up alt+shift+down alt+shift+right alt+shift+left ctrl+p")
             self.words("x10", "Xclick")
             for button in ("right", "wheel-up"):
                 self.pointer(103, 98, button)
@@ -1271,6 +1271,9 @@ class Guest:
                 self.expect("kitty-filter-" + axis, lambda im: all(
                     high <= 2 for _, high in ImageChops.difference(im.crop((8, 8, 68, 28)), target).getextrema()))
                 self.key("ret")
+            self.expect("kitty-offset", lambda im: self.font.find(im, "offset")
+                        and im.crop((8, 8, 68, 28)).getbbox() is None)
+            self.key("ret")
             self.expect("kitty-strip", lambda im: self.font.find(im, "strip")
                         and im.crop((8, 8, 68, 15)).getcolors(1) == [(420, red)]
                         and im.getpixel((8, 15)) == black)
