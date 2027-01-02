@@ -107,9 +107,23 @@ pub const fn is_powerline(cp: u32) -> bool {
 /// Check if a code point is a block element
 #[inline]
 pub fn is_block_element(cp: u32) -> bool {
+    match cp {
+        0..=0xe0af => matches!(cp, 0x2580..=0x259f),
+        // Nerd Font icons and emoji
+        0xe0c0..=0xf5cf | 0xf60e..=0x1cc20 | 0x1ceb0..=0x1faff | 0x1fbf0.. => false,
+        _ => is_rare_block_element(cp),
+    }
+}
+
+fn is_rare_block_element(cp: u32) -> bool {
     crate::drawing::blocks::is_rects(cp) || crate::drawing::blocks::is_shape(cp)
         || (WEDGE_START..=WEDGE_END).contains(&cp)
         || (crate::drawing::branch::START..=crate::drawing::branch::END).contains(&cp)
+}
+
+#[test]
+fn common_ranges_have_only_the_basic_block_elements() {
+    for cp in 0..=0x10ffff { assert_eq!(is_block_element(cp), is_rare_block_element(cp), "{cp:x}"); }
 }
 
 /// Check if character is a Powerline, block, or transition glyph

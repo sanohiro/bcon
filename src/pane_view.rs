@@ -731,9 +731,11 @@ impl PanePainter<'_, '_> {
                     row_ink.resize(screen_w, false);
                     renderer.mark_ink(glyphs.clone(), [top, top + height], row_ink, atlas);
                 }
+                let (left, width) = (x.ceil() as usize, width.round() as usize);
                 ink.clear();
-                ink.extend(row_ink.iter().skip(x.ceil() as usize).take(width.round() as usize));
-                ink.resize(width.round() as usize, false);
+                ink.extend_from_slice(&row_ink[left.min(screen_w)..(left + width).min(screen_w)]);
+                ink.resize(width, false);
+                if !ink.contains(&true) { return; }
                 for col in start..end {
                     let cell = term.display_cell(row, col);
                     if cell.width != 1 || cell.ch() >= '\u{2500}' {

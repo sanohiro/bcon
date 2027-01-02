@@ -1122,6 +1122,16 @@ impl LcdGlyphAtlas {
         self.atlas_data.get(start..start + channels).is_some_and(|texel| texel.iter().any(|&v| v >= 64))
     }
 
+    /// Mark the columns where `width` texels from here are part of a glyph.
+    pub(crate) fn mark_ink(&self, [x, y]: [usize; 2], width: usize, marks: &mut [bool]) {
+        let channels = AtlasFormat::new(self.lcd_mode).channels;
+        let start = (y * self.atlas_width as usize + x) * channels;
+        let Some(texels) = self.atlas_data.get(start..start + width * channels) else { return };
+        for (mark, texel) in marks.iter_mut().zip(texels.chunks_exact(channels)) {
+            *mark |= texel.iter().any(|&v| v >= 64);
+        }
+    }
+
     pub fn get_glyph(&self, ch: char) -> Option<&GlyphInfo> {
         if ch.is_ascii() {
             self.ascii[ch as usize].as_ref()

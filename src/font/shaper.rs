@@ -28,10 +28,10 @@ fn regular_char(cell: &Cell) -> char {
             ' '
         } else if crate::cell_ink::is_letter(ch) {
             ch
-        } else if super::braille::is_pattern(ch)
-            || super::lcd_atlas::is_box_glyph(ch)
-            || crate::drawing::cell_mask::Shape::for_char(ch).is_some()
-            || (ch >= '\u{1cc00}' && crate::constants::is_block_element(ch as u32)) {
+        } else if super::braille::is_pattern(ch) || super::lcd_atlas::is_box_glyph(ch)
+            || (ch >= '\u{e0b0}' && !matches!(ch, '\u{1f000}'..='\u{1faff}') && (crate::drawing::cell_mask::Shape::for_char(ch).is_some()
+                || (ch >= '\u{1cc00}' && crate::constants::is_block_element(ch as u32))))
+        {
             ' '
         } else {
             ch

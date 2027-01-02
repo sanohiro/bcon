@@ -552,6 +552,12 @@ impl LcdTextRendererInstanced {
             if glyph.atlas[2] == 0 || y >= bottom || y + h <= top || x + w <= 0. { continue; }
             let [ax, ay, aw, ah] = glyph.atlas.map(|v| f32::from(v) / 2.);
             let rows = (top.max(y) - y) as usize..(bottom.min(y + h) - y).ceil() as usize;
+            if (aw, ah) == (w, h) && x >= 0. && x.fract() == 0. {
+                for row in rows {
+                    atlas.mark_ink([ax as usize, ay as usize + row], w as usize, ink.get_mut(x as usize..).unwrap_or_default());
+                }
+                continue;
+            }
             for col in 0..w as usize {
                 let offset = x + col as f32;
                 let Some(mark) = ink.get_mut(offset as usize).filter(|_| offset >= 0.) else { continue };

@@ -25,6 +25,23 @@ not change. Small commits, the branch stays releasable after each.
    with KVM, where the QEMU cases can check it. Do not start it here. Run
    `tests/automation/qemu/test` before and after, including `issue58`.
 
+## Startup, input and drawing speed (done)
+
+On January 2, 2027 the user asked for all remaining speed in startup, input
+and drawing. Results and rejected ideas are in
+[startup](research/startup-2x.ja.md) and [drawing](research/draw-prep-2x.ja.md).
+`bench_pane_build` measures the CPU time of 13 kinds of content.
+
+- Input devices open on a thread after the first frame and on return to the
+  console. With direct access as root, all devices open in parallel.
+- The main loop passes descriptors that the last wait found quiet, so that the
+  seat, the configuration and hotplug are not asked again on that turn. Code
+  that adds a descriptor or reads one elsewhere must respect this.
+- `startup.py --echo-delay-ms 0` can now lose a key sent at the first marker,
+  as input may become ready after the first frame.
+- Not checked: a physical GPU, real x86-64 hardware, root as a login service,
+  seatd, safe mode, real suspend and the QEMU cases. Run them before a release.
+
 ## Features other terminals have (done)
 
 On January 1, 2027 the user asked to work through the
