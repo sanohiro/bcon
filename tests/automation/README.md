@@ -330,6 +330,8 @@ before capturing the preedit.
 Only the scaled joined emoji, apples and individual flag bitmaps allow one level of rounding per color channel.
 
 Run `tests/automation/qemu/test display` to exercise two-second display shortcuts.
+The 4K guest checks the automatic 24px font, PTY dimensions in safe mode,
+and restoration of the original grid with and without a zoom step.
 The login guest starts without a monitor and reconnects before login.
 The dual-output guest forces connector state in its disposable sysfs, checks
 CRTC routing in debugfs and verifies the foreground PTY size before and after

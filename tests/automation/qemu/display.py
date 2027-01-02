@@ -160,10 +160,50 @@ def login_without_monitor(guest):
     print("PASS login boot without display and reattach", flush=True)
 
 
+def check_4k(guest):
+    # The pinned font has 14x30 cells at 24px and 10x20 at 16px.
+    # Read the PTY as well as the scanout, including after the user zooms.
+    guest.upload(calibrate=False)
+    pid = terminal(guest)
+    original = (3840, 2160)
+    assert guest.frame("4k").size == original
+    grid = dimensions(guest, pid)
+    assert grid == "71 273", grid
+    for zoom in (False, True):
+        if zoom:
+            guest.key("ctrl", "equal")
+            wait_for("zoom at 4K", lambda: dimensions(guest, pid) != grid, 5)
+        before = dimensions(guest, pid)
+        chord(guest, "s", 3)
+        wait_for("leave 4K", lambda: guest.frame().size != original, 8)
+        w, h = guest.frame(f"safe-{zoom}").size
+        safe = dimensions(guest, pid)
+        expected = f"{(h - 16) // 20} {(w - 16) // 10}"
+        if zoom:
+            guest.key("ctrl", "0")
+            wait_for("reset at safe resolution", lambda: dimensions(guest, pid) == expected, 5)
+            assert safe != expected, (safe, expected)
+            guest.key("ctrl", "equal")
+            wait_for("zoom at safe resolution", lambda: dimensions(guest, pid) == safe, 5)
+            time.sleep(.3)  # Release Ctrl before the next display chord.
+        else:
+            assert safe == expected, (safe, expected)
+        chord(guest, "r", 3)
+        wait_for("return to 4K", lambda: guest.frame().size == original, 8)
+        guest.ready(f"restored-{zoom}")
+        assert dimensions(guest, pid) == before
+        guest.health()
+        print("PASS 4K", before, (w, h), safe, "zoom", zoom, flush=True)
+
+
 def main():
     subprocess.run(["cargo", "build", "--locked", "--target-dir", ROOT / "target"], cwd=ROOT, check=True)
     folder = Path(tempfile.mkdtemp(prefix="display-", dir=CACHE))
     print(folder, flush=True)
+    large = folder / "4k"
+    large.mkdir()
+    with machine(large, display=(3840, 2160)) as guest:
+        check_4k(guest)
     boot = folder / "boot"
     boot.mkdir()
     with machine(boot) as guest:

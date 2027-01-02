@@ -157,7 +157,8 @@ class Guest:
             files.append("bcon")
         archive = subprocess.check_output(["tar", "cf", "-", *files], cwd=self.tmp)
         self.shell("tar xf - && bash start.sh" + (" installed" if installed else ""), archive)
-        self.ready("alphabet")
+        # The fourth row starts at y=98 with the automatic 4K font.
+        self.expect("alphabet", lambda im: has_color(im.crop((0, 48, 320, 148)), (53, 184, 104), 1000))
         # The screen reader assumes the pinned font and its 10x20 grid.
         if calibrate:
             self.font = Font(Image.open(self.artifacts / "alphabet.png"))
