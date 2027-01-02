@@ -14,6 +14,9 @@ times out. One baseline warmup timed out under concurrent VM load.
 The [PTY pipeline measurements](research/pty-x64-2x.ja.md) cover direct
 and relayed reads, styled text, application replays and KVM presentation.
 Keep the current relay settings. Both alternatives lost throughput.
+The [GPU profiles](research/gpu-timers-2x.ja.md) compare WSL D3D12 and
+KVM virgl at 1080p and 4K. Dense emoji draws now grow the index buffer
+on demand. The new ignored bench_gpu_timers uses EXT_disjoint_timer_query.
 No version bump, release or tag was requested. The remaining main loop split
 below is a separate task.
 
