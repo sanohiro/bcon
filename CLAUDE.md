@@ -129,6 +129,7 @@ samples where the exact text matters for rendering or input tests.
 ```
 src/
 ├── main.rs               # Entry point, event loop
+├── overlay.rs            # Bars, notifications, tabs, cursor over the panes
 ├── config/
 │   ├── mod.rs            # Configuration, keybinds, presets
 │   ├── layer.rs          # Key presets, names from 1.x, key precedence

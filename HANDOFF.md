@@ -6,8 +6,9 @@ On January 2, 2027 the user asked to split `src/main.rs`, where `main()` alone
 has 7,412 lines, before the 2.0 release. Looks, keys, settings and speed must
 not change. Small commits, the branch stays releasable after each.
 
-1. Overlays (search bar, candidates, panel, tab bar, cursor, toasts) into their
-   own file. Overlay scenes must render the same bytes before and after.
+1. Done: overlays (search bar, candidates, panel, tab bar, cursor, toasts) are in
+   `src/overlay.rs`, drawn through `overlay::Painter`. 120 scenes (software
+   rendering) have the same bytes as before, frame times are unchanged.
 2. Drawing the contents of panes into its own file. Same check, plus partial
    against full frames and timings.
 3. Keys, mouse and touchpad into functions by role. First add a test that

@@ -28,6 +28,7 @@ mod input;
 mod latency;
 #[cfg(target_arch = "aarch64")]
 mod neon;
+mod overlay;
 mod pane;
 mod session;
 mod terminal;
@@ -213,14 +214,9 @@ fn has_user_session() -> bool {
 
 // Import constants from the dedicated module
 use constants::{
-    rgb, ALPHA_THRESHOLD,
-    BELL_FLASH_DURATION_MS, CURSOR_BLINK_INTERVAL_MS, ECHO_GRACE_MS,
-    LINE_THICKNESS_SCALE, MAX_FONT_SIZE, MIN_FONT_SIZE,
-    PROGRESS_DEFAULT, PROGRESS_ERROR, PROGRESS_SUCCESS, PROGRESS_WARNING,
-    UI_CANDIDATE_BG, UI_CANDIDATE_SEL, UI_COPY_MODE_BG, UI_CORNER_RADIUS, UI_DIVIDER_COLOR,
-    UI_HEADER_BG, UI_HIGHLIGHT_RADIUS, UI_PANEL_BG, UI_PROGRESS_BG, UI_SHADOW_COLOR,
-    UI_SHADOW_OFFSET, UI_TAB_ACTIVE_BG, UI_TAB_BAR_BG, UI_TAB_INDICATOR, UI_TOAST_BG,
-    UI_TOAST_ERROR_BG, XKB_MOD_ALT, XKB_MOD_CONTROL, XKB_MOD_SHIFT,
+    ALPHA_THRESHOLD, BELL_FLASH_DURATION_MS, CURSOR_BLINK_INTERVAL_MS, ECHO_GRACE_MS, LINE_THICKNESS_SCALE,
+    MAX_FONT_SIZE, MIN_FONT_SIZE, UI_DIVIDER_COLOR, UI_TAB_INDICATOR, XKB_MOD_ALT, XKB_MOD_CONTROL,
+    XKB_MOD_SHIFT,
 };
 
 // ============================================================================
@@ -1562,26 +1558,6 @@ fn apply_ime_events(term: &mut terminal::Terminal, state: &mut input::ime::PaneI
     (redraw || previous_offset != term.scroll_offset, wrote)
 }
 
-/// Whether a bar belongs to the top edge, to keep `target` (top and bottom
-/// in pixels) in view. It stays where it is as long as it does not cover it.
-fn bar_goes_on_top(on_top: bool, height: f32, screen_h: f32, target: Option<(f32, f32)>) -> bool {
-    let Some((top, bottom)) = target else { return on_top };
-    let (covered_on_top, covered_below) = (top < height, bottom > screen_h - height);
-    if on_top { !covered_on_top || covered_below } else { covered_below && !covered_on_top }
-}
-
-#[test]
-fn bars_move_only_when_they_cover_the_target() {
-    let at = |on_top, target| bar_goes_on_top(on_top, 28.0, 480.0, target);
-    let (first, middle, last) = (Some((8.0, 28.0)), Some((200.0, 220.0)), Some((448.0, 468.0)));
-    assert!(!at(false, first) && !at(false, middle) && at(false, last));
-    assert!(!at(true, first) && at(true, middle) && at(true, last));
-    // Nothing found, as while a longer search is running
-    assert!(at(true, None) && !at(false, None));
-    // A match over the whole screen cannot be avoided.
-    assert!(!at(false, Some((8.0, 468.0))) && at(true, Some((8.0, 468.0))));
-}
-
 /// Draw one line of plain text over the finished frame.
 fn push_label(renderer: &mut gpu::LcdTextRendererInstanced, glyphs: &mut font::LcdGlyphAtlas,
               text: &str, x: f32, baseline: f32, color: [f32; 4], background: [f32; 3]) {
@@ -2866,16 +2842,7 @@ Install seatd/logind or run as root (or set BCON_BACKEND=vt when root). Error: {
     let mut panel_targets = Vec::new();
     let mut notification_muted = false;
 
-    // Toast notification entries
-    struct ToastEntry {
-        live: Option<std::sync::Weak<()>>,
-        owner: Option<u32>,
-        title: String,
-        body: String,
-        urgency: u8,
-        show_until: std::time::Instant,
-    }
-    let mut toast_notifications: Vec<ToastEntry> = Vec::new();
+    let mut toast_notifications: Vec<overlay::Toast> = Vec::new();
     let mut reload_deadline = None;
     struct PendingClose {
         active: pane::PaneId,
@@ -3337,7 +3304,7 @@ Install seatd/logind or run as root (or set BCON_BACKEND=vt when root). Error: {
                     let body: String = String::from_utf8_lossy(&bytes[..n]).chars()
                         .map(|c| if c.is_control() { ' ' } else { c }).take(512).collect();
                     if !body.trim().is_empty() {
-                        toast_notifications.push(ToastEntry {
+                        toast_notifications.push(overlay::Toast {
                             live: None,
                             owner: anchor.logged_in_uid(),
                             title: "Login terminal".into(),
@@ -3655,7 +3622,7 @@ Install seatd/logind or run as root (or set BCON_BACKEND=vt when root). Error: {
                     if let Some(previous) = reload_deadline.replace(deadline) {
                         toast_notifications.retain(|entry| entry.show_until != previous);
                     }
-                    toast_notifications.push(ToastEntry {
+                    toast_notifications.push(overlay::Toast {
                         live: None,
                         owner, title: title.into(), body: body.into(), urgency,
                         show_until: deadline,
@@ -4239,7 +4206,7 @@ Install seatd/logind or run as root (or set BCON_BACKEND=vt when root). Error: {
             compose_target = Some(ime_target);
             let paste = |term: &mut terminal::Terminal, single_line: bool,
                              pending: &mut Option<(pane::PaneId, Instant, terminal::PendingPaste)>,
-                             toasts: &mut Vec<ToastEntry>| {
+                             toasts: &mut Vec<overlay::Toast>| {
                 let offset = term.scroll_offset;
                 let previous = pending.take();
                 if let Some((_, until, _)) = &previous {
@@ -4251,7 +4218,7 @@ Install seatd/logind or run as root (or set BCON_BACKEND=vt when root). Error: {
                     Ok(Some(text)) => {
                         let deadline = Instant::now() + Duration::from_secs(5);
                         *pending = Some((current_active_pid, deadline, text));
-                        toasts.push(ToastEntry {
+                        toasts.push(overlay::Toast {
                             live: None,
                             owner: if is_root { term.logged_in_uid() } else { None },
                             title: if confirmed.is_some() {
@@ -4852,7 +4819,7 @@ Install seatd/logind or run as root (or set BCON_BACKEND=vt when root). Error: {
                         evdev_kb.cancel_repeat();
                         let deadline = Instant::now() + Duration::from_secs(4);
                         pending_swap = Some((current_active_pid, deadline));
-                        toast_notifications.push(ToastEntry {
+                        toast_notifications.push(overlay::Toast {
                             live: None,
                             owner: if is_root { term.logged_in_uid() } else { None },
                             title: "Swap pane".into(),
@@ -5011,7 +4978,7 @@ Install seatd/logind or run as root (or set BCON_BACKEND=vt when root). Error: {
                                     active: current_active_pid, panes: tab.panes.keys().copied().collect(),
                                     deadline, key: raw.keycode, released: false,
                                 });
-                                toast_notifications.push(ToastEntry {
+                                toast_notifications.push(overlay::Toast {
                                     live: None,
                                     owner: if is_root { tab_mgr.active_terminal().logged_in_uid() } else { None },
                                     title: format!("Close {} panes?", tab.panes.len()),
@@ -5978,7 +5945,7 @@ Install seatd/logind or run as root (or set BCON_BACKEND=vt when root). Error: {
                 for i in start..len {
                     if let Some(notif) = term.notifications.get(i) {
                         if notif.id.is_some() && notif.live.is_none() { continue; }
-                        toast_notifications.push(ToastEntry {
+                        toast_notifications.push(overlay::Toast {
                             live: notif.live.as_ref().map(std::sync::Arc::downgrade),
                             owner: if is_root { term.logged_in_uid() } else { None },
                             title: notif.title.clone(),
@@ -7868,29 +7835,6 @@ Install seatd/logind or run as root (or set BCON_BACKEND=vt when root). Error: {
             margin_y
         };
 
-        // Re-define effective color helpers for post-loop overlay rendering
-        let (fg_color, bg_color) = grid.display_colors();
-        let default_fg = [fg_color.0, fg_color.1, fg_color.2, 1.0];
-        let default_bg = [bg_color.0, bg_color.1, bg_color.2, 1.0];
-        let effective_fg = |color: &terminal::grid::Color| -> [f32; 4] {
-            if matches!(color, terminal::grid::Color::Default) {
-                default_fg
-            } else {
-                grid.color_to_rgba(color, true)
-            }
-        };
-        let effective_bg = |color: &terminal::grid::Color| -> [f32; 4] {
-            if matches!(color, terminal::grid::Color::Default) {
-                default_bg
-            } else {
-                grid.color_to_rgba(color, false)
-            }
-        };
-        let (selection_color, selection_alpha) = grid.colors.selection_bg.map_or(
-            (rgb_f32(grid.default_colors.selection_bg), 0.35_f32),
-            |(r, g, b)| ([r, g, b].map(|c| c as f32 / 255.0), 1.0),
-        );
-
         startup.mark("pane_rendered");
         // === Pane dividers (drawn in FBO, after all pane content) ===
         // Only draw divider lines between panes (not around outer edges)
@@ -7912,21 +7856,24 @@ Install seatd/logind or run as root (or set BCON_BACKEND=vt when root). Error: {
         }
         startup.mark("screen_blit");
 
+        let mut over = overlay::Painter {
+            gl, text: &mut text_renderer, glyphs: &mut glyph_atlas, emoji: &mut emoji_renderer,
+            emoji_atlas: &mut emoji_atlas, ui: &mut ui_renderer, screen: (screen_w, screen_h),
+            display: (display_config.rotation, display_config.width, display_config.height), cell: (cell_w, cell_h),
+        };
         // Drawn over the finished frame, so that neither a focus change nor
         // scrolling has to draw the text of a pane again.
         let veil = 1.0 - cfg.appearance.inactive_pane_opacity;
         if (multi_pane && veil > 0.0) || cfg.appearance.scrollbar {
-            text_renderer.begin();
-            let tab = tab_mgr.active_tab();
-            for (id, pane) in &tab.panes {
+            let mut marks = Vec::new();
+            for (id, pane) in &tab_mgr.active_tab().panes {
                 if !multi_pane && *id != current_active_pid { continue; }
                 let rect = if multi_pane { pane.rect } else {
                     let height = pane.terminal.grid.rows() as f32 * cell_h;
                     pane::PaneRect::new(0.0, margin_y, screen_w as f32, height)
                 };
                 if multi_pane && *id != current_active_pid && veil > 0.0 {
-                    text_renderer.push_rect(rect.x, rect.y, rect.width, rect.height,
-                        [config_bg.0, config_bg.1, config_bg.2, veil], &glyph_atlas);
+                    marks.push((rect, [config_bg.0, config_bg.1, config_bg.2, veil]));
                 }
                 if let Some((top, part)) = pane.terminal.scroll_position().filter(|_| cfg.appearance.scrollbar) {
                     let (r, g, b) = pane.terminal.grid.display_colors().0;
@@ -7934,60 +7881,12 @@ Install seatd/logind or run as root (or set BCON_BACKEND=vt when root). Error: {
                     let height = (rect.height * part).round().max(cell_h.min(rect.height));
                     // The shortest bar still reaches both ends.
                     let y = rect.y + ((rect.height - height) * top / (1.0 - part)).round();
-                    text_renderer.push_rect(rect.x + rect.width - width, y, width, height, [r, g, b, 0.5], &glyph_atlas);
+                    marks.push((pane::PaneRect::new(rect.x + rect.width - width, y, width, height), [r, g, b, 0.5]));
                 }
             }
-            text_renderer.flush(gl, &glyph_atlas, screen_w, screen_h);
+            over.rects(marks);
         }
-
-        if let Some(drag) = &pointer.divider {
-            let guide = drag.guide();
-            text_renderer.begin();
-            text_renderer.push_rect(guide.x, guide.y, guide.width, guide.height, UI_TAB_INDICATOR, &glyph_atlas);
-            text_renderer.flush(gl, &glyph_atlas, screen_w, screen_h);
-        }
-
-        // Inline composition, candidates and tab labels must render the
-        // same grapheme, including variation selectors and joiners.
-        let push_ui_emoji = |renderer: &mut gpu::EmojiRenderer,
-                              atlas: &mut font::emoji::EmojiAtlas,
-                              text: &str, x: f32, y: f32, span: f32| {
-            let emoji = text.chars().next().is_some_and(|c| {
-                font::emoji::is_emoji_presentation(c as u32)
-                    || text.contains('\u{fe0f}') || text.contains('\u{20e3}')
-            });
-            if !emoji || text.contains('\u{fe0e}') || !atlas.is_available() {
-                return false;
-            }
-            let Some(info) = atlas.ensure_grapheme(text, cell_h as u32) else {
-                return false;
-            };
-            let size = cell_h.min(span);
-            renderer.push_emoji(
-                x + (span - size) / 2.0, y + (cell_h - size) / 2.0,
-                size, size, info.uv_x, info.uv_y, info.uv_w, info.uv_h,
-            );
-            true
-        };
-
-        // One line of UI text, laid out by grapheme like the tab labels.
-        let push_ui_text = |renderer: &mut gpu::LcdTextRendererInstanced, glyphs: &mut font::LcdGlyphAtlas,
-                            emoji: &mut gpu::EmojiRenderer, emoji_atlas: &mut font::emoji::EmojiAtlas,
-                            text: &str, mut x: f32, top: f32, fg: [f32; 4], bg: [f32; 3]| {
-            use unicode_normalization::UnicodeNormalization;
-            use unicode_segmentation::UnicodeSegmentation;
-            use unicode_width::UnicodeWidthStr;
-            for cluster in text.graphemes(true) {
-                let span = cluster.width() as f32 * cell_w;
-                if !push_ui_emoji(emoji, emoji_atlas, cluster, x, top, span) {
-                    for ch in cluster.nfc().filter(|&ch| !font::lcd_atlas::is_selector(ch)) {
-                        glyphs.ensure_glyph(ch);
-                        renderer.push_char_with_bg(ch, x, (top + ascent).round(), fg, bg, 0.0, glyphs);
-                    }
-                }
-                x += span;
-            }
-        };
+        if let Some(drag) = &pointer.divider { over.rects([(drag.guide(), UI_TAB_INDICATOR)]); }
 
         // The search bar and the copy mode status stay clear of the current
         // match or the copy cursor. They only move when they would cover it.
@@ -7997,312 +7896,36 @@ Install seatd/logind or run as root (or set BCON_BACKEND=vt when root). Error: {
                 (None, Some(copy)) => Some((copy.cursor_row, copy.cursor_row)),
                 _ => term.current_match_rows(),
             };
-            bar_goes_on_top(bar_on_top, bar_h, content_bottom, rows.map(|(first, last)|
+            overlay::bar_goes_on_top(bar_on_top, bar_h, content_bottom, rows.map(|(first, last)|
                 (margin_y + first as f32 * cell_h, margin_y + (last + 1) as f32 * cell_h)))
         };
         let bar_y = if bar_on_top { 0.0 } else { content_bottom - bar_h };
+        let search_column = term.search.as_ref().map(|search| over.search_bar(search, &preedit, bar_y));
 
-        // === Search bar ===
-        let mut search_column = None;
-        if let Some(ref search) = term.search {
-            let padding = 8.0_f32;
-
-            // Background
-            ui_renderer.begin();
-            ui_renderer.push_rounded_rect(
-                0.0,
-                bar_y,
-                screen_w as f32,
-                bar_h,
-                0.0,
-                UI_HEADER_BG,
-            );
-            ui_renderer.flush(gl, screen_w, screen_h);
-
-            // Text
-            text_renderer.begin();
-
-            // Background color for LCD compositing (matches ui_renderer bar)
-            let search_bar_bg = rgb(UI_HEADER_BG);
-
-            let prompt = if search.naming { "Tab name: " } else { "/" };
-            push_label(&mut text_renderer, &mut glyph_atlas, prompt,
-                padding, bar_y + 4.0 + ascent, [0.6, 0.6, 0.6, 1.0], search_bar_bg);
-
-            // Fit the tail of a long paste, leaving room for the caret,
-            // composition and result count. Never split a grapheme cluster.
-            use unicode_segmentation::UnicodeSegmentation;
-            use unicode_width::UnicodeWidthStr;
-            let prompt_cols = prompt.width();
-            let query_x = padding + prompt_cols as f32 * cell_w;
-            let cols = ((screen_w as f32 - padding * 2.0) / cell_w) as usize;
-            let mut status = Vec::new();
-            if search.ignore_case { status.push("Ignore case".to_string()); }
-            if search.regex { status.push("Regex".to_string()); }
-            if search.whole_word { status.push("Whole word".to_string()); }
-            if search.pending() {
-                status.push("Searching…".to_string());
-            } else if let Some(error) = search.error {
-                status.push(error.to_string());
-            } else if !search.matches.is_empty() {
-                status.push(format!("{}/{}", search.current_match + 1, search.matches.len()));
-            }
-            let count = (!status.is_empty()).then(|| status.join("  "))
-                .filter(|label| label.width() + preedit.text().width() + 3 <= cols);
-            let reserved = count.as_ref().map_or(0, |text| text.width() + 1)
-                + preedit.text().width();
-            let budget = cols.saturating_sub(reserved + prompt_cols + 1);
-            let mut query_cols = 0;
-            let mut start = search.query.len();
-            for (index, cluster) in search.query.grapheme_indices(true).rev() {
-                if query_cols + cluster.width() > budget { break; }
-                start = index;
-                query_cols += cluster.width();
-            }
-            let query = &search.query[start..];
-            emoji_renderer.begin();
-            push_ui_text(&mut text_renderer, &mut glyph_atlas, &mut emoji_renderer, &mut emoji_atlas,
-                query, query_x, bar_y + 4.0, [1.0, 1.0, 1.0, 1.0], search_bar_bg);
-
-            search_column = Some(query_cols + prompt_cols);
-            if preedit.is_empty() {
-                text_renderer.push_rect(
-                    query_x + query_cols as f32 * cell_w, bar_y + 4.0,
-                    2.0, cell_h, [1.0, 1.0, 1.0, 0.8], &glyph_atlas,
-                );
-            }
-
-            // Match count display
-            if let Some(match_info) = count {
-                let info_cols = match_info.width();
-                let info_x = screen_w as f32 - padding - info_cols as f32 * cell_w;
-                push_label(&mut text_renderer, &mut glyph_atlas, &match_info,
-                    info_x, bar_y + 4.0 + ascent, [0.7, 0.7, 0.7, 1.0], search_bar_bg);
-            }
-
-            glyph_atlas.upload_if_dirty(gl);
-            text_renderer.flush(gl, &glyph_atlas, screen_w, screen_h);
-            emoji_atlas.upload_if_dirty(gl);
-            emoji_renderer.flush(gl, &emoji_atlas, screen_w, screen_h);
-        }
-
-        // === Preedit rendering (IME composition text) ===
-        // Only render preedit on the active pane
+        // Text being composed goes to the search bar or the active pane.
         let (shown_row, shown_col, shown_visible) = grid.shown_cursor();
-        let ime_column = search_column.unwrap_or(shown_col);
-        let ime_left = if search_column.is_some() { 8.0 } else { margin_x };
-        let ime_top = if search_column.is_some() {
-            bar_y + 4.0
-        } else {
-            margin_y + shown_row as f32 * cell_h
+        let (ime_column, ime_left, ime_top, ime_cols) = match search_column {
+            Some(column) => (column, 8.0, bar_y + 4.0, ((screen_w as f32 - 16.0) / cell_w) as usize),
+            None => (shown_col, margin_x, margin_y + shown_row as f32 * cell_h, grid.cols()),
         };
-        let mut preedit_start = ime_column;
-        let mut preedit_caret = None;
-        if !preedit.is_empty() && (search_column.is_some() || term.scroll_offset == 0) {
-            use unicode_normalization::UnicodeNormalization;
-            let text = preedit.text();
-            let cols = if search_column.is_some() {
-                ((screen_w as f32 - 16.0) / cell_w) as usize
-            } else { grid.cols() };
-            let line = preedit.layout(&text, ime_column, cols);
-            preedit_start = line.start;
-            if search_column.is_none() {
-                preedit_caret = Some((line.caret, line.caret < line.start + line.width));
+        let (mut preedit_start, mut preedit_caret) = (ime_column, None);
+        if search_column.is_some() || term.scroll_offset == 0 {
+            if !preedit.is_empty() {
+                let (fg, bg) = grid.display_colors();
+                let (start, caret) = over.preedit(&preedit, (ime_left, ime_top), ime_column, ime_cols,
+                    (fg.into(), bg.into()), search_column.is_some());
+                preedit_start = start;
+                if search_column.is_none() { preedit_caret = Some(caret); }
             }
-            let pe_y = ime_top;
-            text_renderer.begin();
-            // Paint all backgrounds before glyphs so overhangs survive.
-            let mut x = ime_left + line.start as f32 * cell_w;
-            for glyph in &line.glyphs {
-                let bg = if glyph.highlighted { [0.7, 0.7, 0.7, 1.0] } else { default_bg };
-                let width = glyph.width as f32 * cell_w;
-                text_renderer.push_rect(x, pe_y, width, cell_h, bg, &glyph_atlas);
-                if !glyph.highlighted {
-                    text_renderer.push_rect(x, pe_y + cell_h - 2.0, width, 2.0, default_fg, &glyph_atlas);
-                }
-                x += width;
-            }
-            let mut x = ime_left + line.start as f32 * cell_w;
-            emoji_renderer.begin();
-            for glyph in line.glyphs {
-                let span = glyph.width as f32 * cell_w;
-                if push_ui_emoji(&mut emoji_renderer, &mut emoji_atlas, glyph.text, x, pe_y, span) {
-                    x += span;
-                    continue;
-                }
-                let (fg, bg, lcd_off) = if glyph.highlighted {
-                    ([0.0, 0.0, 0.0, 1.0], [0.7; 3], 1.0)
-                } else {
-                    (default_fg, [bg_color.0, bg_color.1, bg_color.2], 0.0)
-                };
-                for ch in glyph.text.nfc().filter(|&ch| !font::lcd_atlas::is_selector(ch)) {
-                    glyph_atlas.ensure_glyph(ch);
-                    text_renderer.push_char_with_bg(
-                        ch, x, (pe_y + ascent).round(), fg, bg, lcd_off, &glyph_atlas,
-                    );
-                }
-                x += glyph.width as f32 * cell_w;
-            }
-            if search_column.is_some() {
-                text_renderer.push_rect(
-                    ime_left + line.caret as f32 * cell_w, pe_y, 2.0, cell_h,
-                    [1.0, 1.0, 1.0, 0.8], &glyph_atlas,
-                );
-            }
-            glyph_atlas.upload_if_dirty(gl);
-            text_renderer.flush(gl, &glyph_atlas, screen_w, screen_h);
-            emoji_atlas.upload_if_dirty(gl);
-            emoji_renderer.flush(gl, &emoji_atlas, screen_w, screen_h);
-        }
-
-        // === Candidate window rendering (3 passes: UI background -> candidate text) ===
-        if let Some(cands) = candidate_state.as_ref().filter(|_| search_column.is_some() || term.scroll_offset == 0) {
-            if let Some(window) = cands.window(ime_top, cell_h, content_bottom) {
-                let padding = input::ime::CandidateState::PADDING;
-                let item_h = cell_h + input::ime::CandidateState::GAP;
-                let corner_radius = UI_CORNER_RADIUS;
-                let highlight_radius = UI_HIGHLIGHT_RADIUS;
-
-                use unicode_normalization::UnicodeNormalization;
-                use unicode_segmentation::UnicodeSegmentation;
-                use unicode_width::UnicodeWidthStr;
-                let mut max_label_w = 0.0_f32;
-                let mut max_text_w = 0.0_f32;
-                for (label, text) in &cands.candidates {
-                    let label_cols: usize = label
-                        .chars()
-                        .map(|ch| unicode_width::UnicodeWidthChar::width(ch).unwrap_or(0))
-                        .sum();
-                    let text_cols = text.width();
-                    max_label_w = max_label_w.max(label_cols as f32 * cell_w);
-                    max_text_w = max_text_w.max(text_cols as f32 * cell_w);
-                }
-                let label_text_gap = cell_w;
-                let win_w = (padding * 2.0 + max_label_w + label_text_gap + max_text_w)
-                    .min(screen_w as f32);
-                let win_x = (ime_left + preedit_start as f32 * cell_w).min(screen_w as f32 - win_w);
-                let win_y = window.top;
-                let win_h = window.height;
-                let rows = window.rows;
-
-                // Pass 2: UI background rendering (rounded rectangle)
-                ui_renderer.begin();
-
-                // Drop shadow + window background
-                ui_renderer.push_shadow_rounded_rect(
-                    win_x,
-                    win_y,
-                    win_w,
-                    win_h,
-                    corner_radius,
-                    UI_CANDIDATE_BG,
-                    UI_SHADOW_OFFSET,
-                    UI_SHADOW_COLOR,
-                );
-
-                // Selection highlight
-                let selected = cands.selected_index as usize;
-                if rows.contains(&selected) {
-                    let sel_y = win_y + padding + (selected - rows.start) as f32 * item_h;
-                    ui_renderer.push_rounded_rect(
-                        win_x + padding * 0.5,
-                        sel_y,
-                        win_w - padding,
-                        cell_h,
-                        highlight_radius,
-                        UI_CANDIDATE_SEL,
-                    );
-                }
-
-                ui_renderer.flush(gl, screen_w, screen_h);
-
-                // Pass 3: Candidate text rendering
-                text_renderer.begin();
-                emoji_renderer.begin();
-
-                // Background colors for LCD subpixel compositing
-                let win_bg = rgb(UI_CANDIDATE_BG);
-                let sel_bg = rgb(UI_CANDIDATE_SEL);
-
-                for i in rows.clone() {
-                    let (label, text) = &cands.candidates[i];
-                    let is_selected = i == selected;
-                    let item_y = win_y + padding + (i - rows.start) as f32 * item_h;
-                    let baseline_y = (item_y + ascent).round();
-
-                    // Background for LCD compositing
-                    let item_bg = if is_selected { sel_bg } else { win_bg };
-
-                    // Label color
-                    let label_color = if is_selected {
-                        [0.8, 0.85, 0.9, 1.0]
-                    } else {
-                        [0.5, 0.55, 0.6, 1.0]
-                    };
-                    // Text color
-                    let text_color = if is_selected {
-                        [1.0, 1.0, 1.0, 1.0]
-                    } else {
-                        [0.92, 0.92, 0.95, 1.0]
-                    };
-
-                    // Label rendering
-                    let label_x = win_x + padding;
-                    push_label(&mut text_renderer, &mut glyph_atlas, label,
-                        label_x, baseline_y, label_color, item_bg);
-
-                    let mut x = label_x + max_label_w + label_text_gap;
-                    for cluster in text.graphemes(true) {
-                        let span = cluster.width() as f32 * cell_w;
-                        if x + span > win_x + win_w - padding { break; }
-                        if !push_ui_emoji(&mut emoji_renderer, &mut emoji_atlas, cluster, x, item_y, span) {
-                            for ch in cluster.nfc().filter(|&ch| !font::lcd_atlas::is_selector(ch)) {
-                                glyph_atlas.ensure_glyph(ch);
-                                text_renderer.push_char_with_bg(
-                                    ch, x, baseline_y, text_color, item_bg, 0.0, &glyph_atlas,
-                                );
-                            }
-                        }
-                        x += span;
-                    }
-                }
-
-                // Page indicator
-                if window.indicator {
-                    let ind_y = win_y + padding + rows.len() as f32 * item_h;
-                    let baseline_y = (ind_y + ascent).round();
-                    let indicator = match (cands.has_prev, cands.has_next) {
-                        (true, true) => "< >",
-                        (true, false) => "<",
-                        (false, true) => ">",
-                        _ => "",
-                    };
-                    if !indicator.is_empty() {
-                        // Right-align
-                        let ind_cols = indicator.len();
-                        let ind_x = win_x + win_w - padding - ind_cols as f32 * cell_w;
-                        push_label(&mut text_renderer, &mut glyph_atlas, indicator,
-                            ind_x, baseline_y, [0.5, 0.55, 0.6, 1.0], win_bg);
-                    }
-                }
-
-                glyph_atlas.upload_if_dirty(gl);
-                text_renderer.flush(gl, &glyph_atlas, screen_w, screen_h);
-                emoji_atlas.upload_if_dirty(gl);
-                emoji_renderer.flush(gl, &emoji_atlas, screen_w, screen_h);
+            if let Some(candidates) = &candidate_state {
+                over.candidates(candidates, ime_left + preedit_start as f32 * cell_w, ime_top, content_bottom);
             }
         }
 
-        // === Copy mode or key table status ===
         let bar_cols = ((screen_w as f32 - 16.0) / cell_w) as usize;
-        let status: Vec<String> = match (term.copy_mode, key_mode) {
+        let status = match (term.copy_mode, key_mode) {
             _ if term.search.is_some() => Vec::new(),
-            (Some(copy), _) => vec![truncate_to_width(match (copy.selecting, copy.block, copy.lines) {
-                (false, ..) => "[COPY] v:select  V:lines  ^V:block  y:yank  hjkl:move  /:search  Esc:exit",
-                (_, true, _) => "[VISUAL BLOCK] v:text  V:lines  ^V:end  y:yank  hjkl:move  /:search  Esc:exit",
-                (_, _, true) => "[VISUAL LINE] v:text  V:end  ^V:block  y:yank  hjkl:move  /:search  Esc:exit",
-                _ => "[VISUAL] v:end  V:lines  ^V:block  y:yank  hjkl:move  /:search  Esc:exit",
-            }, bar_cols)],
+            (Some(copy), _) => vec![truncate_to_width(overlay::copy_mode_help(&copy), bar_cols)],
             (None, Some((index, _))) => help_lines(&key_tables[index].help, bar_cols, (content_bottom / cell_h / 2.0) as usize),
             (None, None) => Vec::new(),
         };
@@ -8311,707 +7934,60 @@ Install seatd/logind or run as root (or set BCON_BACKEND=vt when root). Error: {
             lines => lines.max(1) as f32 * cell_h + 8.0,
         };
         if !status.is_empty() {
-            let bar_y = if bar_on_top { 0.0 } else { content_bottom - status_h };
-
-            ui_renderer.begin();
-            ui_renderer.push_rounded_rect(0.0, bar_y, screen_w as f32, status_h, 0.0, UI_COPY_MODE_BG);
-            ui_renderer.flush(gl, screen_w, screen_h);
-
-            text_renderer.begin();
-            for ch in status.iter().flat_map(|line| line.chars()) { glyph_atlas.ensure_glyph(ch); }
-            for (i, line) in status.iter().enumerate() {
-                // The background matches the bar for LCD compositing.
-                text_renderer.push_text_with_bg(
-                    line, 8.0, bar_y + 4.0 + i as f32 * cell_h + ascent,
-                    [1.0, 0.9, 0.7, 1.0], rgb(UI_COPY_MODE_BG), &glyph_atlas,
-                );
-            }
-            glyph_atlas.upload_if_dirty(gl);
-            text_renderer.flush(gl, &glyph_atlas, screen_w, screen_h);
+            over.status_bar(&status, if bar_on_top { 0.0 } else { content_bottom - status_h }, status_h);
         }
 
-        // === Toast notifications + progress bar ===
-        // (Moved to after FBO blit + tab bar, so toasts draw on top of everything)
-
-        // === Notification panel (right side) ===
         if notification_panel_open {
-            let panel_x = screen_w as f32 - panel_w;
-            let panel_h = content_bottom;
-            let padding = 8.0_f32;
-            let header_h = panel_header;
-            let footer_h = panel_footer;
-
-            // Background
-            ui_renderer.begin();
-            // Panel body
-            ui_renderer.push_rounded_rect(
-                panel_x,
-                0.0,
-                panel_w,
-                panel_h,
-                0.0,
-                UI_PANEL_BG,
-            );
-            // Header
-            ui_renderer.push_rounded_rect(
-                panel_x,
-                0.0,
-                panel_w,
-                header_h,
-                0.0,
-                UI_HEADER_BG,
-            );
-            // Footer
-            ui_renderer.push_rounded_rect(
-                panel_x,
-                panel_h - footer_h,
-                panel_w,
-                footer_h,
-                0.0,
-                UI_HEADER_BG,
-            );
-            ui_renderer.flush(gl, screen_w, screen_h);
-
-            // Text
-            text_renderer.begin();
-            let panel_bg = rgb(UI_PANEL_BG);
-            let header_bg = rgb(UI_HEADER_BG);
-
-            emoji_renderer.begin();
-            // Header: "Notifications"
-            let header_text = "Notifications";
-            push_label(&mut text_renderer, &mut glyph_atlas, header_text,
-                panel_x + padding, (padding + ascent).round(), [1.0, 1.0, 1.0, 1.0], header_bg);
-
-            // Count badge
-            let notifs = tab_mgr.notification_rows(is_root);
-            let selected = panel_targets.get(notification_panel_scroll).copied();
+            // Keep the same entry first while others come and go.
+            let list = tab_mgr.notification_rows(is_root);
+            let first = panel_targets.get(notification_panel_scroll).copied();
             panel_targets.clear();
-            panel_targets.extend(notifs.iter().map(|(id, n)| (*id, n.timestamp)));
-            notification_panel_scroll = selected.and_then(|key| panel_targets.iter().position(|k| *k == key))
-                .unwrap_or(0);
-            let count_text = notifs.len().to_string();
-            let count_cols = count_text.len();
-            let count_x = panel_x + panel_w - padding - count_cols as f32 * cell_w;
-            push_label(&mut text_renderer, &mut glyph_atlas, &count_text,
-                count_x, (padding + ascent).round(), [0.6, 0.6, 0.65, 1.0], header_bg);
-
-            // Notification list
-            let item_h = panel_item;
-            let max_visible = panel_rows;
-            let mut y = header_h;
-            for (drawn, (id, notif)) in notifs.iter().skip(notification_panel_scroll)
-                .take(max_visible).enumerate()
-            {
-                let item_y = y;
-
-                // Timestamp (seconds since notification)
-                let elapsed = notif.timestamp.elapsed().as_secs();
-                let age = if elapsed < 60 {
-                    format!("{}s", elapsed)
-                } else if elapsed < 3600 {
-                    format!("{}m", elapsed / 60)
-                } else {
-                    format!("{}h", elapsed / 3600)
-                };
-                let marker = if drawn == 0 { ">" } else { " " };
-                let time_str = format!("{marker} P{} {age}", id.0);
-                let time_color = if drawn == 0 { [0.46, 0.78, 1.0, 1.0] } else { [0.65, 0.65, 0.7, 1.0] };
-                push_label(&mut text_renderer, &mut glyph_atlas, &time_str,
-                    panel_x + padding, (item_y + ascent).round(), time_color, panel_bg);
-
-                // Title (after timestamp)
-                let time_cols = time_str.len();
-                let title_x = panel_x + padding + (time_cols as f32 + 1.0) * cell_w;
-                let max_title_cols = ((panel_w - padding * 2.0 - (time_cols as f32 + 1.0) * cell_w)
-                    / cell_w) as usize;
-                let title = truncate_to_width(&notif.title, max_title_cols);
-                let title_color = match notif.urgency {
-                    2 => [1.0, 0.4, 0.4, 1.0],
-                    _ => [0.95, 0.95, 1.0, 1.0],
-                };
-                push_ui_text(&mut text_renderer, &mut glyph_atlas, &mut emoji_renderer, &mut emoji_atlas,
-                    &title, title_x, item_y, title_color, panel_bg);
-
-                // Body (second line, indented)
-                if !notif.body.is_empty() {
-                    let body_y = item_y + cell_h;
-                    let max_body_cols = ((panel_w - padding * 3.0) / cell_w) as usize;
-                    let body = truncate_to_width(&notif.body, max_body_cols);
-                    push_ui_text(&mut text_renderer, &mut glyph_atlas, &mut emoji_renderer, &mut emoji_atlas,
-                        &body, panel_x + padding * 2.0, body_y, [0.65, 0.65, 0.7, 1.0], panel_bg);
-                }
-
-                y += item_h;
-            }
-
-            let footer_text = "Enter go  c clear  Esc";
-            push_label(&mut text_renderer, &mut glyph_atlas, footer_text,
-                panel_x + padding, (panel_h - footer_h + padding * 0.5 + ascent).round(), [0.5, 0.5, 0.55, 1.0], header_bg);
-
-            glyph_atlas.upload_if_dirty(gl);
-            text_renderer.flush(gl, &glyph_atlas, screen_w, screen_h);
-            emoji_atlas.upload_if_dirty(gl);
-            emoji_renderer.flush(gl, &emoji_atlas, screen_w, screen_h);
+            panel_targets.extend(list.iter().map(|(id, n)| (*id, n.timestamp)));
+            notification_panel_scroll = first.and_then(|key| panel_targets.iter().position(|k| *k == key)).unwrap_or(0);
+            over.notifications(&overlay::Panel {
+                width: panel_w, height: content_bottom, header: panel_header, footer: panel_footer,
+                item: panel_item, rows: panel_rows,
+            }, &list, notification_panel_scroll);
         }
 
-        // === Tab bar (drawn directly to screen, outside FBO) ===
-        // Drawn every frame to avoid FBO caching artifacts
         if !tab_bar_info.is_empty() {
-            let tab_bar_h = cell_h + 6.0; // slightly taller than one cell
-            let tab_bar_bg = UI_TAB_BAR_BG;
-            let indicator_h = 2.0_f32;
-            let tab_radius = UI_CORNER_RADIUS;
-            let tab_pad_v = 4.0_f32; // vertical padding for rounded tab background
-
-            // Pass 1: Full-width opaque background strip
-            text_renderer.begin();
-            text_renderer.push_rect(0.0, tab_bar_y, screen_w as f32, tab_bar_h, tab_bar_bg, &glyph_atlas);
-            text_renderer.flush(gl, &glyph_atlas, screen_w, screen_h);
-
-            // Pass 2: Rounded tab backgrounds via UiRenderer (SDF shader)
-            ui_renderer.begin();
-            for (_, is_active, x_start, x_end) in tab_bar_info {
-                if *is_active {
-                    let tab_w = x_end - x_start;
-                    ui_renderer.push_rounded_rect(
-                        *x_start + 2.0, tab_bar_y + tab_pad_v,
-                        tab_w - 4.0, tab_bar_h - tab_pad_v,
-                        tab_radius, UI_TAB_ACTIVE_BG,
-                    );
-                }
-            }
-            ui_renderer.flush(gl, screen_w, screen_h);
-
-            // The drop target gets a second underline until release.
             let drop_slot = pointer.tab.as_ref().and_then(|drag| drag.target).and_then(|i| tab_bar.slot(i));
-            text_renderer.begin();
-            for (slot, (_, is_active, x_start, x_end)) in tab_bar_info.iter().enumerate() {
-                let selected = *is_active || drop_slot == Some(slot);
-                if selected || tab_bar.bells[slot] {
-                    let tab_w = x_end - x_start;
-                    text_renderer.push_rect(
-                        *x_start + 2.0, tab_bar_y + tab_bar_h - indicator_h,
-                        tab_w - 4.0, indicator_h,
-                        if selected { UI_TAB_INDICATOR } else { constants::UI_TAB_BELL }, &glyph_atlas,
-                    );
-                }
-            }
-            emoji_renderer.begin();
-            for (display_title, is_active, x_start, _) in tab_bar_info {
-                let fg = if *is_active {
-                    [1.0, 1.0, 1.0, 1.0]
-                } else {
-                    [0.6, 0.6, 0.6, 1.0]
-                };
-                let char_bg = if *is_active {
-                    rgb(UI_TAB_ACTIVE_BG)
-                } else {
-                    rgb(tab_bar_bg)
-                };
-                push_ui_text(&mut text_renderer, &mut glyph_atlas, &mut emoji_renderer, &mut emoji_atlas,
-                    display_title, x_start + cell_w, tab_bar_y + 3.0, fg, char_bg);
-            }
-            glyph_atlas.upload_if_dirty(gl);
-            text_renderer.flush(gl, &glyph_atlas, screen_w, screen_h);
-            emoji_atlas.upload_if_dirty(gl);
-            emoji_renderer.flush(gl, &emoji_atlas, screen_w, screen_h);
+            over.tab_bar(&tab_bar, tab_bar_y, drop_slot);
         }
 
-        // Draw text cursor directly to screen (outside FBO cache)
-        // This prevents cursor trails in cached content
         if !notification_panel_open {
-            text_renderer.begin();
             // The narrowest grid can be wider than its pane.
-            let pane_cols = ((tab_mgr.active_tab().active_pane().rect.width / cell_w + 0.01) as usize).max(1);
-
-            if let Some(ref cm) = term.copy_mode {
-                // Copy mode cursor (yellow outline)
-                let cursor_x = margin_x + cm.cursor_col.min(pane_cols - 1) as f32 * cell_w;
-                let cursor_y = margin_y + cm.cursor_row as f32 * cell_h;
-                let border = 2.0_f32;
-                // Top edge
-                text_renderer.push_rect(
-                    cursor_x,
-                    cursor_y,
-                    cell_w,
-                    border,
-                    [1.0, 0.8, 0.0, 0.9],
-                    &glyph_atlas,
-                );
-                // Bottom edge
-                text_renderer.push_rect(
-                    cursor_x,
-                    cursor_y + cell_h - border,
-                    cell_w,
-                    border,
-                    [1.0, 0.8, 0.0, 0.9],
-                    &glyph_atlas,
-                );
-                // Left edge
-                text_renderer.push_rect(
-                    cursor_x,
-                    cursor_y,
-                    border,
-                    cell_h,
-                    [1.0, 0.8, 0.0, 0.9],
-                    &glyph_atlas,
-                );
-                // Right edge
-                text_renderer.push_rect(
-                    cursor_x + cell_w - border,
-                    cursor_y,
-                    border,
-                    cell_h,
-                    [1.0, 0.8, 0.0, 0.9],
-                    &glyph_atlas,
-                );
-            } else if term.scroll_offset == 0 && shown_visible
+            let cols = ((tab_mgr.active_tab().active_pane().rect.width / cell_w + 0.01) as usize).max(1);
+            if let Some(copy) = &term.copy_mode {
+                over.copy_cursor(margin_x + copy.cursor_col.min(cols - 1) as f32 * cell_w,
+                    margin_y + copy.cursor_row as f32 * cell_h);
+            } else if term.scroll_offset == 0 && shown_visible && (!grid.cursor.blink || cursor_blink_visible)
                 // The search bar and the help of a key table cover some rows.
                 && (status_h == 0.0 || if bar_on_top { margin_y + shown_row as f32 * cell_h >= status_h }
                     else { margin_y + (shown_row + 1) as f32 * cell_h <= content_bottom - status_h })
             {
-                // Normal cursor (hidden during scrollback display)
-                // In blink mode, toggle visibility with cursor_blink_visible
-                let should_draw = !grid.cursor.blink || cursor_blink_visible;
-
-                if should_draw {
-                    let (cursor_col, inside_preedit) = preedit_caret.unwrap_or_else(|| {
-                        let col = if grid.cursor.style == terminal::grid::CursorStyle::Block {
-                            grid.block_cursor_col(shown_row, shown_col)
-                        } else {
-                            shown_col
-                        };
-                        (col, false)
-                    });
-                    let cursor_col = cursor_col.min(pane_cols - 1);
-                    let cursor_x = margin_x + cursor_col as f32 * cell_w;
-                    let cursor_y = margin_y + shown_row as f32 * cell_h;
-                    let mut cursor_rgb = if let Some((r, g, b)) = grid.colors.cursor {
-                        [r as f32 / 255.0, g as f32 / 255.0, b as f32 / 255.0]
-                    } else {
-                        rgb_f32(grid.default_colors.cursor)
-                    };
-                    let cursor_row = shown_row;
-
-                    // Draw according to cursor style
-                    // Compute actual background under cursor (selection/search/inverse)
-                    let cell = grid.cell(cursor_row, cursor_col);
-                    let is_inverse = cell.attrs.contains(terminal::grid::CellAttrs::INVERSE);
-                    let mut bg_rgba = if is_inverse {
-                        effective_fg(&cell.fg)
-                    } else {
-                        effective_bg(&cell.bg)
-                    };
-
-                    if let Some((sel_start, sel_end)) = term.selection_cols(cursor_row) {
-                        if cursor_col >= sel_start && cursor_col < sel_end {
-                            let a = selection_alpha;
-                            bg_rgba[0] = selection_color[0] * a + bg_rgba[0] * (1.0 - a);
-                            bg_rgba[1] = selection_color[1] * a + bg_rgba[1] * (1.0 - a);
-                            bg_rgba[2] = selection_color[2] * a + bg_rgba[2] * (1.0 - a);
-                        }
-                    }
-
-                    if term.search.is_some() {
-                        let current_match_idx = term.current_search_match();
-                        for (start_col, end_col, match_idx) in
-                            term.get_search_matches_for_display_row(cursor_row)
-                        {
-                            if cursor_col >= start_col && cursor_col < end_col.min(grid.cols()) {
-                                let is_current = current_match_idx == Some(match_idx);
-                                let hl_color = if is_current {
-                                    [1.0, 0.6, 0.0, 0.5]
-                                } else {
-                                    [1.0, 1.0, 0.0, 0.3]
-                                };
-                                let a = hl_color[3];
-                                bg_rgba[0] = hl_color[0] * a + bg_rgba[0] * (1.0 - a);
-                                bg_rgba[1] = hl_color[1] * a + bg_rgba[1] * (1.0 - a);
-                                bg_rgba[2] = hl_color[2] * a + bg_rgba[2] * (1.0 - a);
-                                break;
-                            }
-                        }
-                    }
-
-                    let cell_bg = [bg_rgba[0], bg_rgba[1], bg_rgba[2]];
-
-                    // Ensure cursor is visible against light/dark backgrounds
-                    // Skip auto-contrast when cursor color is explicitly set via OSC 12
-                    if grid.colors.cursor.is_none() {
-                        let bg_luma =
-                            0.2126 * cell_bg[0] + 0.7152 * cell_bg[1] + 0.0722 * cell_bg[2];
-                        let cur_luma = 0.2126 * cursor_rgb[0]
-                            + 0.7152 * cursor_rgb[1]
-                            + 0.0722 * cursor_rgb[2];
-                        if (cur_luma - bg_luma).abs() < 0.25 {
-                            cursor_rgb = if bg_luma > 0.5 {
-                                [0.0, 0.0, 0.0]
-                            } else {
-                                [1.0, 1.0, 1.0]
-                            };
-                        }
-                    }
-                    let cursor_color = [
-                        cursor_rgb[0],
-                        cursor_rgb[1],
-                        cursor_rgb[2],
-                        cursor_opacity(cfg.appearance.cursor_opacity),
-                    ];
-
-                    // A block cursor covers both cells of a wide character.
-                    let cursor_cell = grid.cell(cursor_row, cursor_col);
-                    let block_w = if preedit_caret.is_none() && cursor_cell.width == 2 && cursor_col + 1 < pane_cols {
-                        cell_w * 2.0
-                    } else {
-                        cell_w
-                    };
-                    // A block would obscure the character being edited.
-                    let style = if inside_preedit { terminal::grid::CursorStyle::Bar } else { grid.cursor.style };
-                    match style {
-                        terminal::grid::CursorStyle::Block => {
-                            // First, draw cursor rectangle
-                            let cursor_bg = [
-                                cursor_color[0] * cursor_color[3]
-                                    + cell_bg[0] * (1.0 - cursor_color[3]),
-                                cursor_color[1] * cursor_color[3]
-                                    + cell_bg[1] * (1.0 - cursor_color[3]),
-                                cursor_color[2] * cursor_color[3]
-                                    + cell_bg[2] * (1.0 - cursor_color[3]),
-                            ];
-                            text_renderer.push_rect(
-                                cursor_x,
-                                cursor_y,
-                                block_w,
-                                cell_h,
-                                [cursor_bg[0], cursor_bg[1], cursor_bg[2], 1.0],
-                                &glyph_atlas,
-                            );
-                            // Flush cursor rectangle first to ensure it's below the text
-                            text_renderer.flush(gl, &glyph_atlas, screen_w, screen_h);
-                            text_renderer.begin();
-
-                            // Draw character under cursor in inverted color
-                            // (only when not in preedit mode)
-                            let cell = cursor_cell;
-                            // Hidden text stays hidden under the cursor too.
-                            let hidden = !ink_visible(cell.attrs, text_blink_visible);
-                            let emoji_info = (preedit_caret.is_none() && !hidden
-                                && uses_emoji_font(cell)
-                                && emoji_atlas.is_available())
-                            .then(|| emoji_atlas.ensure_grapheme(&cell.grapheme, cell_h as u32))
-                            .flatten();
-                            if let Some(info) = emoji_info {
-                                // Color emoji keep their colors on top of the block.
-                                let emoji_size = cell_h.min(block_w);
-                                emoji_renderer.begin();
-                                emoji_renderer.push_emoji(
-                                    cursor_x + (block_w - emoji_size) / 2.0,
-                                    cursor_y + (cell_h - emoji_size) / 2.0,
-                                    emoji_size, emoji_size,
-                                    info.uv_x, info.uv_y, info.uv_w, info.uv_h,
-                                );
-                                emoji_atlas.upload_if_dirty(gl);
-                                emoji_renderer.flush(gl, &emoji_atlas, screen_w, screen_h);
-                            } else if preedit_caret.is_none() && !hidden {
-                                let neighbor_italic = |col| grid.cell(cursor_row, col).attrs
-                                    .contains(terminal::grid::CellAttrs::ITALIC);
-                                if cell.grapheme != " "
-                                    || (cursor_col > 0 && neighbor_italic(cursor_col - 1))
-                                    || (cursor_col + 1 < grid.cols() && neighbor_italic(cursor_col + 1))
-                                {
-                                    // Choose text color based on cursor luminance (black for light cursor, white for dark)
-                                    // Prefer original cell foreground; if contrast is too low, invert to cell_bg
-                                    let cell_fg = if let Some((r, g, b)) = grid.colors.selection_fg
-                                        .filter(|_| term.selection_cols(cursor_row).is_some_and(|(s, e)| (s..e).contains(&cursor_col)))
-                                    {
-                                        effective_fg(&terminal::grid::Color::Rgb(r, g, b))
-                                    } else if is_inverse {
-                                        effective_bg(&cell.bg)
-                                    } else {
-                                        effective_fg(&cell.fg)
-                                    };
-                                    let fg_luma = 0.2126 * cell_fg[0]
-                                        + 0.7152 * cell_fg[1]
-                                        + 0.0722 * cell_fg[2];
-                                    let bg_luma = 0.2126 * cursor_bg[0]
-                                        + 0.7152 * cursor_bg[1]
-                                        + 0.0722 * cursor_bg[2];
-                                    let contrast = (fg_luma - bg_luma).abs();
-                                    let text_color = if contrast < 0.35 {
-                                        [cell_bg[0], cell_bg[1], cell_bg[2], 1.0]
-                                    } else {
-                                        [cell_fg[0], cell_fg[1], cell_fg[2], 1.0]
-                                    };
-                                    let baseline_y = (cursor_y + glyph_atlas.ascent).round();
-                                    // Replay the masks used by the text pass, including a
-                                    // contextual glyph anchored in another column. The
-                                    // scissor below clips the result to the cursor block.
-                                    let shaped = text_shaper.as_mut()
-                                        .filter(|_| cell.width == 1 && cell.ch() != ' ')
-                                        .map(|shaper| shaper.shape_render_row(
-                                            grid.display_row(cursor_row, 0).unwrap().without_trailing_blanks(), Some(cursor_col),
-                                            term.selection_cols(cursor_row),
-                                            &term.get_search_matches_for_display_row(cursor_row),
-                                            Some(&mut glyph_atlas),
-                                        ));
-                                    draw_block_text(
-                                        &mut text_renderer, &mut glyph_atlas, grid, shaped, Some(&font_data),
-                                        BlockText {
-                                            row: cursor_row, cursor: cursor_col, x: cursor_x, y: cursor_y,
-                                            baseline: baseline_y, width: block_w, fg: text_color,
-                                            bg: cursor_bg, blink_visible: text_blink_visible,
-                                        },
-                                    );
-
-                                    glyph_atlas.upload_if_dirty(gl);
-
-                                    // Clip glyph to cursor cell to avoid bleeding outside the block
-                                    gpu::fbo::scissor_logical(gl, (cursor_x.floor(), cursor_y.floor(), block_w.ceil(), cell_h.ceil()),
-                                        display_config.rotation, display_config.width, display_config.height);
-                                    text_renderer.flush(gl, &glyph_atlas, screen_w, screen_h);
-                                    unsafe {
-                                        gl.disable(glow::SCISSOR_TEST);
-                                    }
-                                    text_renderer.begin();
-                                }
-                            }
-                        }
-                        terminal::grid::CursorStyle::Underline => {
-                            let underline_h = 2.0;
-                            text_renderer.push_rect(
-                                cursor_x,
-                                cursor_y + cell_h - underline_h,
-                                block_w,
-                                underline_h,
-                                cursor_color,
-                                &glyph_atlas,
-                            );
-                        }
-                        terminal::grid::CursorStyle::Bar => {
-                            let bar_w = 2.0;
-                            text_renderer.push_rect(
-                                cursor_x,
-                                cursor_y,
-                                bar_w,
-                                cell_h,
-                                cursor_color,
-                                &glyph_atlas,
-                            );
-                        }
-                    }
-                }
+                over.cursor(term, (margin_x, margin_y), overlay::Cursor {
+                    row: shown_row, col: shown_col, preedit: preedit_caret, cols,
+                    opacity: cursor_opacity(cfg.appearance.cursor_opacity), text_blink_visible,
+                }, text_shaper.as_mut(), &font_data);
             }
 
-            text_renderer.flush(gl, &glyph_atlas, screen_w, screen_h);
-        }
-
-        // === Toast notifications + progress bar (drawn outside FBO, on top of tab bar) ===
-        let active_uid = term.logged_in_uid();
-        let visible_toasts: Vec<&ToastEntry> = toast_notifications
-            .iter()
-            .rev()
-            .filter(|t| !is_root || t.owner.is_none() || t.owner == active_uid)
-            .take(3)
-            .collect();
-        if !notification_panel_open && (!visible_toasts.is_empty() || term.progress.visible().is_some()) {
-            // Prompts need 28 columns.
-            let toast_w = (screen_w as f32 * 0.30).min(400.0).max(28.0 * cell_w + 16.0).min(screen_w as f32 - 24.0);
-            let toast_h = cell_h * 2.0 + 12.0;
-            let progress_bar_h = cell_h.max(24.0);
-            let toast_x = screen_w as f32 - toast_w - 12.0;
-            let toast_bottom = content_bottom - if bar_on_top { 0.0 } else { status_h } - 12.0;
-            let mut toast_y = toast_bottom;
-
-            // Pass 1: Backgrounds
-            ui_renderer.begin();
-
-            if term.progress.visible().is_some() {
-                toast_y -= progress_bar_h + 6.0;
-                ui_renderer.push_shadow_rounded_rect(
-                    toast_x,
-                    toast_y,
-                    toast_w,
-                    progress_bar_h,
-                    UI_CORNER_RADIUS,
-                    UI_PROGRESS_BG,
-                    UI_SHADOW_OFFSET,
-                    UI_SHADOW_COLOR,
-                );
+            let active_uid = term.logged_in_uid();
+            let toasts: Vec<_> = toast_notifications.iter().rev()
+                .filter(|t| !is_root || t.owner.is_none() || t.owner == active_uid).take(3).collect();
+            let progress = term.progress.visible();
+            if !toasts.is_empty() || progress.is_some() {
+                over.toasts(&toasts, progress, content_bottom - if bar_on_top { 0.0 } else { status_h } - 12.0);
             }
-
-            for toast in &visible_toasts {
-                toast_y -= toast_h + 6.0;
-                let bg = match toast.urgency {
-                    2 => UI_TOAST_ERROR_BG,
-                    _ => UI_TOAST_BG,
-                };
-                ui_renderer.push_shadow_rounded_rect(
-                    toast_x,
-                    toast_y,
-                    toast_w,
-                    toast_h,
-                    UI_CORNER_RADIUS,
-                    bg,
-                    UI_SHADOW_OFFSET,
-                    UI_SHADOW_COLOR,
-                );
-            }
-            ui_renderer.flush(gl, screen_w, screen_h);
-
-            // Pass 2: Text
-            text_renderer.begin();
-            emoji_renderer.begin();
-            let toast_bg = rgb(UI_TOAST_BG);
-
-            // Reset toast_y for text pass
-            toast_y = toast_bottom;
-
-            // Standalone progress bar rendering
-            if let Some((state, percent)) = term.progress.visible() {
-                toast_y -= progress_bar_h + 6.0;
-                let progress_bg = rgb(UI_PROGRESS_BG);
-                let bar_color = match state {
-                    1 => PROGRESS_SUCCESS,
-                    2 => PROGRESS_ERROR,
-                    3 => PROGRESS_DEFAULT,
-                    4 => PROGRESS_WARNING,
-                    _ => PROGRESS_DEFAULT,
-                };
-                let pct_text = if state == 3 { "...".to_owned() } else { format!("{percent}%") };
-                let label_x = toast_x + 8.0;
-                let label_baseline = (toast_y + (progress_bar_h - cell_h) / 2.0 + ascent).round();
-                push_label(&mut text_renderer, &mut glyph_atlas, &pct_text,
-                    label_x, label_baseline, [0.8, 0.8, 0.85, 1.0], progress_bg);
-                let label_w = cell_w * 5.0;
-                let bar_x = toast_x + 8.0 + label_w;
-                let bar_w = toast_w - 16.0 - label_w;
-                let bar_y = toast_y + (progress_bar_h - 6.0) / 2.0;
-                text_renderer.push_rect(
-                    bar_x,
-                    bar_y,
-                    bar_w,
-                    6.0,
-                    [0.25, 0.25, 0.3, 0.6],
-                    &glyph_atlas,
-                );
-                if state == 3 {
-                    // Static segments indicate unknown progress without a frame timer.
-                    for i in 0..12 {
-                        let step = bar_w / 12.0;
-                        text_renderer.push_rect(bar_x + i as f32 * step, bar_y, step * 0.6, 6.0,
-                            bar_color, &glyph_atlas);
-                    }
-                } else {
-                    let fill_w = bar_w * (percent as f32 / 100.0);
-                    text_renderer.push_rect(bar_x, bar_y, fill_w, 6.0, bar_color, &glyph_atlas);
-                }
-            }
-
-            let toast_text_w = toast_w - 16.0;
-            let max_chars = (toast_text_w / cell_w).floor() as usize;
-
-            for toast in &visible_toasts {
-                toast_y -= toast_h + 6.0;
-                let item_bg = match toast.urgency {
-                    2 => rgb(UI_TOAST_ERROR_BG),
-                    _ => toast_bg,
-                };
-                let title_color = [1.0, 1.0, 1.0, 1.0];
-                let body_color = [0.7, 0.7, 0.75, 1.0];
-
-                let title_x = toast_x + 8.0;
-                let title = truncate_to_width(&toast.title, max_chars);
-                push_ui_text(&mut text_renderer, &mut glyph_atlas, &mut emoji_renderer, &mut emoji_atlas,
-                    &title, title_x, toast_y + 4.0, title_color, item_bg);
-
-                if !toast.body.is_empty() {
-                    let body = truncate_to_width(&toast.body, max_chars);
-                    push_ui_text(&mut text_renderer, &mut glyph_atlas, &mut emoji_renderer, &mut emoji_atlas,
-                        &body, title_x, toast_y + 4.0 + cell_h, body_color, item_bg);
-                }
-            }
-            glyph_atlas.upload_if_dirty(gl);
-            text_renderer.flush(gl, &glyph_atlas, screen_w, screen_h);
-
-            emoji_atlas.upload_if_dirty(gl);
-            emoji_renderer.flush(gl, &emoji_atlas, screen_w, screen_h);
         }
 
         // Close the picker once nothing is left to choose.
         url_menu.take_if(|menu| !menu.hints.refresh(term.visible_targets()));
-        if let Some(HintPicker { hints, .. }) = &url_menu {
-            let (mark, ink) = ([1.0, 0.8, 0.2, 1.0], [0.08, 0.07, 0.04, 1.0]);
-            let cell = |row: usize, col: usize| (margin_x + col as f32 * cell_w, margin_y + row as f32 * cell_h);
-            text_renderer.begin();
-            for (target, label) in hints.visible() {
-                for &(row, start, end) in &target.spans {
-                    let (x, y) = cell(row, start);
-                    let line = (cell_h / 12.0).round().max(1.0);
-                    text_renderer.push_rect(x, y + cell_h - line, (end - start) as f32 * cell_w, line, mark, &glyph_atlas);
-                }
-                let Some(&(row, start, _)) = target.spans.first() else { continue };
-                // The letters still to type cover the start of the target.
-                let rest = &label[hints.typed()..];
-                let (x, y) = cell(row, start.min(term.grid.cols().saturating_sub(rest.len())));
-                text_renderer.push_rect(x, y, rest.len() as f32 * cell_w, cell_h, mark, &glyph_atlas);
-                push_label(&mut text_renderer, &mut glyph_atlas, rest,
-                    x, y + ascent, ink, [mark[0], mark[1], mark[2]]);
-            }
-            glyph_atlas.upload_if_dirty(gl);
-            text_renderer.flush(gl, &glyph_atlas, screen_w, screen_h);
-        }
-
-        // Draw software mouse cursor (only when hardware cursor is unavailable)
+        if let Some(menu) = &url_menu { over.hints(&menu.hints, (margin_x, margin_y), grid.cols()); }
         if hw_cursor.is_none() && !pending_initial_modeset && !mouse_hidden {
-            text_renderer.begin();
-            software_shape.draw(|x, y, w, h, white| {
-                let color = if white { [1.0; 4] } else { [0.0, 0.0, 0.0, 1.0] };
-                text_renderer.push_rect(
-                    mouse_x.round() as f32 + x as f32, mouse_y.round() as f32 + y as f32,
-                    w as f32, h as f32, color, &glyph_atlas,
-                );
-            });
-            text_renderer.flush(gl, &glyph_atlas, screen_w, screen_h);
+            over.pointer(&software_shape, mouse_x, mouse_y);
         }
-
-        // === Bell flash (visual bell) - outside FBO cache ===
-        if bell_flash_until.is_some() {
-            // Light up screen edges (border only)
-            let border = 4.0;
-            let color = [1.0, 0.6, 0.2, 0.8]; // Orange
-            text_renderer.begin();
-            // Top
-            text_renderer.push_rect(0.0, 0.0, screen_w as f32, border, color, &glyph_atlas);
-            // Bottom
-            text_renderer.push_rect(
-                0.0,
-                screen_h as f32 - border,
-                screen_w as f32,
-                border,
-                color,
-                &glyph_atlas,
-            );
-            // Left
-            text_renderer.push_rect(
-                0.0,
-                border,
-                border,
-                screen_h as f32 - border * 2.0,
-                color,
-                &glyph_atlas,
-            );
-            // Right
-            text_renderer.push_rect(
-                screen_w as f32 - border,
-                border,
-                border,
-                screen_h as f32 - border * 2.0,
-                color,
-                &glyph_atlas,
-            );
-            text_renderer.flush(gl, &glyph_atlas, screen_w, screen_h);
-        }
+        if bell_flash_until.is_some() { over.bell(); }
 
         image_renderer.discard_retired(gl);
         // Retry once on a fresh atlas even if the cursor is steady.
