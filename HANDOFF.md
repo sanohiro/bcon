@@ -11,6 +11,9 @@ The [follow-up CPU profiles and input measurements](research/x64-speed-2x.ja.md)
 cover x86 glyph placement, shaping, IME focus and AVX2 Sixel decoding.
 The startup runner now keeps the guest log and frame if a first-key echo
 times out. One baseline warmup timed out under concurrent VM load.
+The [PTY pipeline measurements](research/pty-x64-2x.ja.md) cover direct
+and relayed reads, styled text, application replays and KVM presentation.
+Keep the current relay settings. Both alternatives lost throughput.
 No version bump, release or tag was requested. The remaining main loop split
 below is a separate task.
 
