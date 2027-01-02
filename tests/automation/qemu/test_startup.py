@@ -1,10 +1,32 @@
 """Check startup comparisons independently of a VM."""
+from pathlib import Path
+from tempfile import TemporaryDirectory
+from types import SimpleNamespace
 import unittest
+from unittest.mock import Mock, patch
 
-from startup import exec_to_pty_frame_us, summarize, summarize_launches, validate_frame
+from PIL import Image
+
+from startup import exec_to_pty_frame_us, sample, summarize, summarize_launches, validate_frame
 
 
 class StartupTest(unittest.TestCase):
+    def test_missing_echo_keeps_guest_log_and_last_frame(self):
+        guest = Mock()
+        blank = Image.new("RGB", (64, 32))
+        ready = Image.new("RGB", blank.size, (53, 184, 104))
+        guest.frame.side_effect = [blank, ready, ready]
+        guest.shell.return_value = "BCON_STARTUP_US input 50000"
+        args = SimpleNamespace(cache="warm", echo_delay_ms=0)
+        with TemporaryDirectory() as tmp:
+            with patch("startup.time.perf_counter", side_effect=[0, .1, .1, 6]):
+                with self.assertRaisesRegex(TimeoutError, "round 2 .*before"):
+                    sample(guest, Path(tmp), args, 2, "before", 1, 100)
+            stem = Path(tmp) / "2-before-missing-echo"
+            self.assertEqual(stem.with_suffix(".log").read_text(), guest.shell.return_value)
+            with Image.open(stem.with_suffix(".png")) as frame:
+                self.assertEqual(frame.tobytes(), ready.tobytes())
+
     def test_optional_worker_draw_precedes_surface_creation(self):
         frame = dict(renderers_ready=1, worker_draw=2, gpu_ready=3,
                      surface_start=4, submitted=5, retired=6)

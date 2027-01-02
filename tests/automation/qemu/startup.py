@@ -101,9 +101,14 @@ def sample(g, directory, args, index, binary, trace, ticks):
             time.sleep(args.echo_delay_ms / 1000)
         sent = time.perf_counter()
         g.qmp("send-key", keys=[{"type": "qcode", "data": "x"}], **{"hold-time": 30})
-        while color_mask(g.frame(), (201, 96, 51)).histogram()[255] < 1000:
+        while color_mask(echo_frame := g.frame(), (201, 96, 51)).histogram()[255] < 1000:
             if time.perf_counter() - sent > 5:
-                raise TimeoutError("missing first key echo")
+                # The disposable guest and its input-device timings disappear
+                # on teardown. Preserve the failed round just like a success.
+                stem = directory / f"{index}-{binary}-missing-echo"
+                echo_frame.save(stem.with_suffix(".png"))
+                stem.with_suffix(".log").write_text(g.shell("cat run.log"))
+                raise TimeoutError(f"missing first key echo in round {index} ({binary})")
         end = time.perf_counter()
         echo = dict(echo_delay_ms=args.echo_delay_ms, echo_ms=round(1000 * (end - sent), 3),
                     launch_to_echo_ms=round(1000 * (end - start), 3))
