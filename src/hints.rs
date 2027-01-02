@@ -33,29 +33,54 @@ impl Hints {
     }
 
     /// Short labels go to the newest lines. Equal texts share a label, and a
-    /// text keeps its label while it stays on screen.
+    /// text keeps its label unless a single letter must become a prefix.
     fn assign(&mut self, targets: Vec<Target>) {
-        let old: HashMap<String, String> = std::mem::take(&mut self.targets).into_iter()
-            .map(|(target, label)| (target.text, label)).collect();
+        let old: HashMap<_, _> = self.targets.iter()
+            .map(|(target, label)| (target.text.as_str(), label.as_str())).collect();
         let mut chosen = HashMap::new();
         let mut fresh = Vec::new();
+        let mut singles = [None; 128];
+        let mut prefixes = [false; 128];
+        let mut taken = HashSet::new();
         for target in targets.iter().rev() {
-            if chosen.contains_key(&target.text) { continue; }
-            let label = old.get(&target.text).cloned();
-            if label.is_none() { fresh.push(target.text.clone()); }
-            chosen.insert(target.text.clone(), label.unwrap_or_default());
+            let text = target.text.as_str();
+            if chosen.contains_key(text) { continue; }
+            let label = old.get(text).copied().unwrap_or_default();
+            if label.is_empty() {
+                fresh.push(text);
+            } else {
+                let first = label.as_bytes()[0] as usize;
+                if label.len() == 1 { singles[first] = Some(text); }
+                prefixes[first] = true;
+                taken.insert(label);
+            }
+            chosen.insert(text.to_owned(), label.to_owned());
         }
-        let free = |count: usize| -> Vec<String> {
-            labels(count).into_iter().filter(|label| chosen.values()
-                .all(|kept| kept.is_empty() || !kept.starts_with(label.as_str()) && !label.starts_with(kept.as_str()))).collect()
-        };
-        let mut labels = free(chosen.len() + self.used.len());
-        if labels.len() < fresh.len() { labels = free(usize::MAX); }
-        // A key already on its way must not reach another text.
-        labels.sort_by_key(|label| self.used.contains(label));
-        for (text, label) in fresh.into_iter().zip(labels) {
-            self.used.insert(label.clone());
-            chosen.insert(text, label);
+        // Each retained single blocks a whole branch of two-letter labels.
+        // Split only as many as necessary when more targets appear.
+        let n = ALPHABET.len();
+        let mut capacity = n * n - singles.iter().flatten().count() * (n - 1);
+        for &first in ALPHABET.iter().rev() {
+            if capacity >= chosen.len() { break; }
+            if let Some(text) = singles[first as usize].take() {
+                fresh.insert(0, text);
+                capacity += n - 1;
+            }
+        }
+        if !fresh.is_empty() {
+            let free = |count| labels(count).into_iter().filter(|label| {
+                let first = label.as_bytes()[0] as usize;
+                if label.len() == 1 { !prefixes[first] }
+                else { singles[first].is_none() && !taken.contains(label.as_str()) }
+            }).collect::<Vec<_>>();
+            let mut labels = free(chosen.len() + self.used.len());
+            if labels.len() < fresh.len() { labels = free(usize::MAX); }
+            // Prefer labels the user could not already have started typing.
+            labels.sort_by_key(|label| self.used.contains(label));
+            for (text, label) in fresh.into_iter().zip(labels) {
+                self.used.insert(label.clone());
+                *chosen.get_mut(text).unwrap() = label;
+            }
         }
         self.targets = targets.into_iter().map(|target| {
             let label = chosen[&target.text].clone();
@@ -250,6 +275,20 @@ mod tests {
         assert!(hints.typed() == 0 && hints.visible().count() == 10);
         assert!(!hints.refresh(Vec::new()));
         assert!(Hints::new(Vec::new()).is_none());
+    }
+
+    #[test]
+    fn growing_screen_can_split_a_single_letter_label() {
+        let screen = |count| (0..count).map(|i| Target { text: i.to_string(), spans: vec![(i, 0, 1)] }).collect();
+        let mut hints = Hints::new(screen(26)).unwrap();
+        for count in [27, 52, 300, 676] {
+            assert!(hints.refresh(screen(count)));
+            let labels: Vec<_> = hints.visible().map(|(_, label)| label).collect();
+            assert_eq!(labels.len(), count);
+            for (i, label) in labels.iter().enumerate() {
+                assert!(labels.iter().enumerate().all(|(j, other)| i == j || !other.starts_with(label)));
+            }
+        }
     }
 
     #[test]
