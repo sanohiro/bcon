@@ -69,6 +69,12 @@ sudo systemctl restart getty@tty2
 sudo chvt 2""")
     authenticate_getty(guest, password)
     guest.expect("before", lambda im: im.getpixel((200, 200)) == (20, 170, 80))
+    # A USB tablet reports its last absolute position on resume. Set it
+    # explicitly so its initial (0, 0) report cannot obscure the comparison.
+    guest.qmp("input-send-event", events=[
+        {"type": "abs", "data": {"axis": axis, "value": 16384}} for axis in ("x", "y")
+    ])
+    guest.expect("centered", lambda im: im.getpixel((im.width // 2, im.height // 2)) == (255, 255, 255))
     before = content(guest.frame())
     modes = ("deep",) if away else ("s2idle", "deep")
     for index, mode in enumerate(modes):

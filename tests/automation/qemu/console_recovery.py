@@ -382,6 +382,10 @@ def check_drag_recovery(guest):
 
 def rootless(guest, password, case):
     sh = guest.shell
+    if case == "gpu":
+        # The retry comparisons include the software pointer. A VT resume
+        # shows it again, so keep it visible across the intervening keys.
+        sh("printf '\n[mouse]\nhide_when_typing = false\n' >>.config/bcon/config.toml")
     if case in ("direct", "direct-crash"):
         sh("touch direct")
     sh(r"""set -e
