@@ -157,12 +157,19 @@ pub fn expand(pixels: &mut [u8], channels: usize) {
     let mut copy = [0; PIXELS * 3];
     for first in (0..count).step_by(PIXELS) {
         let n = PIXELS.min(count - first);
-        let src = &mut copy[..n * channels];
-        src.copy_from_slice(&pixels[start + first * channels..][..n * channels]);
-        // Never reaches the pixels that are still to be read.
-        let dst = &mut pixels[first * 4..][..n * 4];
+        // Output catches up with the packed input near the end. Only
+        // overlapping blocks need a scratch copy.
+        let read = start + first * channels;
+        let write = first * 4..(first + n) * 4;
+        let (dst, src) = if write.end <= read {
+            let (out, input) = pixels.split_at_mut(read);
+            (&mut out[write], &input[..n * channels])
+        } else {
+            copy[..n * channels].copy_from_slice(&pixels[read..][..n * channels]);
+            (&mut pixels[write], &copy[..n * channels])
+        };
         match channels {
-            1 => for (dst, &y) in dst.chunks_exact_mut(4).zip(&*src) { dst.copy_from_slice(&[y, y, y, 255]); },
+            1 => for (dst, &y) in dst.chunks_exact_mut(4).zip(src) { dst.copy_from_slice(&[y, y, y, 255]); },
             2 => for (dst, ya) in dst.chunks_exact_mut(4).zip(src.chunks_exact(2)) {
                 dst.copy_from_slice(&[ya[0], ya[0], ya[0], ya[1]]);
             },
@@ -229,6 +236,28 @@ mod tests {
         if let Some(trns) = trns { encoder.set_trns(trns); }
         encoder.write_header().unwrap().write_image_data(pixels).unwrap();
         data
+    }
+
+    #[test]
+    fn expansion_matches_pixels_across_overlap_boundaries() {
+        for channels in 1..=4 {
+            for n in [0, 1, 1023, 1024, 1025, 2047, 2048, 2049, 4095, 4096, 4097, 8193] {
+                let mut pixels = vec![0; n * 4];
+                let mut expected = Vec::with_capacity(n * 4);
+                for (i, p) in pixels[n * (4 - channels)..].chunks_exact_mut(channels).enumerate() {
+                    for (k, byte) in p.iter_mut().enumerate() { *byte = (i * 17 + k * 31 + i / 257) as u8; }
+                    expected.extend_from_slice(&match p {
+                        [y] => [*y, *y, *y, 255],
+                        [y, a] => [*y, *y, *y, *a],
+                        [r, g, b] => [*r, *g, *b, 255],
+                        [r, g, b, a] => [*r, *g, *b, *a],
+                        _ => unreachable!(),
+                    });
+                }
+                expand(&mut pixels, channels);
+                assert!(pixels == expected, "{channels} channels, {n} pixels");
+            }
+        }
     }
 
     #[test]
