@@ -14,6 +14,7 @@ use std::str::FromStr;
 
 // Hidden cells and cells with another style split regular shaping runs.
 // Treat them as spaces in both the regular-face run and its cache key.
+#[inline]
 fn regular_char(cell: &Cell) -> char {
     if cell.attrs.intersects(CellAttrs::BOLD | CellAttrs::ITALIC | CellAttrs::HIDDEN | CellAttrs::SIZED_TEXT) {
         ' '
@@ -46,6 +47,15 @@ fn regular_char(cell: &Cell) -> char {
 const STYLE_MASK: u32 = 3 << 21;
 
 fn cell_key(cell: &Cell, styled: bool) -> u32 {
+    // Continuations produce no glyph. Wide CJK scalars always produce the
+    // same fallback slot, with the actual character read by the painter.
+    // UTF-8 E3..ED spans U+3000..U+D7FF for a single three-byte scalar.
+    if cell.width == 0 { return 0; }
+    if cell.width == 2 && matches!(cell.grapheme.as_bytes(), [0xe3..=0xed, _, _])
+        && !cell.attrs.intersects(CellAttrs::BOLD | CellAttrs::ITALIC | CellAttrs::HIDDEN | CellAttrs::SIZED_TEXT)
+    {
+        return (2 << 24) | '界' as u32;
+    }
     let ch = if !cell.attrs.intersects(CellAttrs::BOLD | CellAttrs::ITALIC) {
         regular_char(cell) as u32
     } else if styled && cell.width == 1 && cell.grapheme.len() == 1
@@ -271,14 +281,14 @@ impl<'a> TextShaper<'a> {
         let cols = source.len();
         self.result_buf.clear();
         self.result_buf.resize(cols, None);
-        if let Some(ascii) = source.ascii() {
-            for (col, &byte) in ascii.iter().enumerate() {
-                self.push_cell(col, char::from(byte), 1);
-            }
-        } else {
-            for (col, cell) in source.cells().iter().enumerate() {
-                self.push_cell(col, regular_char(cell), cell.width);
-            }
+        // The cache key already holds the regular-face scalar and width.
+        // Styled operators are shaped separately after the regular pass.
+        for col in 0..cols {
+            let key = self.row_key[col];
+            let ch = if key & STYLE_MASK == 0 {
+                char::from_u32(key & 0x1f_ffff).unwrap()
+            } else { ' ' };
+            self.push_cell(col, ch, (key >> 24) as u8);
         }
         self.flush_segment(cols);
         if let Some(atlas) = atlas {
@@ -762,4 +772,17 @@ fn operator_keys_separate_styles_and_exclude_special_cells() {
         cell.grapheme = s.into();
         excluded(&cell);
     }
+}
+
+#[test]
+fn wide_fallback_slots_share_keys_but_exclude_hidden_and_combining_cells() {
+    let mut cell = Cell { grapheme: "日".into(), width: 2, ..Cell::empty() };
+    let fallback = cell_key(&cell, true);
+    cell.grapheme = "語".into();
+    assert_eq!(cell_key(&cell, true), fallback);
+    cell.attrs = CellAttrs::HIDDEN;
+    assert_ne!(cell_key(&cell, true), fallback);
+    cell.attrs = CellAttrs::empty();
+    cell.grapheme = "か\u{3099}".into();
+    assert_ne!(cell_key(&cell, true), fallback);
 }
