@@ -354,14 +354,17 @@ const CELL_MASK: f32 = 3.0;
 /// `x.round()` for a position on the screen. Plain x86-64 has no such
 /// instruction and would call libm twice for every glyph.
 #[inline(always)]
-fn round_px(x: f32) -> f32 {
+pub(crate) fn round_px(x: f32) -> f32 {
     #[cfg(target_arch = "x86_64")]
     {
         use std::arch::x86_64::{_mm_cvttss_si32, _mm_set_ss};
-        // SAFETY: SSE2 is part of x86-64. Values out of range do not trap.
-        let whole = unsafe { _mm_cvttss_si32(_mm_set_ss(x)) } as f32;
-        let rest = x - whole;
-        whole + (rest >= 0.5) as i32 as f32 - (rest <= -0.5) as i32 as f32
+        // The float immediately below 0.5 keeps the last value below a
+        // tie from rounding up during addition. At the tie itself the sum
+        // rounds to the next integer. Apply the same bias to the magnitude
+        // of negative positions, then truncate toward zero.
+        let biased = x + 0.5f32.next_down().copysign(x);
+        // SAFETY: SSE2 is part of x86-64. Screen coordinates fit in i32.
+        unsafe { _mm_cvttss_si32(_mm_set_ss(biased)) as f32 }
     }
     #[cfg(not(target_arch = "x86_64"))]
     x.round()
@@ -1185,6 +1188,13 @@ mod tests {
         for bits in (0..8192f32.to_bits()).step_by(97) {
             let x = f32::from_bits(bits);
             for x in [x, -x] { assert_eq!(super::round_px(x), x.round(), "{x}"); }
+        }
+        for power in 0..31 {
+            let x = (1u32 << power) as f32;
+            for x in [x.next_down(), x, x.next_up()] {
+                assert_eq!(super::round_px(x), x.round());
+                assert_eq!(super::round_px(-x), (-x).round());
+            }
         }
         for half in -20000..20000 {
             let x = half as f32 / 2.;

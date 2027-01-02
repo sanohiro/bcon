@@ -1,5 +1,6 @@
 //! Draws the contents of a pane: backgrounds, text, lines and images.
 
+use crate::gpu::lcd_renderer_instanced::round_px;
 use crate::cell_ink::*;
 use crate::constants;
 use crate::drm::{atomic::{Layout, Region}, video};
@@ -578,7 +579,7 @@ impl PanePainter<'_, '_> {
         // shaped glyphs directly until a font fallback is required.
         let mut first = 0;
         if let (true, Some(bytes), Some(glyphs)) = (highlights.is_empty(), plain, shaped) {
-            let baseline = (y + ink.glyphs.ascent).round();
+            let baseline = round_px(y + ink.glyphs.ascent);
             while first < cols {
                 if bytes[first] == b' ' {
                     first += 1;
@@ -867,7 +868,7 @@ impl Ink<'_> {
             self.text.push_cell_mask(shape, rect, fg, bg, self.glyphs);
         } else {
             self.glyphs.ensure_glyph(ch);
-            let baseline = (y + self.glyphs.ascent).round();
+            let baseline = round_px(y + self.glyphs.ascent);
             self.text.push_text_with_bg_lcd(&paint.cell.grapheme, x, baseline, fg, bg, lcd_mix, self.glyphs);
         }
         true
@@ -900,7 +901,7 @@ impl Ink<'_> {
         let first = &cells[col];
         let style = cell_font_style(first.attrs);
         let by_char = style == FontStyle::Regular && !self.glyphs.is_subpixel_positioning_enabled();
-        let baseline = (y + self.glyphs.ascent).round();
+        let baseline = round_px(y + self.glyphs.ascent);
         for (col, cell) in cells.iter().enumerate().skip(col) {
             if cell.attrs != first.attrs || cell.fg != first.fg || cell.bg != first.bg { return col; }
             if cell.width == 0 || cell.is_space() || col < *ligature_end { continue; }
@@ -933,7 +934,7 @@ impl Ink<'_> {
     fn letter(&mut self, scene: &Scene, highlights: &Highlights, paint: &CellPaint, shaped: Option<ShapedGlyph>,
               ligature_end: &mut usize, prepared: &mut Prepared) -> bool {
         let &CellPaint { cell, ch, row, col, x, fg, bg, lcd_mix, letter, .. } = paint;
-        let baseline = (paint.y + self.glyphs.ascent).round();
+        let baseline = round_px(paint.y + self.glyphs.ascent);
         if !letter {
             if let Some(bar) = progress_bar(cell, self.glyphs) {
                 self.text.push_glyph_with_info(&bar, x, baseline, fg, bg, lcd_mix);
