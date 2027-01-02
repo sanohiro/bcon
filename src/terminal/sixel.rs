@@ -183,6 +183,68 @@ fn paint_columns(band: &mut [u16], width: usize, at: usize, columns: &[u8; 8], c
     bits.iter().fold(0, |all, bits| all | bits) as u8
 }
 
+/// Paint complete groups of 16 literal columns, leaving commands and
+/// partial groups to the portable decoder.
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+unsafe fn paint_wide(band: &mut [u16], width: usize, at: usize, bytes: &[u8], color: u16) -> (usize, usize, u8) {
+    use std::arch::x86_64::*;
+    let mut len = 0;
+    let mut last = 0;
+    let mut union = _mm_setzero_si128();
+    let ink = _mm256_set1_epi16(color as i16);
+    for chunk in bytes.chunks_exact(16) {
+        // SAFETY: the chunk contains exactly 16 bytes.
+        let chars = unsafe { _mm_loadu_si128(chunk.as_ptr().cast()) };
+        let bits = _mm_sub_epi8(chars, _mm_set1_epi8(63));
+        // Shift 0..63 to the lowest 64 signed bytes for a single comparison.
+        let signed = _mm_xor_si128(bits, _mm_set1_epi8(i8::MIN));
+        if _mm_movemask_epi8(_mm_cmpgt_epi8(signed, _mm_set1_epi8(-65))) != 0 { break; }
+        let nonempty = !_mm_movemask_epi8(_mm_cmpeq_epi8(bits, _mm_setzero_si128())) as u16;
+        if nonempty != 0 {
+            union = _mm_or_si128(union, bits);
+            last = at + len + 16 - nonempty.leading_zeros() as usize;
+            let patterns = _mm256_cvtepu8_epi16(bits);
+            for bit in 0..6 {
+                let pixels = band[bit * width + at + len..].first_chunk_mut::<16>().unwrap();
+                let mask = _mm256_set1_epi16(1 << bit);
+                let keep = _mm256_cmpeq_epi16(_mm256_and_si256(patterns, mask), _mm256_setzero_si256());
+                // SAFETY: each row slice contains 16 writable u16 pixels.
+                unsafe {
+                    let ptr = pixels.as_mut_ptr().cast();
+                    let old = _mm256_loadu_si256(ptr);
+                    _mm256_storeu_si256(ptr, _mm256_blendv_epi8(ink, old, keep));
+                }
+            }
+        }
+        len += 16;
+    }
+    let mut lanes = [0u8; 16];
+    // SAFETY: lanes holds the entire vector.
+    unsafe { _mm_storeu_si128(lanes.as_mut_ptr().cast(), union); }
+    (len, last, lanes.into_iter().fold(0, |a, b| a | b))
+}
+
+/// Expand eight 16-bit indices at a time into packed RGBA pixels.
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+unsafe fn expand_palette(data: &mut Vec<[u8; 4]>, indices: &[u16], palette: &[[u8; 4]]) {
+    use std::arch::x86_64::*;
+    let limit = _mm256_set1_epi32(palette.len() as i32);
+    let mut groups = indices.chunks_exact(8);
+    for group in &mut groups {
+        // SAFETY: each group contains exactly 16 bytes.
+        let idx = _mm256_cvtepu16_epi32(unsafe { _mm_loadu_si128(group.as_ptr().cast()) });
+        assert_eq!(_mm256_movemask_epi8(_mm256_cmpgt_epi32(limit, idx)), -1);
+        // SAFETY: all eight zero-extended indices are in bounds. Each
+        // element occupies four bytes and gather permits unaligned reads.
+        let pixels = unsafe { _mm256_i32gather_epi32::<4>(palette.as_ptr().cast(), idx) };
+        // SAFETY: both representations occupy 32 bytes and accept every bit pattern.
+        data.extend_from_slice(&unsafe { std::mem::transmute::<__m256i, [[u8; 4]; 8]>(pixels) });
+    }
+    data.extend(groups.remainder().iter().map(|&idx| palette[idx as usize]));
+}
+
 fn decimal(text: &str) -> u32 {
     text.bytes().fold(0u32, |n, b| n.saturating_mul(10).saturating_add((b - b'0') as u32))
 }
@@ -258,10 +320,18 @@ impl SixelDecoder {
         match bytes[0] {
             b'?'..=b'~' => self.push_literals(bytes),
             command @ (b'#' | b'!') => {
-                let digits = bytes[1..].iter().take(5).take_while(|b| b.is_ascii_digit()).count();
-                let Some(&next) = bytes.get(digits + 1) else { return 0 };
-                if !(1..=4).contains(&digits) { return 0; }
-                let number = bytes[1..=digits].iter().fold(0, |n, b| n * 10 + u32::from(b - b'0'));
+                // Parse the short parameter once. Leave split and long
+                // commands to the streaming state machine.
+                let mut number = 0;
+                let mut digits = 0;
+                let next = loop {
+                    let Some(&b) = bytes.get(digits + 1) else { return 0 };
+                    if !b.is_ascii_digit() { break b; }
+                    if digits == 4 { return 0; }
+                    number = number * 10 + u32::from(b - b'0');
+                    digits += 1;
+                };
+                if digits == 0 { return 0; }
                 match next {
                     b'?'..=b'~' if command == b'!' => {
                         self.draw_sixel(next - b'?', number.max(1));
@@ -286,6 +356,11 @@ impl SixelDecoder {
         if !self.started || self.rle_count.is_some() || y + 6 > self.height || self.x >= self.width {
             return 0;
         }
+        // A single column between commands needs no eight-column read and rewrite.
+        if bytes.get(1).is_some_and(|b| !matches!(*b, b'?'..=b'~')) {
+            self.draw_sixel(bytes[0] - b'?', 1);
+            return 1;
+        }
         let w = self.width as usize;
         let color = self.current_color;
         let start = self.x as usize;
@@ -298,6 +373,7 @@ impl SixelDecoder {
             let low = word & (ONES * 0x7f);
             let other = (word | (low + ONES) | !(low + ONES * 0x41)) & (ONES * 0x80);
             let count = other.trailing_zeros() as usize / 8;
+            if count == 0 { break; }
             let bits = paint_columns(band, w, start + len, columns, count, color);
             if bits != 0 {
                 mask |= bits;
@@ -305,6 +381,16 @@ impl SixelDecoder {
             }
             len += count;
             if count != 8 { break; }
+            // Input length includes later commands. Wait for two complete
+            // groups so short color runs never pay the AVX2 call overhead.
+            #[cfg(target_arch = "x86_64")]
+            if len == 16 && bytes.len() >= 64 && std::is_x86_feature_detected!("avx2") {
+                // SAFETY: AVX2 was detected at runtime.
+                let (n, end, wide) = unsafe { paint_wide(band, w, start + len, &bytes[len..], color) };
+                len += n;
+                last = last.max(end);
+                mask |= wide;
+            }
         }
         // Fewer than eight columns before the edge or the end of the input.
         for &byte in &bytes[len..] {
@@ -680,12 +766,20 @@ impl SixelDecoder {
         // The transparent entry at HOLE lets us expand a row directly into packed RGBA pixels.
         let rgba = |idx: u16| self.palette[idx as usize];
         let mut data = Vec::with_capacity(rgba_size / 4);
+        let expand = |data: &mut Vec<[u8; 4]>, indices: &[u16]| {
+            #[cfg(target_arch = "x86_64")]
+            if indices.len() >= 128 && std::is_x86_feature_detected!("avx2") {
+                // SAFETY: AVX2 was detected above.
+                return unsafe { expand_palette(data, indices, &self.palette) };
+            }
+            data.extend(indices.iter().map(|&idx| rgba(idx)));
+        };
         for row in 0..src_h {
             let start = (row * self.width) as usize;
             let line_start = data.len();
             let indices = &self.pixels[start..start + src_w as usize];
             if pix_h == 1 {
-                data.extend(indices.iter().map(|&idx| rgba(idx)));
+                expand(&mut data, indices);
             } else {
                 for &idx in indices {
                     let pixel = rgba(idx);
@@ -836,6 +930,37 @@ mod tests {
         assert_eq!(img.data, [
             255, 0, 0, 255, 0, 0, 0, 0, 0, 255, 0, 255, 255, 0, 0, 255,
         ]);
+    }
+
+    #[cfg(target_arch = "x86_64")]
+    #[test]
+    fn wide_palette_matches_scalar_including_holes_and_redefined_colors() {
+        if !std::is_x86_feature_detected!("avx2") { return; }
+        let palette: Vec<_> = (0..=u16::MAX).map(|i| (u32::from(i) * 65537).to_ne_bytes()).collect();
+        let indices: Vec<_> = (0..=u16::MAX).rev().collect();
+        for tail in 0..8 {
+            let mut data = vec![[0; 4]];
+            // SAFETY: AVX2 was detected above.
+            unsafe { super::expand_palette(&mut data, &indices[tail..], &palette); }
+            assert_eq!(data[0], [0; 4]);
+            assert!(data[1..].iter().eq(palette.iter().rev().skip(tail)));
+        }
+    }
+
+    #[test]
+    fn long_literals_preserve_prior_ink_and_stop_at_each_command_lane() {
+        for lane in 0..16 {
+            let mut bytes = b"\"1;1;257;12#1!257~$#2".to_vec();
+            bytes.extend((0..128 + lane).map(|i| b'?' + (i % 64) as u8));
+            bytes.extend_from_slice(b"#3!2~-#4");
+            bytes.extend([b'?'; 80]);
+            bytes.extend(b'?'..=b'~');
+            bytes.extend([b'?'; 47]);
+            let expected = decode(&[0, 1], &bytes);
+            for chunk in [63, 64, 65, 97, 4096] {
+                assert_eq!(decode_runs(&[0, 1], &bytes, chunk).data, expected.data);
+            }
+        }
     }
 
     #[test]
