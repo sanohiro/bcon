@@ -4935,6 +4935,7 @@ impl Grid {
         // Fill right end with spaces (using current background)
         let end = self.cols;
         erase_cells(&mut self.cells[row][end - n..end], self.pen.bg);
+        self.wrapped_lines[row] = false;
 
         self.mark_edited(row);
     }
@@ -4977,6 +4978,8 @@ impl Grid {
 
         // Fill insertion position with spaces (using current background)
         erase_cells(&mut self.cells[row][col..col + n], self.pen.bg);
+        // Text pushed against the edge can still run on into the next line.
+        if self.cell(row, self.cols - 1).is_blank(self.pen.bg) { self.wrapped_lines[row] = false; }
 
         self.mark_edited(row);
     }
@@ -5008,6 +5011,7 @@ impl Grid {
         }
 
         erase_cells(&mut self.cells[row][col..end_col], self.pen.bg);
+        if end_col == self.cols { self.wrapped_lines[row] = false; }
 
         self.mark_edited(row);
     }

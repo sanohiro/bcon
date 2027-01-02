@@ -20,7 +20,8 @@ pub struct ResumeDetector {
     offset: Option<u64>,
     next_check: u64,
     counters: Option<[u64; 2]>,
-    uncounted: bool,
+    /// When the clocks last showed a suspend that the kernel had not counted.
+    uncounted: Option<u64>,
 }
 
 // Some virtual clocks advance through s2idle. Also check the kernel's
@@ -55,14 +56,15 @@ impl ResumeDetector {
             return false;
         }
         self.next_check = after + 500_000;
-        self.report(elapsed, suspend_counts())
+        self.report(after, elapsed, suspend_counts())
     }
 
-    fn report(&mut self, elapsed: bool, counts: Option<[u64; 2]>) -> bool {
+    fn report(&mut self, now: u64, elapsed: bool, counts: Option<[u64; 2]>) -> bool {
         let changed = self.update_counts(counts);
-        // The kernel counts a suspend only after it has thawed programs.
-        let counted = changed && std::mem::take(&mut self.uncounted);
-        self.uncounted |= elapsed && !changed;
+        // The kernel counts a suspend only after it has thawed programs, and
+        // may not count hibernation at all.
+        let counted = changed && self.uncounted.take().is_some_and(|at| now - at < 5_000_000);
+        if elapsed && !changed { self.uncounted = Some(now); }
         elapsed || changed && !counted
     }
 
@@ -107,9 +109,12 @@ fn detects_s2idle_without_a_clock_gap() {
 #[test]
 fn one_suspend_is_reported_once() {
     let mut detector = ResumeDetector::default();
-    assert!(!detector.report(false, Some([4, 0])));
+    assert!(!detector.report(0, false, Some([4, 0])));
     // Programs run again before the kernel counts the suspend.
-    assert!(detector.report(true, Some([4, 0])));
-    assert!(!detector.report(false, Some([5, 0])));
-    assert!(detector.report(false, Some([6, 0])));
+    assert!(detector.report(1_000_000, true, Some([4, 0])));
+    assert!(!detector.report(1_500_000, false, Some([5, 0])));
+    assert!(detector.report(2_000_000, false, Some([6, 0])));
+    // A suspend that is never counted must not hide a later one.
+    assert!(detector.report(3_000_000, true, Some([6, 0])));
+    assert!(detector.report(9_000_000, false, Some([6, 1])));
 }

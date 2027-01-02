@@ -8062,6 +8062,22 @@ mod review_regression_tests {
     }
 
     #[test]
+    fn shortened_lines_do_not_run_on_into_the_next() {
+        for (data, text) in [
+            ("foobarbazqux\x1b[Hfoo\x1b[7X\r\n\x1b[Knext", "foo\nnext"),
+            ("foobarbazqux\x1b[Hfoo\x1b[7P\r\n\x1b[Knext", "foo\nnext"),
+            ("foobarbazqux\x1b[H\x1b[10@foo\r\n\x1b[Knext", "foo\nnext"),
+            // Changes that leave text at the edge keep the line together.
+            ("foobarbazqux\x1b[1;4H\x1b[2X", "foo  rbazqux"),
+            ("foobarbazqux\x1b[1;4H\x1b[@_", "foo_barbazux"),
+        ] {
+            let mut term = Terminal::test_with_scrollback(10, 5, 100);
+            term.process_output(data.as_bytes());
+            assert_eq!(term.history_text().trim_end(), text, "{data:?}");
+        }
+    }
+
+    #[test]
     fn history_text_has_every_line_without_soft_wraps() {
         let mut t = term(6, 3, b"");
         feed(&mut t, "一行目\r\n\r\nabcdefghij\r\n  x\r\n$ \r\n".as_bytes());

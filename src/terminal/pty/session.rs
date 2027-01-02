@@ -153,6 +153,7 @@ impl Pty {
         }
         let pane = session.spawn(size)?;
         self.listener = None;
+        self.exit_grace = LOGIN_GRACE;
         Ok(Some(std::mem::replace(self, pane)))
     }
 }
@@ -305,6 +306,9 @@ pub fn run() -> Result<()> {
     // Ensure we have waitable children even if the launcher ignored SIGCHLD.
     unsafe {
         nix::sys::signal::signal(Signal::SIGCHLD, nix::sys::signal::SigHandler::SigDfl)?;
+        // The login PTY hangs up at logout. Stay to end the remaining shells,
+        // the closed control socket ends this process.
+        nix::sys::signal::signal(Signal::SIGHUP, nix::sys::signal::SigHandler::SigIgn)?;
     }
     let mut signals = SignalFd::with_flags(&mask, SfdFlags::SFD_CLOEXEC | SfdFlags::SFD_NONBLOCK)?;
     let mut children: Vec<Shell> = Vec::new();
@@ -378,6 +382,72 @@ mod tests {
         ] {
             assert!(!eligible(user, shell.as_ref()));
         }
+    }
+
+    /// The supervisor of the next test, started from a copy of this program.
+    #[test]
+    #[ignore]
+    fn supervisor_process() {
+        if std::env::var_os(ENDPOINT).is_some() { let _ = run(); }
+    }
+
+    /// A closed pane has 30 seconds to end, but not beyond the logout, and
+    /// login must live long enough to close the PAM session.
+    #[test]
+    fn requires_pty_closed_shell_ends_with_the_login() -> Result<()> {
+        use std::{os::unix::fs::PermissionsExt, time::{Duration, Instant}};
+        if !Uid::effective().is_root() { return Ok(()); }
+        let Some(user) = (1000..1010).find_map(|uid| User::from_uid(Uid::from_raw(uid)).ok().flatten()
+            .filter(|user| eligible(user.uid, &user.shell))) else { return Ok(()) };
+        let dir = tempfile::tempdir()?;
+        std::fs::set_permissions(dir.path(), PermissionsExt::from_mode(0o777))?;
+        let (exe, pid_file, closed) = (dir.path().join("supervisor"), dir.path().join("pid"), dir.path().join("closed"));
+        std::fs::copy(std::env::current_exe()?, &exe)?;
+        // Like login: pass the hangup on, wait for the session, then clean up.
+        let mut cmd = Command::new("perl");
+        cmd.env("EXE", &exe).env("ID", user.uid.to_string()).env("CLOSED", &closed).args(["-e", r#"use POSIX;
+            chown $ENV{ID}, -1, POSIX::ttyname(0);
+            my $pid; $SIG{HUP} = sub { kill 'HUP', -$pid if $pid }; ioctl(STDIN, 0x5422, 0);
+            if (!($pid = fork())) {
+                $SIG{HUP} = 'DEFAULT'; POSIX::setsid(); ioctl(STDIN, 0x540E, 1); POSIX::setuid($ENV{ID});
+                exec $ENV{EXE}, '--exact', 'terminal::pty::session::tests::supervisor_process', '--ignored', '--nocapture';
+            }
+            1 while waitpid($pid, 0) == -1 && $!{EINTR};
+            open(F, '>', $ENV{CLOSED});"#]);
+        unsafe { cmd.pre_exec(prepare_child_tty) };
+        let listener = listen(&mut cmd)?;
+        let size = Winsize { ws_row: 24, ws_col: 80, ws_xpixel: 0, ws_ypixel: 0 };
+        let mut first = Pty::spawn_command(cmd, open_pty(&size)?, "xterm", &[])?;
+        first.listener = Some(listener);
+        let end = Instant::now() + Duration::from_secs(10);
+        let mut shown = Vec::new();
+        let anchor = loop {
+            let mut buf = [0; 4096];
+            if let Ok(n) = first.read(&mut buf) { shown.extend_from_slice(&buf[..n]); }
+            if let Some(anchor) = first.start_session()? { break anchor; }
+            assert!(Instant::now() < end, "no session: {}", String::from_utf8_lossy(&shown));
+            std::thread::sleep(Duration::from_millis(5));
+        };
+        let second = first.session().unwrap().clone().spawn(size)?;
+        second.write_all(format!("trap '' HUP; echo $$ > {}; while :; do sleep 0.2; done\n", pid_file.display()).as_bytes())?;
+        let pid = loop {
+            if let Some(pid) = std::fs::read_to_string(&pid_file).ok().and_then(|s| s.trim().parse().ok()) { break Pid::from_raw(pid); }
+            assert!(Instant::now() < end, "no shell");
+            std::thread::sleep(Duration::from_millis(5));
+        };
+        let alive = || std::fs::read_to_string(format!("/proc/{pid}/stat"))
+            .is_ok_and(|stat| !stat.rsplit(") ").next().unwrap().starts_with('Z'));
+        drop(second);
+        std::thread::sleep(Duration::from_millis(700));
+        assert!(alive(), "the closed pane had no time to end");
+        drop(first);
+        drop(anchor);
+        finish_reaping();
+        let left = alive();
+        if left { let _ = nix::sys::signal::kill(pid, nix::sys::signal::Signal::SIGKILL); }
+        assert!(!left, "the shell outlived the login");
+        assert!(closed.exists(), "login was killed before its cleanup");
+        Ok(())
     }
 
     /// login prints the last login and the message of the day right before

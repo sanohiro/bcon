@@ -312,6 +312,7 @@ pub struct Pty {
     /// The direct child or the authenticated supervisor. Only direct
     /// children are signalled and waited for by the renderer.
     child_pid: Pid,
+    exit_grace: std::time::Duration,
     state: std::cell::Cell<ChildState>,
     hung_up: std::cell::Cell<bool>,
     /// Process and UID the login user was last found in. While that process
@@ -496,6 +497,7 @@ impl Pty {
             bulk: 0,
             reader: None,
             child_pid,
+            exit_grace: EXIT_GRACE,
             state: std::cell::Cell::new(ChildState::Running),
             hung_up: std::cell::Cell::new(false),
             login_uid: std::cell::Cell::new(None),
@@ -986,14 +988,15 @@ impl ForegroundJob {
 
 enum Reap {
     Foreground(ForegroundJob),
-    Child(Pid),
+    /// A process and how long it may take once bcon or the login ends
+    Child(Pid, std::time::Duration),
     Finish(std::sync::mpsc::Sender<()>),
 }
 
 /// Collect a child in the background and end its process group if it stays.
 fn reap(child: &mut std::process::Child) -> std::io::Result<()> {
     let pid = Pid::from_raw(child.id() as i32);
-    if reaper().as_ref().is_none_or(|tx| tx.send(Reap::Child(pid)).is_err()) {
+    if reaper().as_ref().is_none_or(|tx| tx.send(Reap::Child(pid, EXIT_GRACE)).is_err()) {
         let _ = child.kill();
         child.wait()?;
     }
@@ -1010,6 +1013,8 @@ pub(super) fn end_helper(child: &mut std::process::Child) {
 /// waits 30 seconds. At exit or logout the user waits, so end them sooner.
 const CLOSE_GRACE: std::time::Duration = std::time::Duration::from_secs(30);
 const EXIT_GRACE: std::time::Duration = std::time::Duration::from_millis(500);
+/// A shared login closes its PAM session after its supervisor used `EXIT_GRACE`.
+const LOGIN_GRACE: std::time::Duration = std::time::Duration::from_millis(1500);
 
 fn reaper() -> &'static Option<std::sync::mpsc::Sender<Reap>> {
     static REAPER: std::sync::OnceLock<Option<std::sync::mpsc::Sender<Reap>>> =
@@ -1021,7 +1026,7 @@ fn reaper() -> &'static Option<std::sync::mpsc::Sender<Reap>> {
         std::thread::Builder::new()
             .name("bcon-reap".into())
             .spawn(move || {
-                let mut children: Vec<(Pid, Option<Instant>)> = Vec::new();
+                let mut children: Vec<(Pid, Duration, Option<Instant>)> = Vec::new();
                 let mut jobs: Vec<(ForegroundJob, Instant)> = Vec::new();
                 let mut finishing = Vec::new();
                 loop {
@@ -1037,22 +1042,26 @@ fn reaper() -> &'static Option<std::sync::mpsc::Sender<Reap>> {
                     };
                     let grace = if finishing.is_empty() { CLOSE_GRACE } else { EXIT_GRACE };
                     match msg {
-                        Some(Reap::Child(pid)) => {
-                            children.push((pid, Some(Instant::now() + grace)))
+                        Some(Reap::Child(pid, exit_grace)) => {
+                            let grace = if finishing.is_empty() { CLOSE_GRACE } else { exit_grace };
+                            children.push((pid, exit_grace, Some(Instant::now() + grace)))
                         }
                         Some(Reap::Foreground(job)) => {
                             jobs.push((job, Instant::now() + grace));
                         }
                         Some(Reap::Finish(done)) => {
                             finishing.push(done);
-                            let end = Instant::now() + EXIT_GRACE;
-                            for (_, deadline) in &mut children { *deadline = deadline.map(|at| at.min(end)); }
+                            let now = Instant::now();
+                            let end = now + EXIT_GRACE;
+                            for (_, exit_grace, deadline) in &mut children {
+                                *deadline = deadline.map(|at| at.min(now + *exit_grace));
+                            }
                             for (_, deadline) in &mut jobs { *deadline = (*deadline).min(end); }
                         }
                         None if idle => break,
                         None => {}
                     }
-                    children.retain_mut(|(pid, deadline)| {
+                    children.retain_mut(|(pid, _, deadline)| {
                         if child_state(*pid) != ChildState::Running {
                             return false;
                         }
@@ -1122,7 +1131,7 @@ impl Drop for Pty {
         }
         if !reaper()
             .as_ref()
-            .is_some_and(|tx| tx.send(Reap::Child(self.child_pid)).is_ok())
+            .is_some_and(|tx| tx.send(Reap::Child(self.child_pid, self.exit_grace)).is_ok())
         {
             let _ = nix::sys::signal::kill(self.child_pid, nix::sys::signal::Signal::SIGKILL);
             while waitpid(self.child_pid, None) == Err(nix::errno::Errno::EINTR) {}
