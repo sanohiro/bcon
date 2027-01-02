@@ -70,7 +70,7 @@ impl TabBar {
         let visible = ((span / (min_width + 1.)) as usize).clamp(1, count);
         // Even the shortest natural label has "1:" and four padding cells.
         // If those cannot fit, hidden titles cannot affect any visible slot.
-        let overflow = ((6. * cell).min(200.) + 1.) * count as f32 > span;
+        let overflow = (6. * cell + 1.) * count as f32 > span;
         let (first, shown) = if overflow {
             // Keep neighboring tabs under the pointer until focus crosses an edge.
             let earliest = (tabs.active_tab + 1).saturating_sub(visible);
@@ -104,7 +104,7 @@ impl TabBar {
             let label = if title.is_empty() { format!("{n}:Tab {n}") } else { format!("{n}:{title}") };
             let cols = label.width();
             let start = x;
-            let end = x + ((cols + 4) as f32 * cell).min(200.);
+            let end = x + ((cols + 4) as f32 * cell).min((20. * cell).max(200.));
             x = end + 1.;
             (label, first + i == tabs.active_tab, start, end)
         }).collect();

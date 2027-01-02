@@ -97,6 +97,9 @@ Files from 1.x keep working. See [Upgrading from 1.x](docs/configuration.md#upgr
 - The login screen shows `\a` (addresses of the network interfaces) and colors such as `\e{red}` from `/etc/issue`, as on openSUSE Tumbleweed.
 - Waking from sleep sets up the display only once.
 - A final release replaces an installed prerelease `.deb`.
+- With two or more tabs, typing, a blinking cursor and scrolling output no longer copy or redraw the whole screen.
+- Text over the terminal fits at large font sizes: confirmations and key hints in notifications, the progress bar, the notification panel, and letters such as `g` and `y` in tab names. Tab names may take 20 columns.
+- The cursor no longer shows on top of the key list and notifications, and the candidate window hides with the text being converted while you look at the history.
 
 ## [1.12.1] - 2026-12-30
 

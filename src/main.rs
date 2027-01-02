@@ -4002,6 +4002,8 @@ Install seatd/logind or run as root (or set BCON_BACKEND=vt when root). Error: {
         // Use the same post-modeset bounds for overlay drawing and input.
         let tab_bar_y = screen_h as f32 - (cell_h + 6.0);
         let content_bottom = if tab_bar_visible { tab_bar_y.max(0.0) } else { screen_h as f32 };
+        // The footer needs 22 columns.
+        let panel_w = (screen_w as f32 * 0.25).clamp(250.0, 450.0).max(24.0 * cell_w + 16.0).min(screen_w as f32);
         let panel_header = cell_h + 16.0;
         let panel_footer = cell_h + 8.0;
         let panel_item = cell_h * 2.0 + 4.0;
@@ -5404,7 +5406,6 @@ Install seatd/logind or run as root (or set BCON_BACKEND=vt when root). Error: {
                 }
                 // Notification panel mouse handling (modal)
                 if notification_panel_open {
-                    let panel_w = (screen_w as f32 * 0.25).max(250.0).min(450.0);
                     let panel_x = screen_w as f32 - panel_w;
                     match mouse {
                         input::MouseEvent::ButtonPress { button, x, y, .. } => {
@@ -6579,7 +6580,7 @@ Install seatd/logind or run as root (or set BCON_BACKEND=vt when root). Error: {
         // Both frames must qualify. A declined copy retains full damage.
         let term = tab_mgr.active_terminal_mut();
         let track_scroll = reuse_scroll && !multi_pane && display_config.rotation == 0
-            && tab_bar_info.is_empty() && cell_h.fract() == 0.0
+            && cell_h.fract() == 0.0
             && margin_y + cell_h * term.grid.rows() as f32 <= screen_h as f32
             && term.scroll_offset == 0 && !term.is_synchronized_update()
             && term.selection.is_none() && term.search.is_none() && term.copy_mode.is_none()
@@ -6657,7 +6658,7 @@ Install seatd/logind or run as root (or set BCON_BACKEND=vt when root). Error: {
             && !term.grid.is_all_dirty() && term.grid.image_placements.is_empty()
             && !term.is_synchronized_update() && term.scroll_offset == 0
             && term.selection.is_none() && term.copy_mode.is_none() && term.search.is_none()
-            && tab_bar_info.is_empty() && url_menu.is_none() && key_mode.is_none() && !notification_panel_open
+            && url_menu.is_none() && key_mode.is_none() && !notification_panel_open
             && preedit.is_empty() && candidate_state.is_none() && toast_notifications.is_empty()
             && bell_flash_until.is_none() && term.progress.visible().is_none()
         {
@@ -8114,7 +8115,7 @@ Install seatd/logind or run as root (or set BCON_BACKEND=vt when root). Error: {
         }
 
         // === Candidate window rendering (3 passes: UI background -> candidate text) ===
-        if let Some(ref cands) = candidate_state {
+        if let Some(cands) = candidate_state.as_ref().filter(|_| search_column.is_some() || term.scroll_offset == 0) {
             if let Some(window) = cands.window(ime_top, cell_h, content_bottom) {
                 let padding = input::ime::CandidateState::PADDING;
                 let item_h = cell_h + input::ime::CandidateState::GAP;
@@ -8285,12 +8286,15 @@ Install seatd/logind or run as root (or set BCON_BACKEND=vt when root). Error: {
             (None, Some((index, _))) => help_lines(&key_tables[index].help, bar_cols, (content_bottom / cell_h / 2.0) as usize),
             (None, None) => Vec::new(),
         };
+        let status_h = match status.len() {
+            0 if term.search.is_none() => 0.0,
+            lines => lines.max(1) as f32 * cell_h + 8.0,
+        };
         if !status.is_empty() {
-            let bar_h = status.len() as f32 * cell_h + 8.0;
-            let bar_y = content_bottom - bar_h;
+            let bar_y = content_bottom - status_h;
 
             ui_renderer.begin();
-            ui_renderer.push_rounded_rect(0.0, bar_y, screen_w as f32, bar_h, 0.0, UI_COPY_MODE_BG);
+            ui_renderer.push_rounded_rect(0.0, bar_y, screen_w as f32, status_h, 0.0, UI_COPY_MODE_BG);
             ui_renderer.flush(gl, screen_w, screen_h);
 
             text_renderer.begin();
@@ -8311,7 +8315,6 @@ Install seatd/logind or run as root (or set BCON_BACKEND=vt when root). Error: {
 
         // === Notification panel (right side) ===
         if notification_panel_open {
-            let panel_w = (screen_w as f32 * 0.25).max(250.0).min(450.0);
             let panel_x = screen_w as f32 - panel_w;
             let panel_h = content_bottom;
             let padding = 8.0_f32;
@@ -8523,7 +8526,7 @@ Install seatd/logind or run as root (or set BCON_BACKEND=vt when root). Error: {
             use unicode_width::UnicodeWidthStr;
             emoji_renderer.begin();
             let ascent = glyph_atlas.ascent;
-            let text_baseline_y = tab_bar_y + (tab_bar_h + ascent) * 0.5;
+            let text_baseline_y = tab_bar_y + 3.0 + ascent;
             for (display_title, is_active, x_start, _) in tab_bar_info {
                 let fg = if *is_active {
                     [1.0, 1.0, 1.0, 1.0]
@@ -8554,150 +8557,6 @@ Install seatd/logind or run as root (or set BCON_BACKEND=vt when root). Error: {
             }
             glyph_atlas.upload_if_dirty(gl);
             text_renderer.flush(gl, &glyph_atlas, screen_w, screen_h);
-            emoji_atlas.upload_if_dirty(gl);
-            emoji_renderer.flush(gl, &emoji_atlas, screen_w, screen_h);
-        }
-
-        // === Toast notifications + progress bar (drawn outside FBO, on top of tab bar) ===
-        let active_uid = term.logged_in_uid();
-        let visible_toasts: Vec<&ToastEntry> = toast_notifications
-            .iter()
-            .rev()
-            .filter(|t| !is_root || t.owner.is_none() || t.owner == active_uid)
-            .take(3)
-            .collect();
-        if !notification_panel_open && (!visible_toasts.is_empty() || term.progress.visible().is_some()) {
-            let toast_w = (screen_w as f32 * 0.30).min(400.0);
-            let toast_h = cell_h * 2.0 + 12.0;
-            let progress_bar_h = 24.0_f32;
-            let toast_x = screen_w as f32 - toast_w - 12.0;
-            let status_h = match status.len() {
-                0 if term.search.is_none() => 0.0,
-                lines => lines.max(1) as f32 * cell_h + 8.0,
-            };
-            let toast_bottom = content_bottom - status_h - 12.0;
-            let mut toast_y = toast_bottom;
-
-            // Pass 1: Backgrounds
-            ui_renderer.begin();
-
-            if term.progress.visible().is_some() {
-                toast_y -= progress_bar_h + 6.0;
-                ui_renderer.push_shadow_rounded_rect(
-                    toast_x,
-                    toast_y,
-                    toast_w,
-                    progress_bar_h,
-                    UI_CORNER_RADIUS,
-                    UI_PROGRESS_BG,
-                    UI_SHADOW_OFFSET,
-                    UI_SHADOW_COLOR,
-                );
-            }
-
-            for toast in &visible_toasts {
-                toast_y -= toast_h + 6.0;
-                let bg = match toast.urgency {
-                    2 => UI_TOAST_ERROR_BG,
-                    _ => UI_TOAST_BG,
-                };
-                ui_renderer.push_shadow_rounded_rect(
-                    toast_x,
-                    toast_y,
-                    toast_w,
-                    toast_h,
-                    UI_CORNER_RADIUS,
-                    bg,
-                    UI_SHADOW_OFFSET,
-                    UI_SHADOW_COLOR,
-                );
-            }
-            ui_renderer.flush(gl, screen_w, screen_h);
-
-            // Pass 2: Text
-            text_renderer.begin();
-            emoji_renderer.begin();
-            let toast_bg = rgb(UI_TOAST_BG);
-
-            // Reset toast_y for text pass
-            toast_y = toast_bottom;
-
-            // Standalone progress bar rendering
-            if let Some((state, percent)) = term.progress.visible() {
-                toast_y -= progress_bar_h + 6.0;
-                let progress_bg = rgb(UI_PROGRESS_BG);
-                let bar_color = match state {
-                    1 => PROGRESS_SUCCESS,
-                    2 => PROGRESS_ERROR,
-                    3 => PROGRESS_DEFAULT,
-                    4 => PROGRESS_WARNING,
-                    _ => PROGRESS_DEFAULT,
-                };
-                let pct_text = if state == 3 { "...".to_owned() } else { format!("{percent}%") };
-                for ch in pct_text.chars() {
-                    glyph_atlas.ensure_glyph(ch);
-                }
-                let label_x = toast_x + 8.0;
-                let label_baseline = (toast_y + (progress_bar_h + ascent) / 2.0).round();
-                text_renderer.push_text_with_bg(
-                    &pct_text,
-                    label_x,
-                    label_baseline,
-                    [0.8, 0.8, 0.85, 1.0],
-                    progress_bg,
-                    &glyph_atlas,
-                );
-                let label_w = cell_w * 5.0;
-                let bar_x = toast_x + 8.0 + label_w;
-                let bar_w = toast_w - 16.0 - label_w;
-                let bar_y = toast_y + (progress_bar_h - 6.0) / 2.0;
-                text_renderer.push_rect(
-                    bar_x,
-                    bar_y,
-                    bar_w,
-                    6.0,
-                    [0.25, 0.25, 0.3, 0.6],
-                    &glyph_atlas,
-                );
-                if state == 3 {
-                    // Static segments indicate unknown progress without a frame timer.
-                    for i in 0..12 {
-                        let step = bar_w / 12.0;
-                        text_renderer.push_rect(bar_x + i as f32 * step, bar_y, step * 0.6, 6.0,
-                            bar_color, &glyph_atlas);
-                    }
-                } else {
-                    let fill_w = bar_w * (percent as f32 / 100.0);
-                    text_renderer.push_rect(bar_x, bar_y, fill_w, 6.0, bar_color, &glyph_atlas);
-                }
-            }
-
-            let toast_text_w = toast_w - 16.0;
-            let max_chars = (toast_text_w / cell_w).floor() as usize;
-
-            for toast in &visible_toasts {
-                toast_y -= toast_h + 6.0;
-                let item_bg = match toast.urgency {
-                    2 => rgb(UI_TOAST_ERROR_BG),
-                    _ => toast_bg,
-                };
-                let title_color = [1.0, 1.0, 1.0, 1.0];
-                let body_color = [0.7, 0.7, 0.75, 1.0];
-
-                let title_x = toast_x + 8.0;
-                let title = truncate_to_width(&toast.title, max_chars);
-                push_ui_text(&mut text_renderer, &mut glyph_atlas, &mut emoji_renderer, &mut emoji_atlas,
-                    &title, title_x, toast_y + 4.0, title_color, item_bg);
-
-                if !toast.body.is_empty() {
-                    let body = truncate_to_width(&toast.body, max_chars);
-                    push_ui_text(&mut text_renderer, &mut glyph_atlas, &mut emoji_renderer, &mut emoji_atlas,
-                        &body, title_x, toast_y + 4.0 + cell_h, body_color, item_bg);
-                }
-            }
-            glyph_atlas.upload_if_dirty(gl);
-            text_renderer.flush(gl, &glyph_atlas, screen_w, screen_h);
-
             emoji_atlas.upload_if_dirty(gl);
             emoji_renderer.flush(gl, &emoji_atlas, screen_w, screen_h);
         }
@@ -8751,9 +8610,8 @@ Install seatd/logind or run as root (or set BCON_BACKEND=vt when root). Error: {
                     &glyph_atlas,
                 );
             } else if term.scroll_offset == 0 && shown_visible
-                // The search bar has its own caret and covers the last row.
-                && (term.search.is_none() || margin_y + (shown_row + 1) as f32 * cell_h
-                    <= content_bottom - cell_h - 8.0)
+                // The search bar and the help of a key table cover the last rows.
+                && (status_h == 0.0 || margin_y + (shown_row + 1) as f32 * cell_h <= content_bottom - status_h)
             {
                 // Normal cursor (hidden during scrollback display)
                 // In blink mode, toggle visibility with cursor_blink_visible
@@ -8988,6 +8846,147 @@ Install seatd/logind or run as root (or set BCON_BACKEND=vt when root). Error: {
             }
 
             text_renderer.flush(gl, &glyph_atlas, screen_w, screen_h);
+        }
+
+        // === Toast notifications + progress bar (drawn outside FBO, on top of tab bar) ===
+        let active_uid = term.logged_in_uid();
+        let visible_toasts: Vec<&ToastEntry> = toast_notifications
+            .iter()
+            .rev()
+            .filter(|t| !is_root || t.owner.is_none() || t.owner == active_uid)
+            .take(3)
+            .collect();
+        if !notification_panel_open && (!visible_toasts.is_empty() || term.progress.visible().is_some()) {
+            // Prompts need 28 columns.
+            let toast_w = (screen_w as f32 * 0.30).min(400.0).max(28.0 * cell_w + 16.0).min(screen_w as f32 - 24.0);
+            let toast_h = cell_h * 2.0 + 12.0;
+            let progress_bar_h = cell_h.max(24.0);
+            let toast_x = screen_w as f32 - toast_w - 12.0;
+            let toast_bottom = content_bottom - status_h - 12.0;
+            let mut toast_y = toast_bottom;
+
+            // Pass 1: Backgrounds
+            ui_renderer.begin();
+
+            if term.progress.visible().is_some() {
+                toast_y -= progress_bar_h + 6.0;
+                ui_renderer.push_shadow_rounded_rect(
+                    toast_x,
+                    toast_y,
+                    toast_w,
+                    progress_bar_h,
+                    UI_CORNER_RADIUS,
+                    UI_PROGRESS_BG,
+                    UI_SHADOW_OFFSET,
+                    UI_SHADOW_COLOR,
+                );
+            }
+
+            for toast in &visible_toasts {
+                toast_y -= toast_h + 6.0;
+                let bg = match toast.urgency {
+                    2 => UI_TOAST_ERROR_BG,
+                    _ => UI_TOAST_BG,
+                };
+                ui_renderer.push_shadow_rounded_rect(
+                    toast_x,
+                    toast_y,
+                    toast_w,
+                    toast_h,
+                    UI_CORNER_RADIUS,
+                    bg,
+                    UI_SHADOW_OFFSET,
+                    UI_SHADOW_COLOR,
+                );
+            }
+            ui_renderer.flush(gl, screen_w, screen_h);
+
+            // Pass 2: Text
+            text_renderer.begin();
+            emoji_renderer.begin();
+            let toast_bg = rgb(UI_TOAST_BG);
+
+            // Reset toast_y for text pass
+            toast_y = toast_bottom;
+
+            // Standalone progress bar rendering
+            if let Some((state, percent)) = term.progress.visible() {
+                toast_y -= progress_bar_h + 6.0;
+                let progress_bg = rgb(UI_PROGRESS_BG);
+                let bar_color = match state {
+                    1 => PROGRESS_SUCCESS,
+                    2 => PROGRESS_ERROR,
+                    3 => PROGRESS_DEFAULT,
+                    4 => PROGRESS_WARNING,
+                    _ => PROGRESS_DEFAULT,
+                };
+                let pct_text = if state == 3 { "...".to_owned() } else { format!("{percent}%") };
+                for ch in pct_text.chars() {
+                    glyph_atlas.ensure_glyph(ch);
+                }
+                let label_x = toast_x + 8.0;
+                let label_baseline = (toast_y + (progress_bar_h - cell_h) / 2.0 + ascent).round();
+                text_renderer.push_text_with_bg(
+                    &pct_text,
+                    label_x,
+                    label_baseline,
+                    [0.8, 0.8, 0.85, 1.0],
+                    progress_bg,
+                    &glyph_atlas,
+                );
+                let label_w = cell_w * 5.0;
+                let bar_x = toast_x + 8.0 + label_w;
+                let bar_w = toast_w - 16.0 - label_w;
+                let bar_y = toast_y + (progress_bar_h - 6.0) / 2.0;
+                text_renderer.push_rect(
+                    bar_x,
+                    bar_y,
+                    bar_w,
+                    6.0,
+                    [0.25, 0.25, 0.3, 0.6],
+                    &glyph_atlas,
+                );
+                if state == 3 {
+                    // Static segments indicate unknown progress without a frame timer.
+                    for i in 0..12 {
+                        let step = bar_w / 12.0;
+                        text_renderer.push_rect(bar_x + i as f32 * step, bar_y, step * 0.6, 6.0,
+                            bar_color, &glyph_atlas);
+                    }
+                } else {
+                    let fill_w = bar_w * (percent as f32 / 100.0);
+                    text_renderer.push_rect(bar_x, bar_y, fill_w, 6.0, bar_color, &glyph_atlas);
+                }
+            }
+
+            let toast_text_w = toast_w - 16.0;
+            let max_chars = (toast_text_w / cell_w).floor() as usize;
+
+            for toast in &visible_toasts {
+                toast_y -= toast_h + 6.0;
+                let item_bg = match toast.urgency {
+                    2 => rgb(UI_TOAST_ERROR_BG),
+                    _ => toast_bg,
+                };
+                let title_color = [1.0, 1.0, 1.0, 1.0];
+                let body_color = [0.7, 0.7, 0.75, 1.0];
+
+                let title_x = toast_x + 8.0;
+                let title = truncate_to_width(&toast.title, max_chars);
+                push_ui_text(&mut text_renderer, &mut glyph_atlas, &mut emoji_renderer, &mut emoji_atlas,
+                    &title, title_x, toast_y + 4.0, title_color, item_bg);
+
+                if !toast.body.is_empty() {
+                    let body = truncate_to_width(&toast.body, max_chars);
+                    push_ui_text(&mut text_renderer, &mut glyph_atlas, &mut emoji_renderer, &mut emoji_atlas,
+                        &body, title_x, toast_y + 4.0 + cell_h, body_color, item_bg);
+                }
+            }
+            glyph_atlas.upload_if_dirty(gl);
+            text_renderer.flush(gl, &glyph_atlas, screen_w, screen_h);
+
+            emoji_atlas.upload_if_dirty(gl);
+            emoji_renderer.flush(gl, &emoji_atlas, screen_w, screen_h);
         }
 
         // Close the picker once nothing is left to choose.
