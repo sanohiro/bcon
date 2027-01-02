@@ -1274,9 +1274,17 @@ fn paste_payload(text: &str, bracketed: bool) -> std::borrow::Cow<'_, str> {
     paste.into()
 }
 
+#[cfg(test)]
+thread_local! {
+    /// Bytes that went through the VT parser one by one
+    static VTE_BYTES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 /// vte reports a truncated UTF-8 character but swallows the byte that ended
 /// it. Parse that byte again unless it was a continuation byte.
 fn advance_vte(parser: &mut vte::Parser, performer: &mut Performer, byte: u8) {
+    #[cfg(test)]
+    VTE_BYTES.with(|n| n.set(n.get() + 1));
     // vte drops bytes that cannot start a character. Show them as xterm does.
     if performer.grid.vt_ground && matches!(byte, 0x80..=0xc1 | 0xf5..) {
         vte::Perform::print(performer, '\u{fffd}');
@@ -1917,6 +1925,11 @@ impl Terminal {
                         }
                         b'\n' => {
                             performer.line_feed(false);
+                            1
+                        }
+                        // Programs reach nearby columns with these.
+                        b'\t' | 0x08 => {
+                            vte::Perform::execute(&mut performer, bytes[0]);
                             1
                         }
                         _ => break,
@@ -5941,6 +5954,41 @@ mod animation_tests {
                 best = best.min(start.elapsed().as_secs_f64());
             }
             eprintln!("{name:15} {:7.1} MB/s", text.len() as f64 / best / 1e6);
+        }
+    }
+
+    /// Replay recorded output of real programs: every *.raw file in the
+    /// directory BCON_BENCH_RECORDINGS, on a screen of 160x48.
+    #[test]
+    #[ignore = "needs recordings, run with --release --ignored --nocapture"]
+    fn bench_recordings() {
+        let Ok(dir) = std::env::var("BCON_BENCH_RECORDINGS") else { return };
+        let only = std::env::var("BCON_BENCH_ONLY").ok();
+        let mut files: Vec<_> = std::fs::read_dir(dir).unwrap().map(|file| file.unwrap().path())
+            .filter(|path| path.extension().is_some_and(|ext| ext == "raw")).collect();
+        files.sort();
+        for path in files {
+            let name = path.file_stem().unwrap().to_string_lossy();
+            if only.as_deref().is_some_and(|only| only != name) { continue; }
+            let data = std::fs::read(&path).unwrap();
+            let mut best = [f64::MAX; 2];
+            for _ in 0..60 {
+                for (drawn, best) in best.iter_mut().enumerate() {
+                    let mut t = Terminal::test_with_scrollback(160, 48, 1000);
+                    let start = std::time::Instant::now();
+                    for chunk in data.chunks(4096) {
+                        feed_output(&mut t, chunk);
+                        if drawn == 1 { for row in 0..48 { std::hint::black_box(t.grid.display_row(row, 0).unwrap().cells()); } }
+                    }
+                    *best = best.min(start.elapsed().as_secs_f64());
+                }
+            }
+            let mut t = Terminal::test_with_scrollback(160, 48, 1000);
+            VTE_BYTES.with(|n| n.set(0));
+            for chunk in data.chunks(4096) { feed_output(&mut t, chunk); }
+            let [unread, drawn] = best.map(|time| data.len() as f64 / time / 1e6);
+            eprintln!("{name:8} {:7} bytes  unread {unread:6.1} MB/s  drawn {drawn:6.1} MB/s  {:5.2}% byte by byte",
+                data.len(), VTE_BYTES.with(|n| n.get()) as f64 * 100. / data.len() as f64);
         }
     }
 

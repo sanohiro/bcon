@@ -53,33 +53,41 @@ fn char_to_smolstr(ch: char) -> SmolStr {
     SmolStr::new_inline(s)
 }
 
-/// Text of an ASCII cell for loops over whole runs. Building it on the
-/// stack stalls on reading back the bytes just written, for every cell.
-/// Calling this from `char_to_smolstr` slowed redraws by up to 10%.
+/// Texts of ASCII cells. Loops over whole runs copy them straight into the
+/// cells: building or moving one on the stack stalls on reading back the bytes
+/// just written. Using this in `char_to_smolstr` slowed redraws by up to 10%.
+static ASCII_TEXT: [SmolStr; 128] = {
+    let mut table = [const { SmolStr::new_inline("") }; 128];
+    let mut byte = 0;
+    while byte < 128 {
+        let utf8 = [byte as u8];
+        let Ok(text) = std::str::from_utf8(&utf8) else { panic!() };
+        std::mem::forget(std::mem::replace(&mut table[byte], SmolStr::new_inline(text)));
+        byte += 1;
+    }
+    table
+};
+
+/// Replace the text of a cell. An assignment from `ascii_text` goes through
+/// the stack, which costs more than all other work on the cell.
 #[inline]
-fn ascii_text(byte: u8) -> SmolStr {
-    static TEXT: [SmolStr; 128] = {
-        let mut table = [const { SmolStr::new_inline("") }; 128];
-        let mut byte = 0;
-        while byte < 128 {
-            let utf8 = [byte as u8];
-            let Ok(text) = std::str::from_utf8(&utf8) else { panic!() };
-            std::mem::forget(std::mem::replace(&mut table[byte], SmolStr::new_inline(text)));
-            byte += 1;
-        }
-        table
-    };
-    // SAFETY: the entries hold their text inline and own no memory, so a
-    // bitwise copy is a complete value.
-    unsafe { std::ptr::read(&TEXT[usize::from(byte & 127)]) }
+fn set_ascii_text(text: &mut SmolStr, byte: u8) {
+    if text.is_heap_allocated() { *text = SmolStr::new_inline(""); }
+    // SAFETY: as above, and the replaced text is inline too, so nothing leaks.
+    unsafe { std::ptr::copy_nonoverlapping(&ASCII_TEXT[usize::from(byte & 127)], text, 1); }
 }
 
 #[test]
 fn ascii_text_matches_every_byte() {
     for byte in 0..128 {
-        let text = ascii_text(byte);
+        let text = &ASCII_TEXT[usize::from(byte)];
         assert_eq!(text.as_str(), (byte as char).to_string());
         assert!(!text.is_heap_allocated());
+        for old in ["", "é", "a text too long to be stored inline"] {
+            let mut replaced = SmolStr::new(old);
+            set_ascii_text(&mut replaced, byte);
+            assert_eq!(&replaced, text);
+        }
     }
 }
 
@@ -1767,10 +1775,7 @@ impl Row {
     }
 
     fn expand_prefix(&self, end: usize) -> Vec<Cell> {
-        let mut cells: Vec<Cell> = self.ascii[..end].iter().map(|&byte| {
-            let byte = if byte.is_ascii() { byte } else { b' ' };
-            Cell { grapheme: ascii_text(byte), ..Cell::empty() }
-        }).collect();
+        let mut cells = ascii_cells(&self.ascii[..end]);
         for span in &self.spans {
             let range = span.start()..span.end();
             if let Some(pen) = span.pen().filter(|pen| **pen != Pen::default()) {
@@ -1839,10 +1844,41 @@ impl std::ops::DerefMut for Row {
     }
 }
 
-/// Blank whole cells. Building each one from constants avoids the branches
-/// of cloning its text.
+/// Plain cells with these characters. Columns of other symbols hold bytes
+/// above ASCII and become spaces until their span is applied.
+fn ascii_cells(bytes: &[u8]) -> Vec<Cell> {
+    let mut cells: Vec<Cell> = Vec::with_capacity(bytes.len());
+    for (slot, &byte) in cells.spare_capacity_mut().iter_mut().zip(bytes) {
+        let byte = if byte.is_ascii() { byte } else { b' ' };
+        let Cell { grapheme: _, fg, bg, attrs, width, hyperlink, underline_style, underline_color } = Cell::empty();
+        let cell = slot.as_mut_ptr();
+        // SAFETY: this initializes every field of a cell in the spare
+        // capacity. The texts are inline, so a bitwise copy is complete.
+        unsafe {
+            (&raw mut (*cell).grapheme).copy_from_nonoverlapping(&ASCII_TEXT[usize::from(byte)], 1);
+            (&raw mut (*cell).fg).write(fg);
+            (&raw mut (*cell).bg).write(bg);
+            (&raw mut (*cell).attrs).write(attrs);
+            (&raw mut (*cell).width).write(width);
+            (&raw mut (*cell).hyperlink).write(hyperlink);
+            (&raw mut (*cell).underline_style).write(underline_style);
+            (&raw mut (*cell).underline_color).write(underline_color);
+        }
+    }
+    // SAFETY: the loop initialized one cell for each byte.
+    unsafe { cells.set_len(bytes.len()); }
+    cells
+}
+
+/// Blank whole cells in place.
 fn erase_cells(cells: &mut [Cell], bg: Color) {
-    cells.fill_with(|| Cell { grapheme: const { SmolStr::new_inline(" ") }, bg, ..Cell::empty() });
+    let pen = Pen { bg, ..Pen::default() };
+    for cell in cells {
+        set_ascii_text(&mut cell.grapheme, b' ');
+        cell.set_pen(&pen);
+        cell.width = 1;
+        if cell.hyperlink.is_some() { cell.hyperlink = None; }
+    }
 }
 
 /// Pen state (current drawing attributes)
@@ -3631,18 +3667,13 @@ impl Grid {
             target.close_fill(start + written, fill);
         } else {
             let run = printable_prefix(&bytes[..end - start]);
+            let (pen, link) = (self.pen.clone(), &self.current_hyperlink);
+            let linked = link.is_some();
             for (cell, &byte) in target.edit(start..start + run).iter_mut().zip(bytes) {
                 if cell.width != 1 { break; }
-                *cell = Cell {
-                    grapheme: ascii_text(byte),
-                    fg: self.pen.fg,
-                    bg: self.pen.bg,
-                    attrs: self.pen.attrs,
-                    width: 1,
-                    hyperlink: self.current_hyperlink.clone(),
-                    underline_style: self.pen.underline_style,
-                    underline_color: self.pen.underline_color,
-                };
+                set_ascii_text(&mut cell.grapheme, byte);
+                cell.set_pen(&pen);
+                if linked || cell.hyperlink.is_some() { cell.hyperlink = link.clone(); }
                 written += 1;
             }
         }
