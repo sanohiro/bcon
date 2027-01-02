@@ -876,16 +876,21 @@ impl Span {
 #[inline]
 pub(super) fn printable_prefix(bytes: &[u8]) -> usize {
     #[cfg(target_arch = "x86_64")]
-    if bytes.len() >= 64 {
-        // Mixed text and short escape sequences often stop in the first
-        // word even when the remaining input spans a whole row.
-        let n = printable_words(&bytes[..8]);
-        if n != 8 { return n; }
-        if std::is_x86_feature_detected!("avx2") {
+    if bytes.len() >= 16 {
+        use std::arch::x86_64::*;
+        // SAFETY: SSE2 is baseline on x86-64. The first 16 bytes fit
+        // even for an unaligned slice ending at a row boundary.
+        let mask = unsafe {
+            let data = _mm_loadu_si128(bytes.as_ptr().cast());
+            let shifted = _mm_add_epi8(data, _mm_set1_epi8(1));
+            _mm_movemask_epi8(_mm_cmpgt_epi8(_mm_set1_epi8(33), shifted))
+        };
+        if mask != 0 { return mask.trailing_zeros() as usize; }
+        if bytes.len() >= 48 && std::is_x86_feature_detected!("avx2") {
             // SAFETY: the processor supports AVX2 and at least 32 bytes remain.
-            return n + unsafe { printable_avx2(&bytes[n..]) };
+            return 16 + unsafe { printable_avx2(&bytes[16..]) };
         }
-        return n + printable_words(&bytes[n..]);
+        return 16 + printable_words(&bytes[16..]);
     }
     #[cfg(target_arch = "aarch64")]
     if bytes.len() >= 16 && crate::neon::available() {
