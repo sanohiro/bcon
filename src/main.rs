@@ -1562,6 +1562,26 @@ fn apply_ime_events(term: &mut terminal::Terminal, state: &mut input::ime::PaneI
     (redraw || previous_offset != term.scroll_offset, wrote)
 }
 
+/// Whether a bar belongs to the top edge, to keep `target` (top and bottom
+/// in pixels) in view. It stays where it is as long as it does not cover it.
+fn bar_goes_on_top(on_top: bool, height: f32, screen_h: f32, target: Option<(f32, f32)>) -> bool {
+    let Some((top, bottom)) = target else { return on_top };
+    let (covered_on_top, covered_below) = (top < height, bottom > screen_h - height);
+    if on_top { !covered_on_top || covered_below } else { covered_below && !covered_on_top }
+}
+
+#[test]
+fn bars_move_only_when_they_cover_the_target() {
+    let at = |on_top, target| bar_goes_on_top(on_top, 28.0, 480.0, target);
+    let (first, middle, last) = (Some((8.0, 28.0)), Some((200.0, 220.0)), Some((448.0, 468.0)));
+    assert!(!at(false, first) && !at(false, middle) && at(false, last));
+    assert!(!at(true, first) && at(true, middle) && at(true, last));
+    // Nothing found, as while a longer search is running
+    assert!(at(true, None) && !at(false, None));
+    // A match over the whole screen cannot be avoided.
+    assert!(!at(false, Some((8.0, 468.0))) && at(true, Some((8.0, 468.0))));
+}
+
 /// Draw one line of plain text over the finished frame.
 fn push_label(renderer: &mut gpu::LcdTextRendererInstanced, glyphs: &mut font::LcdGlyphAtlas,
               text: &str, x: f32, baseline: f32, color: [f32; 4], background: [f32; 3]) {
@@ -2880,6 +2900,7 @@ Install seatd/logind or run as root (or set BCON_BACKEND=vt when root). Error: {
     let mut spare_expiry = None;
     // What the retained frame shows of a pane's history, and where.
     let mut drawn_view = None;
+    let mut bar_on_top = false;
     // llvmpipe compiles the text pipeline on first use. Return unused
     // compiler pages once, off the input thread, after the first draw.
     #[cfg(all(target_os = "linux", target_env = "gnu"))]
@@ -7968,11 +7989,22 @@ Install seatd/logind or run as root (or set BCON_BACKEND=vt when root). Error: {
             }
         };
 
-        // === Search bar (screen bottom) ===
+        // The search bar and the copy mode status stay clear of the current
+        // match or the copy cursor. They only move when they would cover it.
+        let bar_h = cell_h + 8.0;
+        bar_on_top = (term.search.is_some() || term.copy_mode.is_some()) && {
+            let rows = match (&term.search, &term.copy_mode) {
+                (None, Some(copy)) => Some((copy.cursor_row, copy.cursor_row)),
+                _ => term.current_match_rows(),
+            };
+            bar_goes_on_top(bar_on_top, bar_h, content_bottom, rows.map(|(first, last)|
+                (margin_y + first as f32 * cell_h, margin_y + (last + 1) as f32 * cell_h)))
+        };
+        let bar_y = if bar_on_top { 0.0 } else { content_bottom - bar_h };
+
+        // === Search bar ===
         let mut search_column = None;
         if let Some(ref search) = term.search {
-            let bar_h = cell_h + 8.0;
-            let bar_y = content_bottom - bar_h;
             let padding = 8.0_f32;
 
             // Background
@@ -8060,7 +8092,7 @@ Install seatd/logind or run as root (or set BCON_BACKEND=vt when root). Error: {
         let ime_column = search_column.unwrap_or(shown_col);
         let ime_left = if search_column.is_some() { 8.0 } else { margin_x };
         let ime_top = if search_column.is_some() {
-            content_bottom - cell_h - 4.0
+            bar_y + 4.0
         } else {
             margin_y + shown_row as f32 * cell_h
         };
@@ -8261,7 +8293,7 @@ Install seatd/logind or run as root (or set BCON_BACKEND=vt when root). Error: {
             }
         }
 
-        // === Copy mode or key table status (screen bottom) ===
+        // === Copy mode or key table status ===
         let bar_cols = ((screen_w as f32 - 16.0) / cell_w) as usize;
         let status: Vec<String> = match (term.copy_mode, key_mode) {
             _ if term.search.is_some() => Vec::new(),
@@ -8279,7 +8311,7 @@ Install seatd/logind or run as root (or set BCON_BACKEND=vt when root). Error: {
             lines => lines.max(1) as f32 * cell_h + 8.0,
         };
         if !status.is_empty() {
-            let bar_y = content_bottom - status_h;
+            let bar_y = if bar_on_top { 0.0 } else { content_bottom - status_h };
 
             ui_renderer.begin();
             ui_renderer.push_rounded_rect(0.0, bar_y, screen_w as f32, status_h, 0.0, UI_COPY_MODE_BG);
@@ -8535,8 +8567,9 @@ Install seatd/logind or run as root (or set BCON_BACKEND=vt when root). Error: {
                     &glyph_atlas,
                 );
             } else if term.scroll_offset == 0 && shown_visible
-                // The search bar and the help of a key table cover the last rows.
-                && (status_h == 0.0 || margin_y + (shown_row + 1) as f32 * cell_h <= content_bottom - status_h)
+                // The search bar and the help of a key table cover some rows.
+                && (status_h == 0.0 || if bar_on_top { margin_y + shown_row as f32 * cell_h >= status_h }
+                    else { margin_y + (shown_row + 1) as f32 * cell_h <= content_bottom - status_h })
             {
                 // Normal cursor (hidden during scrollback display)
                 // In blink mode, toggle visibility with cursor_blink_visible
@@ -8787,7 +8820,7 @@ Install seatd/logind or run as root (or set BCON_BACKEND=vt when root). Error: {
             let toast_h = cell_h * 2.0 + 12.0;
             let progress_bar_h = cell_h.max(24.0);
             let toast_x = screen_w as f32 - toast_w - 12.0;
-            let toast_bottom = content_bottom - status_h - 12.0;
+            let toast_bottom = content_bottom - if bar_on_top { 0.0 } else { status_h } - 12.0;
             let mut toast_y = toast_bottom;
 
             // Pass 1: Backgrounds

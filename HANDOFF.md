@@ -74,9 +74,9 @@ nothing. See the [results](research/self-audit-2x.ja.md).
 - Closed panes get `CLOSE_GRACE`, exit and logout `EXIT_GRACE` (`pty.rs`). The
   process and foreground job of a shared login get `LOGIN_GRACE`, so that its
   supervisor can end the shells first. Repeat such tests under load.
-- Not decided by the user: `Ctrl+Backspace` sends `7f` while xterm, kitty, foot,
-  Ghostty and Alacritty send `08`, and the search bar covers a match on the
-  last row.
+- Approved by the user on January 2, 2027: `Ctrl+Backspace` sends `08` as
+  elsewhere, and `bar_goes_on_top` keeps the search bar and the copy mode status
+  off the current match and the copy cursor.
 - Not run: a GPU, SELinux in force, a real suspend or `/bin/login`, the QEMU cases.
 
 ## Motion, previews and memory (done)

@@ -101,6 +101,8 @@ Files from 1.x keep working. See [Upgrading from 1.x](docs/configuration.md#upgr
 - Text over the terminal fits at large font sizes: confirmations and key hints in notifications, the progress bar, the notification panel, and letters such as `g` and `y` in tab names. Tab names may take 20 columns.
 - The cursor no longer shows on top of the key list and notifications, and the candidate window hides with the text being converted while you look at the history.
 - A wrapped line that a program shortens no longer runs on into the next line when copied, saved or resized.
+- The search bar and the copy mode status move to the top of the screen when they would cover the current match or the copy cursor.
+- `Ctrl+Backspace` sends `^H` (0x08), as in xterm, kitty, foot and Ghostty, so that programs can tell it from `Backspace`.
 
 ## [1.12.1] - 2026-12-30
 

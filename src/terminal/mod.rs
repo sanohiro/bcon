@@ -4758,6 +4758,16 @@ impl Terminal {
         Some((row.checked_sub(evicted)?, col))
     }
 
+    /// First and last row of the view that the current match covers
+    pub fn current_match_rows(&self) -> Option<(usize, usize)> {
+        let s = self.search.as_ref()?;
+        let (first, _, last, _) = s.matches.get(s.current_match)?;
+        let evicted = self.oldest_history_line().saturating_sub(s.first_line) as usize;
+        let top = evicted + self.grid.scrollback_len() - self.scroll_offset;
+        let last = last.checked_sub(top)?;
+        (first < top + self.grid.rows()).then(|| (first.saturating_sub(top), last.min(self.grid.rows() - 1)))
+    }
+
     /// Scroll to current match position
     pub fn scroll_to_current_match(&mut self) {
         let Some((match_row, _)) = self.current_match_line() else { return };
@@ -8059,6 +8069,25 @@ mod review_regression_tests {
         assert_eq!(t.prompt_click_keys(3, 0).unwrap(), "\x1b[<0;1;2M");
         feed(&mut t, b"\x1b[?1049h");
         assert_eq!(t.prompt_click_keys(3, 0), None);
+    }
+
+    #[test]
+    fn current_match_rows_follow_the_view() {
+        let mut t = Terminal::test_with_scrollback(10, 4, 100);
+        t.process_output(b"one\r\n2\r\n3\r\n4\r\n5\r\n6\r\nxxxxxxxxabcd");
+        let mut rows = |query: &str| {
+            t.start_search();
+            t.append_search_text(query);
+            t.execute_search();
+            while t.search_pending() { t.advance_search(); }
+            t.scroll_to_current_match();
+            let found = t.current_match_rows();
+            t.search = None;
+            found
+        };
+        assert_eq!(rows("abcd"), Some((2, 3)), "a wrapped match");
+        assert_eq!(rows("one"), Some((0, 0)));
+        assert_eq!(rows("none"), None);
     }
 
     #[test]

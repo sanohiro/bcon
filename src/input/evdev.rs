@@ -1837,8 +1837,8 @@ pub fn keysym_to_bytes_with_mods(
         }
     }
 
-    // DECBKM affects legacy Backspace after negotiated key reports.
-    if config.backarrow_sends_bs && raw == keysyms::KEY_BackSpace && !ctrl {
+    // Ctrl and DECBKM each switch legacy Backspace between DEL and BS, as in xterm.
+    if raw == keysyms::KEY_BackSpace && (ctrl != config.backarrow_sends_bs) {
         return if alt { vec![0x1b, 0x08] } else { vec![0x08] };
     }
 
@@ -2374,6 +2374,21 @@ mod kitty_encoding_tests {
         assert_eq!(send(true, true, 0, KeyAction::Press), b"\x1b\x08");
         assert_eq!(send(true, false, 8, KeyAction::Press), b"\x1b[127u");
         assert!(send(true, false, 0, KeyAction::Release).is_empty());
+    }
+
+    #[test]
+    fn ctrl_backspace_sends_bs() {
+        let send = |ctrl, alt, shift, cfg: KeyboardConfig| {
+            keysym_to_bytes_with_mods(xkb::Keysym::new(keysyms::KEY_BackSpace), "\x7f", ctrl, alt, shift, &cfg)
+        };
+        let plain = KeyboardConfig::default;
+        assert_eq!(send(true, false, false, plain()), b"\x08");
+        assert_eq!(send(true, false, true, plain()), b"\x08");
+        assert_eq!(send(true, true, false, plain()), b"\x1b\x08");
+        assert_eq!(send(false, false, true, plain()), b"\x7f");
+        assert_eq!(send(false, true, false, plain()), b"\x1b\x7f");
+        assert_eq!(send(true, false, false, KeyboardConfig { backarrow_sends_bs: true, ..plain() }), b"\x7f");
+        assert_eq!(send(true, false, false, KeyboardConfig { kitty_flags: 1, ..plain() }), b"\x1b[127;5u");
     }
 
     #[test]
@@ -3022,7 +3037,7 @@ mod layout_encoding_tests {
             ("C-S-a", chord("us", &[C, S], 30, m), "\x1b[27;6;65~"),
             ("C-RET", chord("us", &[C], 28, m), "\x1b[27;5;13~"),
             ("S-RET", chord("us", &[S], 28, m), "\x1b[27;2;13~"),
-            ("C-BS", chord("us", &[C], 14, m), "\x7f"),
+            ("C-BS", chord("us", &[C], 14, m), "\x08"),
             ("ru C-a", chord("us,ru", &[C], 30, m), "\x01"),
         ]);
     }
