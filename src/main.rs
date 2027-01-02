@@ -6654,23 +6654,34 @@ Install seatd/logind or run as root (or set BCON_BACKEND=vt when root). Error: {
         // surface. Scroll copies move the whole grid, not just the new rows.
         // If VT loss defers the swap, the next frame must be a full copy.
         let mut next_history = std::mem::take(&mut blit_history);
-        let blit_rows = if !full_clear && shift == 0 && !multi_pane && display_config.rotation == 0
-            && !term.grid.is_all_dirty() && term.grid.image_placements.is_empty()
+        let panes = &tab_mgr.active_tab().panes;
+        let shown_panes = || panes.values().filter(|pane| multi_pane || pane.id == current_active_pid);
+        let plain = |term: &terminal::Terminal| !term.grid.is_all_dirty() && term.grid.image_placements.is_empty()
             && !term.is_synchronized_update() && term.scroll_offset == 0
-            && term.selection.is_none() && term.copy_mode.is_none() && term.search.is_none()
+            && term.selection.is_none() && term.copy_mode.is_none() && term.search.is_none();
+        let blit_rows = if !full_clear && shift == 0 && display_config.rotation == 0
+            && shown_panes().all(|pane| plain(&pane.terminal))
+            && (!multi_pane || (pointer.divider.is_none() && cfg.appearance.inactive_pane_opacity >= 1.0))
             && url_menu.is_none() && key_mode.is_none() && !notification_panel_open
             && preedit.is_empty() && candidate_state.is_none() && toast_notifications.is_empty()
             && bell_flash_until.is_none() && term.progress.visible().is_none()
         {
-            let grid = &term.grid;
-            let tiles = grid.rows().div_ceil(64).max(1);
-            let bit = |row: usize| 1u64 << (row / tiles).min(63);
-            let dirty = grid.dirty_row_indices().fold(0, |mask, row| mask | bit(row));
+            // Split panes need not share a row grid. Map their rows to bands.
+            let origin = if multi_pane { 0.0 } else { margin_y };
+            let rows = if multi_pane { (screen_h as f32 / cell_h).ceil() as usize } else { term.grid.rows() };
+            let step = rows.div_ceil(64).max(1) as f32 * cell_h;
+            let band = |y: f32| ((y - origin) / step).clamp(0.0, 63.0) as u32;
+            let bits = |pane: &pane::Pane, row: usize| {
+                let top = if multi_pane { pane.rect.y } else { margin_y } + row as f32 * cell_h;
+                (1u64 << band(top)) | (1 << band(top + cell_h - 1.0))
+            };
+            let dirty = shown_panes().flat_map(|pane| pane.terminal.grid.dirty_row_indices().map(move |row| bits(pane, row)))
+                .fold(0, |mask, bits| mask | bits);
             let pointer = (hw_cursor.is_none() && !mouse_hidden && !pending_initial_modeset)
                 .then(|| software_shape.bounds(mouse_x.round() as i32, mouse_y.round() as i32));
-            let cursor = if grid.cursor_visible() { bit(grid.cursor_row) } else { 0 };
+            let cursor = if term.grid.cursor_visible() { bits(&panes[&current_active_pid], term.grid.cursor_row) } else { 0 };
             next_history.record(egl_context.buffer_age(), dirty, cursor, pointer)
-                .map(|damage| (damage, margin_y, tiles as f32 * cell_h))
+                .map(|damage| (damage, origin, step))
         } else {
             next_history = Default::default();
             None
