@@ -243,12 +243,17 @@ class Guest:
                     and not self.font.find(im, "target"))
         # Park Vim's block cursor on the space before the Japanese text.
         # Reverse video changes the thin strokes of the final inserted c.
-        edit = "a b c" if emacs else "i a b c esc w h"
-        self.keys(edit)
+        self.keys("a b c" if emacs else "i a b c esc")
+        if name == "doom":
+            # Give Evil time to distinguish Escape from an Alt prefix.
+            # Otherwise Esc w can leave the following h and u in the text.
+            time.sleep(0.3)
+        if not emacs:
+            self.keys("w h")
         self.words(name+"-edit", "abcoriginal", "日本語")
         self.keys("ctrl+slash" if emacs else "u")
         self.expect(name+"-undo", lambda im: self.font.find(im, "riginal", range(3))
-                    and not self.font.find(im, "abcoriginal"))
+                    and not self.font.find(im, "abc", range(3)))
         if not emacs:
             self.key("i")
         self.keys("a b c")
