@@ -56,32 +56,44 @@ const fn presentation_bit(cp: u32) -> Option<usize> {
 pub fn is_emoji(c: char) -> bool {
     let cp = c as u32;
     is_emoji_presentation(cp)
-        || (cp >= 0x80 && (in_table(EXTENDED_PICTOGRAPHIC, cp) || in_table(EMOJI_VARIATION_BASES, cp)))
+        || (cp >= 0x80 && (in_table(EXTENDED_PICTOGRAPHIC, cp) || has_emoji_variation(c)))
 }
 
-/// Whether `c` followed by VS16 (U+FE0F) is an emoji presentation sequence
+// The variation bases also include keycaps, copyright and a few CJK symbols.
+const fn variation_bit(cp: u32) -> Option<usize> {
+    match cp {
+        0..=0xff => Some(8192 + cp as usize),
+        0x3000..=0x32ff => Some(8448 + (cp - 0x3000) as usize),
+        _ => presentation_bit(cp),
+    }
+}
+
+/// Whether `c` followed by VS16 (U+FE0F) is an emoji presentation sequence.
+#[inline]
 pub fn has_emoji_variation(c: char) -> bool {
-    // Use a small mask for the frequently encountered symbol block.
-    const MASK: [u64; 64] = {
-        let mut mask = [0; 64];
+    const MASK: [u64; 144] = {
+        let mut mask = [0; 144];
         let mut i = 0;
         while i < EMOJI_VARIATION_BASES.len() {
             let (mut cp, end) = EMOJI_VARIATION_BASES[i];
             while cp <= end {
-                if cp >= 0x2000 && cp < 0x3000 {
-                    mask[(cp - 0x2000) as usize / 64] |= 1 << (cp % 64);
-                }
+                let Some(bit) = variation_bit(cp) else {
+                    panic!("extend variation_bit for the updated Unicode ranges");
+                };
+                mask[bit / 64] |= 1 << (bit % 64);
                 cp += 1;
             }
             i += 1;
         }
         mask
     };
-    let cp = c as u32;
-    if (0x2000..0x3000).contains(&cp) {
-        MASK[(cp - 0x2000) as usize / 64] & (1 << (cp % 64)) != 0
-    } else {
-        in_table(EMOJI_VARIATION_BASES, cp)
+    variation_bit(c as u32).is_some_and(|bit| MASK[bit / 64] & (1 << (bit % 64)) != 0)
+}
+
+#[test]
+fn variation_mask_matches_unicode_ranges() {
+    for c in '\0'..=char::MAX {
+        assert_eq!(has_emoji_variation(c), in_table(EMOJI_VARIATION_BASES, c as u32), "{c:?}");
     }
 }
 
