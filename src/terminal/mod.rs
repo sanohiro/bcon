@@ -8100,6 +8100,8 @@ mod review_regression_tests {
             ("foobarbazqux\x1b[1;4H\x1b[2X", "foo  rbazqux"),
             ("foobarbazqux\x1b[1;4H\x1b[@_", "foo_barbazux"),
             ("abcdefgh ijklm\x1b[1;4H\x1b[@X\r\n\x1b[Kijklm", "abcXdefgh ijklm"),
+            // Half of a wide character at the edge is padding, not a space.
+            ("あいうえおかき\x1b[H\x1b[@X\r\n\x1b[Kおかき", "Xあいうえおかき"),
         ] {
             let mut term = Terminal::test_with_scrollback(10, 5, 100);
             term.process_output(data.as_bytes());

@@ -4969,6 +4969,8 @@ impl Grid {
         let boundary = self.cols - n;
         if boundary > col && self.cell(row, boundary - 1).width == 2 {
             *self.cell_mut(row, boundary - 1) = blank.clone();
+            // The program draws it again in the next line.
+            if self.wrapped_lines[row] { self.cell_mut(row, boundary - 1).attrs.insert(CellAttrs::WIDE_SPACER); }
         }
 
         // Right-shift via rotate (avoids per-cell String clone/alloc)
