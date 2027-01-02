@@ -6576,16 +6576,19 @@ Install seatd/logind or run as root (or set BCON_BACKEND=vt when root). Error: {
             }
         }
 
-        // Reuse only a stable, unrotated live text pane.
+        // Reuse only stable, unrotated live text panes.
         // Both frames must qualify. A declined copy retains full damage.
-        let term = tab_mgr.active_terminal_mut();
-        let track_scroll = reuse_scroll && !multi_pane && display_config.rotation == 0
-            && cell_h.fract() == 0.0
-            && margin_y + cell_h * term.grid.rows() as f32 <= screen_h as f32
-            && term.scroll_offset == 0 && !term.is_synchronized_update()
-            && term.selection.is_none() && term.search.is_none() && term.copy_mode.is_none()
-            && term.grid.image_placements.is_empty();
-        let shift = if track_scroll && !full_clear { term.grid.plan_scroll_copy() } else { 0 };
+        let scrolling: Vec<_> = tab_mgr.active_tab().panes.values().filter_map(|pane| {
+            let (term, rect) = (&pane.terminal, pane.rect);
+            let ink = ink_area(rect, multi_pane, screen_w, screen_h);
+            let area = (ink.x, rect.y, ink.width, term.grid.rows() as f32 * cell_h);
+            (reuse_scroll && (multi_pane || pane.id == current_active_pid) && display_config.rotation == 0
+                && [area.0, area.1, area.2, cell_h].iter().all(|v| v.fract() == 0.0)
+                && area.1 + area.3 <= screen_h as f32
+                && term.scroll_offset == 0 && !term.is_synchronized_update()
+                && term.selection.is_none() && term.search.is_none() && term.copy_mode.is_none()
+                && term.grid.image_placements.is_empty()).then_some((pane.id, area, ink))
+        }).collect();
         // A slide over history moves the same picture by a few pixels. Reuse
         // it between whole rows, where the grid clips the ink of its rows.
         let clipped = history_slide.as_ref().map_or(0.0, |s| (s.clipped * cell_h as f64).round() as f32);
@@ -6611,8 +6614,13 @@ Install seatd/logind or run as root (or set BCON_BACKEND=vt when root). Error: {
         }).map(|((new, (_, area, _)), (old, _))| ((new - old) as f32, area))
             .filter(|(moved, area)| *moved != 0.0 && moved.abs() <= area.3 * 0.75);
         drawn_view = view;
+        // Move the rows of one pane. Others that scroll are drawn again.
+        let scrolled_pane = scrolling.iter().filter(|_| !full_clear && slide.is_none()).find_map(|&(id, area, ink)| {
+            let shift = tab_mgr.active_tab_mut().panes.get_mut(&id)?.terminal.grid.plan_scroll_copy();
+            (shift > 0).then_some((id, shift, area, ink))
+        });
         let mut exposed = None;
-        if shift > 0 || slide.is_some() {
+        if scrolled_pane.is_some() || slide.is_some() {
             let cached = retained.as_deref_mut().expect("scroll copy requires a retained frame");
             if spare_fbo.is_none() {
                 match cached.spare(gl) {
@@ -6625,21 +6633,28 @@ Install seatd/logind or run as root (or set BCON_BACKEND=vt when root). Error: {
                 }
             }
             if let Some(dst) = &mut spare_fbo {
-                let rows = tab_mgr.active_terminal().grid.rows() as f32;
-                let (up, (x, y, w, h)) = slide.map_or(
-                    (shift as f32 * cell_h, (0.0, margin_y, screen_w as f32, rows * cell_h)),
-                    |(moved, area)| (-moved, area));
+                let (up, (x, y, w, h)) = match (slide, scrolled_pane) {
+                    (Some((moved, area)), _) => (-moved, area),
+                    (None, Some((_, shift, area, _))) => (shift as f32 * cell_h, area),
+                    (None, None) => unreachable!(),
+                };
                 dst.copy_rows(gl, cached, (x as i32, y as i32, w as i32, h as i32), up as i32,
                               (!multi_pane).then_some(canvas_bg));
                 std::mem::swap(dst, cached);
-                if slide.is_some() {
+                if let Some((id, shift, _, ink)) = scrolled_pane {
+                    let grid = &mut tab_mgr.active_tab_mut().panes.get_mut(&id).expect("scrolled pane").terminal.grid;
+                    grid.scroll_copied(shift);
+                    if multi_pane {
+                        // Rows that left may have drawn above and below the grid.
+                        cached.clear_regions(gl, [(ink.x, ink.y, ink.width, y - ink.y),
+                            (ink.x, y + h, ink.width, ink.y + ink.height - y - h)], 0, grid.display_colors().1);
+                    }
+                } else {
                     // Ink reaching in from the row beyond the old edge was not
                     // drawn. Repeat that row's height too.
                     let height = (up.abs() + cell_h).min(h);
                     let top = if up < 0.0 { y } else { y + h - height };
                     exposed = Some((view_pane, top, height));
-                } else {
-                    tab_mgr.active_terminal_mut().grid.scroll_copied(shift);
                 }
                 spare_expiry = Some(Instant::now() + Duration::from_secs(30));
             }
@@ -6659,7 +6674,7 @@ Install seatd/logind or run as root (or set BCON_BACKEND=vt when root). Error: {
         let plain = |term: &terminal::Terminal| !term.grid.is_all_dirty() && term.grid.image_placements.is_empty()
             && !term.is_synchronized_update() && term.scroll_offset == 0
             && term.selection.is_none() && term.copy_mode.is_none() && term.search.is_none();
-        let blit_rows = if !full_clear && shift == 0 && display_config.rotation == 0
+        let blit_rows = if !full_clear && scrolled_pane.is_none() && display_config.rotation == 0
             && shown_panes().all(|pane| plain(&pane.terminal))
             && (!multi_pane || (pointer.divider.is_none() && cfg.appearance.inactive_pane_opacity >= 1.0))
             && url_menu.is_none() && key_mode.is_none() && !notification_panel_open
@@ -7808,8 +7823,8 @@ Install seatd/logind or run as root (or set BCON_BACKEND=vt when root). Error: {
             }
         }
 
-        if track_scroll && reuse_scroll {
-            tab_mgr.active_terminal_mut().grid.track_scroll();
+        for (id, ..) in scrolling.iter().filter(|_| reuse_scroll) {
+            tab_mgr.active_tab_mut().panes.get_mut(id).expect("scrolling pane").terminal.grid.track_scroll();
         }
 
         if prefetch_scroll { tab_mgr.active_terminal_mut().prefetch_pty(); }
