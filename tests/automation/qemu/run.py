@@ -718,7 +718,8 @@ class Guest:
                 raise AssertionError("partial text update differs from full redraw")
             for n in range(8):
                 self.shell(f"touch prompt-{n}")
-                self.expect(f"prompt-{n}", lambda im: self.font.find(im, f"prompt{n}", [2]) == (0, 2))
+                self.expect(f"prompt-{n}", lambda im: self.font.find(im, "prompt", [2]) == (0, 2)
+                            and self.font.digit_at(im.convert("L"), 6, 2) == str(n))
             prompt = self.frame("prompt-edited")
             self.shell("touch prompt-repaint && timeout 5 sh -c 'until test -e prompt-repaint.done; do sleep .02; done'")
             time.sleep(.2)

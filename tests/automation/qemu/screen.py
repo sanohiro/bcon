@@ -36,16 +36,19 @@ class Font:
         im = image.convert("L")
         return all(cell(im, x, row) == self.shapes[c][0] for x, c in enumerate(word))
 
+    def digit_at(self, im, col, row):
+        # A colored background can move the edge of a digit's mask.
+        shape = cell(im, col, row)
+        distance, digit = min(((shape ^ self.shapes[c][0]).bit_count(), c) for c in "0123456789")
+        return digit if distance <= 14 else None
+
     def numbered_rows(self, image, first, rows=37):
         # Similar digits can both pass the fuzzy word matcher. Require the
         # expected digit to be the closest match in every column and row.
         im = image.convert("L")
-        digits = {c: self.shapes[c][0] for c in "0123456789"}
         for row in range(rows):
             for col, expected in enumerate(f"{first + row:05d}"):
-                shape = cell(im, col, row)
-                distance, digit = min(((shape ^ ref).bit_count(), c) for c, ref in digits.items())
-                if digit != expected or distance > 14:
+                if self.digit_at(im, col, row) != expected:
                     return False
         return True
 
