@@ -35,6 +35,8 @@ struct SeatState {
 pub struct SeatSession {
     /// libseat handle
     seat: Seat,
+    /// The last dispatch found nothing and libseat has not been called since.
+    settled: bool,
     /// Shared state (kept for callback lifetime)
     state: Rc<RefCell<SeatState>>,
     /// Event receiver
@@ -93,6 +95,7 @@ impl SeatSession {
             state,
             event_rx,
             devices: HashMap::new(),
+            settled: false,
         })
     }
 
@@ -101,6 +104,7 @@ impl SeatSession {
     }
 
     pub fn ack_disable(&mut self) {
+        self.settled = false;
         if let Err(e) = self.seat.disable() {
             warn!("libseat: failed to disable seat: {e}");
         }
@@ -122,11 +126,14 @@ impl SeatSession {
         Ok(borrowed_fd.as_raw_fd())
     }
 
-    /// Dispatch pending events (call when fd is readable)
+    /// Dispatch pending events. `quiet` says that the descriptor has just been
+    /// polled and has nothing to read.
     ///
     /// Returns true if events were processed
-    pub fn dispatch(&mut self) -> Result<bool> {
+    pub fn dispatch(&mut self, quiet: bool) -> Result<bool> {
         self.drain_closes();
+        // Calls to libseat can leave messages in its own queue.
+        if quiet && self.settled { return Ok(false); }
         let mut processed = false;
         // Drain queued logind messages before classifying a failed presentation.
         // Bound each batch so continuous device activity cannot starve input.
@@ -144,6 +151,7 @@ impl SeatSession {
         if !processed {
             check_connection(self.get_fd()?)?;
         }
+        self.settled = !processed;
         Ok(processed)
     }
 
@@ -157,6 +165,7 @@ impl SeatSession {
     pub fn open_device<P: AsRef<Path>>(&mut self, path: P) -> Result<OwnedFd> {
         // libseat converts the path to a UTF-8 CString internally.
         anyhow::ensure!(path.as_ref().to_str().is_some_and(|s| !s.contains('\0')), "Invalid seat device path");
+        self.settled = false;
         let device = self
             .seat
             .open_device(&path)
@@ -186,6 +195,7 @@ impl SeatSession {
 
     pub fn close_device(&mut self, fd: OwnedFd) {
         if let Some(device) = self.devices.remove(&fd.as_raw_fd()) {
+            self.settled = false;
             self.release_failed |= !Self::release(&mut self.seat, device);
         }
     }
@@ -208,6 +218,7 @@ impl SeatSession {
 
     /// Request VT switch to another session
     pub fn switch_session(&mut self, session: i32) -> Result<()> {
+        self.settled = false;
         self.seat
             .switch_session(session)
             .with_context(|| format!("Failed to switch to session {}", session))?;

@@ -131,20 +131,21 @@ fn wait_for_activity(fds: &mut [libc::pollfd], deadline: Instant) {
 
 /// Wait for any descriptor, including the PTYs from `poll_terminals`. A
 /// finished pane ends the wait so it can be reaped.
-fn wait_for_terminals(fds: &mut [libc::pollfd], deadline: Instant, tabs: &pane::tab::TabManager) {
+fn wait_for_terminals(fds: &mut [libc::pollfd], deadline: Instant, tabs: &pane::tab::TabManager) -> bool {
     wait_unless_live(fds, deadline, |fd| {
         tabs.tabs.iter().flat_map(|tab| tab.panes.values()).any(|pane| {
             (pane.terminal.output_fd() == fd || pane.terminal.pty_fd() == fd) && !pane.terminal.finished()
         })
-    });
+    })
 }
 
 /// Only suppress repeated hangups from a PTY whose child is still running.
-fn wait_unless_live(fds: &mut [libc::pollfd], deadline: Instant, live_pty: impl Fn(i32) -> bool) {
+/// Returns whether `revents` describes the descriptors at the end of the wait.
+fn wait_unless_live(fds: &mut [libc::pollfd], deadline: Instant, live_pty: impl Fn(i32) -> bool) -> bool {
     loop {
         let remaining = deadline.saturating_duration_since(Instant::now());
         if remaining.is_zero() {
-            return;
+            return false;
         }
         // The owners of all descriptors live on this thread throughout the wait.
         let ready = unsafe {
@@ -164,10 +165,10 @@ fn wait_unless_live(fds: &mut [libc::pollfd], deadline: Instant, live_pty: impl 
                 p.revents & libc::POLLIN != 0 && terminal::pty::fd_has_unread_bytes(p.fd)
             })
         {
-            return;
+            return ready >= 0;
         }
         if fds.iter().any(|p| p.revents & (libc::POLLHUP | libc::POLLERR | libc::POLLNVAL) != 0 && !live_pty(p.fd)) {
-            return;
+            return true;
         }
         // A background PTY with no slave can report HUP on every poll. Ignore
         // it for this wait so it cannot spin the loop or mask fresh input.
@@ -1035,7 +1036,7 @@ Install seatd/logind or run as root (or set BCON_BACKEND=vt when root). Error: {
                 if drm::shutdown_requested() {
                     return Ok(());
                 }
-                seat_session.borrow_mut().dispatch()?;
+                seat_session.borrow_mut().dispatch(false)?;
                 if !seat_session.borrow().is_active() {
                     wait_for_activity(&mut [read_pollfd(fd)], Instant::now() + Duration::from_millis(250));
                 }
@@ -1134,7 +1135,7 @@ Install seatd/logind or run as root (or set BCON_BACKEND=vt when root). Error: {
 
 
         // Drain any pending events so they don't pile up.
-        seat_session.borrow_mut().dispatch()?;
+        seat_session.borrow_mut().dispatch(false)?;
         while let Some(_event) = seat_session.borrow().try_recv_event() {}
 
         let libseat_active = seat_session.borrow().is_active();
@@ -1683,6 +1684,9 @@ Install seatd/logind or run as root (or set BCON_BACKEND=vt when root). Error: {
     let mut scroll_batch: Option<(Instant, u8)> = None;
     let mut pending_input = std::collections::VecDeque::new();
     let mut idle_fds = Vec::new();
+    // Descriptors that had nothing to read when the last wait ended. Asking
+    // each of them again would delay every key.
+    let mut last_quiet = Vec::new();
 
     // Pane that owns the pointer state. A drag ends where it started.
     let mut mouse_pane: Option<pane::PaneId> = None;
@@ -1780,7 +1784,7 @@ Install seatd/logind or run as root (or set BCON_BACKEND=vt when root). Error: {
             return Ok(false);
         }
         let mut seat = seat.borrow_mut();
-        seat.dispatch()?;
+        seat.dispatch(false)?;
         Ok(!seat.is_active())
     };
 
@@ -1792,6 +1796,8 @@ Install seatd/logind or run as root (or set BCON_BACKEND=vt when root). Error: {
     // The helpers of the startup above keep normal priority.
     utils::priority::raise_thread("main");
     'main_loop: loop {
+        // Only a turn that directly follows the wait can rely on it.
+        let quiet: Vec<i32> = std::mem::take(&mut last_quiet);
         let gl = renderer.gl();
         // Adjust available rect for tab bar (when 2+ tabs, reserve space at bottom)
         let tab_bar_visible = tab_mgr.tab_count() > 1;
@@ -1900,8 +1906,9 @@ Install seatd/logind or run as root (or set BCON_BACKEND=vt when root). Error: {
         let mut resume_input = false;
         #[cfg(all(target_os = "linux", feature = "seatd"))]
         if let Some(ref seat_session) = seat_session {
+            let seat_quiet = seat_session.borrow_mut().get_fd().is_ok_and(|fd| quiet.contains(&fd));
             // Dispatch libseat events (drop borrow before processing events).
-            seat_session.borrow_mut().dispatch()?;
+            seat_session.borrow_mut().dispatch(seat_quiet)?;
 
             // Drain events first to avoid holding a RefCell borrow while handling them.
             let mut seat_events = Vec::new();
@@ -2462,7 +2469,7 @@ Install seatd/logind or run as root (or set BCON_BACKEND=vt when root). Error: {
         // Config hot-reload (Linux only)
         #[cfg(target_os = "linux")]
         {
-            if config_watchers.iter().any(|watcher| watcher.check_reload()) {
+            if config_watchers.iter().any(|watcher| !quiet.contains(&watcher.fd()) && watcher.check_reload()) {
                 config_watchers = config::ConfigWatcher::loaded_layers();
                 info!("Config file change detected, reloading...");
                 let owner = if is_root { term.logged_in_uid() } else { None };
@@ -2529,7 +2536,7 @@ Install seatd/logind or run as root (or set BCON_BACKEND=vt when root). Error: {
 
         // A missing probe is inconclusive. Never tear down a working output
         // because a single enumeration failed.
-        let hotplug = hotplug_monitor.as_mut().is_some_and(|m| m.poll().is_some());
+        let hotplug = hotplug_monitor.as_mut().is_some_and(|m| !quiet.contains(&m.as_raw_fd()) && m.poll().is_some());
         if let Some(deadline) = trial_until {
             if Instant::now() >= deadline || (trial_seconds > 0 && scanout.recovering()) || display_request == Some(Request::Resume) {
                 display_request = Some(Request::Restore);
@@ -3644,7 +3651,9 @@ Install seatd/logind or run as root (or set BCON_BACKEND=vt when root). Error: {
             if seat_timer || ime_timer || screenshot_timer || history_timer || !pending_input.is_empty() {
                 deadline = deadline.min(now + Duration::from_millis(8));
             }
-            wait_for_terminals(&mut idle_fds, deadline, &tab_mgr);
+            if wait_for_terminals(&mut idle_fds, deadline, &tab_mgr) {
+                last_quiet.extend(idle_fds.iter().filter(|p| p.revents == 0).map(|p| p.fd));
+            }
             continue;
         }
         // A full PTY can stall the writer while the driver is busy. Drain
@@ -4218,7 +4227,8 @@ Install seatd/logind or run as root (or set BCON_BACKEND=vt when root). Error: {
                 }, text_shaper.as_mut(), &font_data);
             }
 
-            let active_uid = term.logged_in_uid();
+            // Reading the owner of the process is too slow for every frame.
+            let active_uid = if is_root && !ui.toasts.is_empty() { term.logged_in_uid() } else { None };
             let toasts: Vec<_> = ui.toasts.iter().rev()
                 .filter(|t| !is_root || t.owner.is_none() || t.owner == active_uid).take(3).collect();
             let progress = term.progress.visible();
