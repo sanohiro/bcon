@@ -30,6 +30,12 @@ class Font:
         if len({v[0] for v in self.shapes.values()}) < 85 or len(set(self.japanese + self.kana) - {0}) < 14:
             raise AssertionError("Check the calibration frame, font and grid geometry")
 
+    def plain_prefix(self, image, word, row):
+        # Fixed, unstyled fixtures can compare calibrated masks exactly.
+        # A fuzzy match can accept row38 while waiting for row39.
+        im = image.convert("L")
+        return all(cell(im, x, row) == self.shapes[c][0] for x, c in enumerate(word))
+
     def numbered_rows(self, image, first, rows=37):
         # Similar digits can both pass the fuzzy word matcher. Require the
         # expected digit to be the closest match in every column and row.

@@ -646,10 +646,17 @@ class Guest:
             # Both keyboard and mouse navigation must reach the emitting
             # pane without sending Enter or a mouse report to either PTY.
             self.keys("ctrl+shift+left ctrl+shift+n")
-            self.expect("notification-target", lambda im: im.crop((850, 100, 970, 300)).getbbox())
-            self.keys("ret k ctrl+shift+left ctrl+shift+n")
+            def panel_visible(im):
+                return im.crop((850, 100, 970, 300)).getbbox() is not None
+
+            self.expect("notification-target", panel_visible)
+            self.key("ret")
+            self.expect("notification-accepted", lambda im: not panel_visible(im))
+            self.keys("k ctrl+shift+left ctrl+shift+n")
+            self.expect("notification-click", panel_visible)
             self.pointer(880, 49, "left")
             self.pointer(880, 49, "left", False)
+            self.expect("notification-clicked", lambda im: not panel_visible(im))
             self.keys("m")
             self.keys("ctrl+shift+left a")
             self.shell("timeout 10 sh -c 'until test -e split-drag.focused; do sleep .1; done'")
@@ -675,12 +682,12 @@ class Guest:
         elif name == "scroll-cache":
             def shifted(i):
                 self.shell(f"touch shift-{i}")
-                self.expect(f"shift-{i}", lambda im: self.font.find(im, f"row{i}", [36]) == (0, 36))
+                self.expect(f"shift-{i}", lambda im: self.font.plain_prefix(im, f"row{i}", 36))
 
             def allocations():
                 return int(self.shell("grep -c 'FBO created:' bcon.log || true"))
 
-            self.expect(name, lambda im: self.font.find(im, "row36", [36]) == (0, 36))
+            self.expect(name, lambda im: self.font.plain_prefix(im, "row36", 36))
             for i in range(37, 40):
                 shifted(i)
             before = self.frame("before-idle")
@@ -703,7 +710,7 @@ class Guest:
             self.words(name, "line")
             for n, row in enumerate((16, 16, 16, 16, 2, 29, 28, 28)):
                 self.shell(f"touch edit-{n}")
-                self.expect(f"edit-{n}", lambda im: self.font.find(im, f"edit{n}", [row]) == (0, row))
+                self.expect(f"edit-{n}", lambda im: self.font.plain_prefix(im, f"edit{n}", row))
             partial = self.frame("edited")
             self.shell("touch repaint && timeout 5 sh -c 'until test -e repaint.done; do sleep .02; done'")
             time.sleep(.2)
