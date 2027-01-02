@@ -5557,7 +5557,7 @@ Install seatd/logind or run as root (or set BCON_BACKEND=vt when root). Error: {
                             pointer.position = (col, row, pixels);
                             if term.send_mouse_press(
                                 *button as u8 | mouse_mods.bits(), col, row, pixels,
-                            ).is_ok() && term.grid.modes.mouse_mode != terminal::grid::MouseMode::X10 {
+                            ).unwrap_or(false) {
                                 pointer.held.retain(|held| held != button);
                                 pointer.held.push(*button);
                             }

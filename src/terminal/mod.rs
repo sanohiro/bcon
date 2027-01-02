@@ -1322,6 +1322,9 @@ macro_rules! performer {
     };
 }
 
+/// Last cell that two UTF-8 bytes can express in mouse mode 1005
+const MAX_UTF8_MOUSE_CELL: usize = 2014;
+
 impl Terminal {
     /// Initialize terminal and spawn shell
     #[cfg(test)]
@@ -3868,6 +3871,7 @@ impl Terminal {
     /// col, row: 0-indexed cell coordinates
     /// pixel_coords: optional (px, py) pixel coordinates for SGR-Pixels mode (1016)
     /// press: true for press (M), false for release (m) in SGR mode
+    /// Returns whether the format can express the position
     fn send_mouse_event(
         &self,
         cb: u8,
@@ -3875,7 +3879,7 @@ impl Terminal {
         row: usize,
         pixel_coords: Option<(u32, u32)>,
         press: bool,
-    ) -> Result<()> {
+    ) -> Result<bool> {
         if self.grid.modes.mouse_sgr_pixels {
             // SGR-Pixels mode (1016): use pixel coordinates with SGR format
             let (px, py) = pixel_coords.unwrap_or_else(|| {
@@ -3913,43 +3917,46 @@ impl Terminal {
             ))?;
         } else if self.grid.modes.mouse_utf8 {
             // Mode 1005 uses one or two UTF-8 bytes per field, including Cb.
-            if col.max(row) > 2014 { return Ok(()); }
+            if col.max(row) > MAX_UTF8_MOUSE_CELL { return Ok(false); }
             let coord = |v: usize| char::from_u32(v as u32 + 33).unwrap();
             let button = char::from_u32(u32::from(cb) + 32).unwrap();
             self.write_mouse_report(format_args!("\x1b[M{button}{}{}", coord(col), coord(row)))?;
         } else {
             // One byte per coordinate. Cells it cannot express are not
             // reported: a click must not act on another cell.
-            let (Ok(cx), Ok(cy)) = (u8::try_from(col.saturating_add(33)), u8::try_from(row.saturating_add(33))) else { return Ok(()) };
+            let (Ok(cx), Ok(cy)) = (u8::try_from(col.saturating_add(33)), u8::try_from(row.saturating_add(33))) else { return Ok(false) };
             let bytes = [0x1b, b'[', b'M', cb + 32, cx, cy];
             trace!("Mouse event → PTY (X10): cb={} col={} row={}", cb, col, row);
             self.pty.write(&bytes)?;
         }
-        Ok(())
+        Ok(true)
     }
 
     /// Send mouse button press event to PTY
     /// button: xterm button code, including wheel pulses and side buttons
     /// col, row: 0-indexed cell coordinates
     /// pixel_coords: optional (px, py) for SGR-Pixels mode (1016)
+    /// Returns whether the program now expects a release
     pub fn send_mouse_press(
         &self,
         button: u8,
         col: usize,
         row: usize,
         pixel_coords: Option<(u32, u32)>,
-    ) -> Result<()> {
+    ) -> Result<bool> {
         if self.grid.modes.mouse_mode == grid::MouseMode::None {
-            return Ok(());
+            return Ok(false);
         }
         let button = if self.grid.modes.mouse_mode == grid::MouseMode::X10 {
             // X10 has neither modifier bits nor wheel/extended buttons.
             let code = button & !0x1c;
-            if code > 2 { return Ok(()); }
+            if code > 2 { return Ok(false); }
             code
         } else { button };
         self.grid.last_motion_report.set(None);
-        self.send_mouse_event(button, col, row, pixel_coords, true)
+        let sent = self.send_mouse_event(button, col, row, pixel_coords, true)?;
+        // X10 never reports the release.
+        Ok(sent && self.grid.modes.mouse_mode != grid::MouseMode::X10)
     }
 
     /// Send mouse button release event to PTY
@@ -3969,11 +3976,15 @@ impl Terminal {
 
         if self.grid.modes.mouse_sgr || self.grid.modes.mouse_sgr_pixels {
             // SGR/SGR-Pixels format uses original button with lowercase 'm'
-            self.send_mouse_event(button, col, row, pixel_coords, false)
+            self.send_mouse_event(button, col, row, pixel_coords, false)?;
         } else {
-            // Normal format: button 3 means release
-            self.send_mouse_event(3 | (button & 0x1c), col, row, None, true)
+            // Normal format: button 3 means release. End a drag even where
+            // the format cannot express the position.
+            let last = if self.grid.modes.mouse_urxvt { usize::MAX }
+                else if self.grid.modes.mouse_utf8 { MAX_UTF8_MOUSE_CELL } else { 222 };
+            self.send_mouse_event(3 | (button & 0x1c), col.min(last), row.min(last), None, true)?;
         }
+        Ok(())
     }
 
     /// Send mouse move event to PTY (in ButtonEvent/AnyEvent mode)
@@ -4005,7 +4016,8 @@ impl Terminal {
         if !self.motion_report_changed((x, y, cb)) {
             return Ok(());
         }
-        self.send_mouse_event(cb, col, row, pixel_coords, true)
+        self.send_mouse_event(cb, col, row, pixel_coords, true)?;
+        Ok(())
     }
 
     fn motion_report_changed(&self, report: (usize, usize, u8)) -> bool {
@@ -8377,11 +8389,22 @@ mod review_regression_tests {
             feed(&mut t, mode);
             sink.set_len(0).unwrap();
             sink.rewind().unwrap();
-            t.send_mouse_press(0, col, row, None).unwrap();
+            assert_eq!(t.send_mouse_press(0, col, row, None).unwrap(), !expected.is_empty());
             let mut sent = Vec::new();
             sink.rewind().unwrap();
             sink.read_to_end(&mut sent).unwrap();
             assert_eq!(sent, expected, "{col},{row}");
+        }
+        // A drag that leaves the range still ends.
+        for (mode, expected) in [(b"\x1b[?1006l".as_slice(), "\x1b[M#\u{7ff}#".as_bytes()), (b"\x1b[?1005l", b"\x1b[M#\xff#")] {
+            feed(&mut t, mode);
+            sink.set_len(0).unwrap();
+            sink.rewind().unwrap();
+            t.send_mouse_release(0, 3000, 2, None).unwrap();
+            let mut sent = Vec::new();
+            sink.rewind().unwrap();
+            sink.read_to_end(&mut sent).unwrap();
+            assert_eq!(sent, expected);
         }
     }
 
