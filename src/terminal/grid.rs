@@ -1851,6 +1851,26 @@ impl std::ops::DerefMut for Row {
 
 /// Plain cells with these characters. Columns of other symbols hold bytes
 /// above ASCII and become spaces until their span is applied.
+// On x86 copying a complete template is faster than separate field
+// stores. On ARM keep the smaller table of inline strings.
+#[cfg(target_arch = "x86_64")]
+fn ascii_cells(bytes: &[u8]) -> Vec<Cell> {
+    static PLAIN: std::sync::LazyLock<[Cell; 128]> = std::sync::LazyLock::new(|| {
+        std::array::from_fn(|i| Cell {
+            grapheme: ASCII_TEXT[i].clone(), width: 1, hyperlink: None,
+            fg: Color::Default, bg: Color::Default, attrs: CellAttrs::empty(),
+            underline_style: UnderlineStyle::None, underline_color: None,
+        })
+    });
+    let table = &*PLAIN;
+    bytes.iter().map(|&byte| {
+        let byte = if byte.is_ascii() { byte } else { b' ' };
+        // SAFETY: all cells in the table have inline text and no hyperlink.
+        unsafe { std::ptr::read(&table[usize::from(byte)]) }
+    }).collect()
+}
+
+#[cfg(not(target_arch = "x86_64"))]
 fn ascii_cells(bytes: &[u8]) -> Vec<Cell> {
     let mut cells: Vec<Cell> = Vec::with_capacity(bytes.len());
     for (slot, &byte) in cells.spare_capacity_mut().iter_mut().zip(bytes) {
@@ -1873,6 +1893,15 @@ fn ascii_cells(bytes: &[u8]) -> Vec<Cell> {
     // SAFETY: the loop initialized one cell for each byte.
     unsafe { cells.set_len(bytes.len()); }
     cells
+}
+
+#[test]
+fn expanded_ascii_matches_plain_cells() {
+    let bytes: Vec<_> = (0..=255).collect();
+    for (cell, b) in ascii_cells(&bytes).into_iter().zip(bytes) {
+        let ch = if b.is_ascii() { char::from(b) } else { ' ' };
+        assert_eq!(cell, Cell { grapheme: char_to_smolstr(ch), ..Cell::empty() });
+    }
 }
 
 /// Blank whole cells in place.
@@ -3438,6 +3467,33 @@ impl Grid {
         Some((color, pos))
     }
 
+    /// Attribute codes shared by the complete VT parser and the run writer.
+    #[inline]
+    pub(super) fn sgr_attr(&mut self, code: u16) {
+        match code {
+            1 => self.set_attr(CellAttrs::BOLD),
+            2 => self.set_attr(CellAttrs::DIM),
+            3 => self.set_attr(CellAttrs::ITALIC),
+            4 => self.set_underline_style(UnderlineStyle::Single),
+            5 => self.set_attr(CellAttrs::BLINK),
+            7 => self.set_attr(CellAttrs::INVERSE),
+            8 => self.set_attr(CellAttrs::HIDDEN),
+            9 => self.set_attr(CellAttrs::STRIKE),
+            21 => self.clear_attr(CellAttrs::BOLD),
+            22 => {
+                self.clear_attr(CellAttrs::BOLD);
+                self.clear_attr(CellAttrs::DIM);
+            }
+            23 => self.clear_attr(CellAttrs::ITALIC),
+            24 => self.set_underline_style(UnderlineStyle::None),
+            25 => self.clear_attr(CellAttrs::BLINK),
+            27 => self.clear_attr(CellAttrs::INVERSE),
+            28 => self.clear_attr(CellAttrs::HIDDEN),
+            29 => self.clear_attr(CellAttrs::STRIKE),
+            _ => {}
+        }
+    }
+
     /// Ground-state shortcut for common log colors. Consume only complete
     /// SGR sequences, leaving all other CSI syntax to the VT parser.
     pub(super) fn simple_sgr(&mut self, bytes: &[u8]) -> usize {
@@ -3445,12 +3501,28 @@ impl Grid {
         match params {
             [b'm', ..] => { self.reset_attrs(); 3 }
             [b'0', b'm', ..] => { self.reset_attrs(); 4 }
+            [code @ (b'1'..=b'5' | b'7'..=b'9'), b'm', ..] => {
+                self.sgr_attr(u16::from(code - b'0'));
+                4
+            }
+            [b'2', code @ (b'1'..=b'5' | b'7'..=b'9'), b'm', ..] => {
+                self.sgr_attr(20 + u16::from(code - b'0'));
+                5
+            }
             [b'3', color @ b'0'..=b'7', b'm', ..] => {
                 self.set_fg(Color::Indexed(color - b'0'));
                 5
             }
             [b'4', color @ b'0'..=b'7', b'm', ..] => {
                 self.set_bg(Color::Indexed(color - b'0'));
+                5
+            }
+            [b'1', b'0', color @ b'0'..=b'7', b'm', ..] => {
+                self.set_bg(Color::Indexed(8 + color - b'0'));
+                6
+            }
+            [b'9', color @ b'0'..=b'7', b'm', ..] => {
+                self.set_fg(Color::Indexed(8 + color - b'0'));
                 5
             }
             [b'3', b'9', b'm', ..] => { self.set_fg(Color::Default); 5 }
@@ -3642,7 +3714,7 @@ impl Grid {
         used
     }
 
-    /// Extend a printable run on the current row. Leave wrap, wide-cell
+    /// Consume printable ASCII and interleaved SGR, returning bytes consumed. Leave wrap, wide-cell
     /// repair, charset mapping and other side effects to put_char.
     pub(super) fn put_ascii_prefix(&mut self, bytes: &[u8]) -> usize {
         let charset = if self.active_charset == 0 { self.charset_g0 } else { self.charset_g1 };
@@ -3654,7 +3726,6 @@ impl Grid {
         let Some((row, start)) = self.cell_index(self.cursor_row, self.cursor_col) else { return 0 };
         let end = start + (self.cols - self.cursor_col).min(bytes.len());
         let target = &mut self.cells[row];
-        let mut written = 0;
         // The common append case has no trailing background to reopen.
         // A successful open_fill removes the only span past start and
         // already checks that no link extends beyond it.
@@ -3663,24 +3734,45 @@ impl Grid {
             fill = target.open_fill(start);
             fill.is_some()
         } {
-            let run = &bytes[..end - start];
-            written = printable_prefix(run);
-            target.write_ascii(start, &run[..written], &self.pen);
-            if let Some(link) = self.current_hyperlink.as_ref().filter(|_| written != 0) {
-                target.link(start, start + written, link);
+            // A plain SGR changes only the pen. Keep the same row open
+            // across color changes, including a trailing background fill.
+            let len = printable_prefix(&bytes[..end - start]);
+            target.write_ascii(start, &bytes[..len], &self.pen);
+            let mut used = len;
+            let mut col = start + len;
+            let mut last = len;
+            while col < self.cols && bytes.get(used) == Some(&0x1b) {
+                let sgr = self.simple_sgr(&bytes[used..]);
+                if sgr == 0 { break; }
+                used += sgr;
+                let rest = &bytes[used..];
+                if !matches!(rest.first(), Some(b' '..=b'~')) { break; }
+                let len = printable_prefix(&rest[..rest.len().min(self.cols - col)]);
+                self.cells[row].write_ascii(col, &rest[..len], &self.pen);
+                col += len;
+                used += len;
+                last = used;
             }
-            target.close_fill(start + written, fill);
-        } else {
-            let run = printable_prefix(&bytes[..end - start]);
-            let (pen, link) = (self.pen.clone(), &self.current_hyperlink);
-            let linked = link.is_some();
-            for (cell, &byte) in target.edit(start..start + run).iter_mut().zip(bytes) {
-                if cell.width != 1 { break; }
-                set_ascii_text(&mut cell.grapheme, byte);
-                cell.set_pen(&pen);
-                if linked || cell.hyperlink.is_some() { cell.hyperlink = link.clone(); }
-                written += 1;
+            self.last_char = bytes[last - 1] as char;
+            let target = &mut self.cells[row];
+            if let Some(link) = self.current_hyperlink.as_ref() {
+                target.link(start, col, link);
             }
+            target.close_fill(col, fill);
+            self.cursor_col = col;
+            self.mark_edited(row);
+            return used;
+        }
+        let mut written = 0;
+        let run = printable_prefix(&bytes[..end - start]);
+        let (pen, link) = (self.pen.clone(), &self.current_hyperlink);
+        let linked = link.is_some();
+        for (cell, &byte) in target.edit(start..start + run).iter_mut().zip(bytes) {
+            if cell.width != 1 { break; }
+            set_ascii_text(&mut cell.grapheme, byte);
+            cell.set_pen(&pen);
+            if linked || cell.hyperlink.is_some() { cell.hyperlink = link.clone(); }
+            written += 1;
         }
         if written != 0 {
             self.last_char = bytes[written - 1] as char;

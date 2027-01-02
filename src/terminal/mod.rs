@@ -5507,6 +5507,8 @@ mod animation_tests {
     #[test]
     fn sgr_colors_match_bytewise_parsing_at_every_split() {
         for params in [
+            "1", "2", "3", "4", "5", "7", "8", "9", "21", "22", "23", "24", "25", "27", "28", "29",
+            "90", "97", "100", "107", "98", "108",
             "40", "47", "39", "49", "44;1", "48",
             "38;2;0;32;255", "48;2;255;004;1", "38;5;0", "48;5;255",
             "38;2;256;3;4", "48;5;999", "38;2;;1;2", "38;5;0001",
@@ -5514,7 +5516,7 @@ mod animation_tests {
             "", ";", "01;34", "0;1;4;97;104", "22;39", "3;58;5;9;4", "2;53;9;7;5", "21;27;", "1;4:3;32", "0001",
             "38;5", "38;5;300;1", "1;1;1;1;1;1;1;1;1;1;1;1;1;1;1;3", "1;1;1;1;1;1;1;1;1;1;1;1;1;1;1;1;3",
         ] {
-            let data = format!("\x1b[1;31;42mA\x1b[{params}m日Z");
+            let data = format!("\x1b[1;31;42mAB\x1b[{params}mXY日Z");
             let run = |parts: &[&[u8]]| {
                 let mut term = Terminal::for_test(8, 2);
                 for part in parts { feed_output(&mut term, part); }
@@ -5533,6 +5535,10 @@ mod animation_tests {
     fn mixed_pty_reads_match_single_byte_delivery() {
         // Exercise both the bulk paths and transitions between protocols.
         let data = concat!(
+            // Keep a protected hyperlink across SGR changes over a background
+            // fill. Repeat the last printable byte across the right margin.
+            "\x1b[44m\x1b[K\x1b[1\"q\x1b]8;;https://example.org\x07",
+            "ab\x1b[91mCD\x1b[4mEF\x1b[24mgh\x1b[0m\x1b[4b\x1b]8;;\x07\x1b[0\"q\r\n",
             "\x1b[?9h\x1b[?9$p\x1b[?1000h\x1b[?9$p\x1b[?1000$p",
             "\x1b]7;kitty-shell-cwd:///日本;%20?#\x1b\\",
             "\x1b]8;;https://example.org\x07\x1b[32mlink\x1b[39m\x1b]8;;\x1b\\",

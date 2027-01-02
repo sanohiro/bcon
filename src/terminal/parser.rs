@@ -1261,24 +1261,25 @@ impl<'a> Performer<'a> {
     pub(super) fn short_csi(&mut self, bytes: &[u8]) -> usize {
         let [0x1b, b'[', rest @ ..] = bytes else { return 0 };
         let mut params = [0u16; 16];
-        let (mut index, mut digits) = (0, 0);
-        for (i, &byte) in rest.iter().enumerate() {
-            match byte {
-                b'0'..=b'9' if digits < 4 => {
-                    params[index] = params[index] * 10 + u16::from(byte - b'0');
-                    digits += 1;
-                }
-                b';' if index + 1 < params.len() => {
-                    index += 1;
-                    digits = 0;
-                }
-                b'm' => {
-                    self.apply_sgr(params[..=index].chunks(1));
-                    return i + 3;
-                }
-                _ if self.grid.simple_csi(byte, &params[..=index]) => return i + 3,
+        let mut pos = 0;
+        for index in 0..params.len() {
+            let mut value = 0u16;
+            let start = pos;
+            while let Some(byte @ b'0'..=b'9') = rest.get(pos) {
+                if pos - start == 4 { return 0; }
+                value = value * 10 + u16::from(byte - b'0');
+                pos += 1;
+            }
+            params[index] = value;
+            let Some(&action) = rest.get(pos) else { return 0 };
+            pos += 1;
+            match action {
+                b';' => continue,
+                b'm' => self.apply_sgr(params[..=index].chunks(1)),
+                _ if self.grid.simple_csi(action, &params[..=index]) => {}
                 _ => return 0,
             }
+            return pos + 2;
         }
         0
     }
@@ -1294,25 +1295,7 @@ impl<'a> Performer<'a> {
             let code = param[0];
             match code {
                 0 => self.grid.reset_attrs(),
-                1 => self.grid.set_attr(CellAttrs::BOLD),
-                2 => self.grid.set_attr(CellAttrs::DIM),
-                3 => self.grid.set_attr(CellAttrs::ITALIC),
-                4 => self.grid.set_underline_style(UnderlineStyle::Single),
-                5 => self.grid.set_attr(CellAttrs::BLINK),
-                7 => self.grid.set_attr(CellAttrs::INVERSE),
-                8 => self.grid.set_attr(CellAttrs::HIDDEN),
-                9 => self.grid.set_attr(CellAttrs::STRIKE),
-                21 => self.grid.clear_attr(CellAttrs::BOLD),
-                22 => {
-                    self.grid.clear_attr(CellAttrs::BOLD);
-                    self.grid.clear_attr(CellAttrs::DIM);
-                }
-                23 => self.grid.clear_attr(CellAttrs::ITALIC),
-                24 => self.grid.set_underline_style(UnderlineStyle::None),
-                25 => self.grid.clear_attr(CellAttrs::BLINK),
-                27 => self.grid.clear_attr(CellAttrs::INVERSE),
-                28 => self.grid.clear_attr(CellAttrs::HIDDEN),
-                29 => self.grid.clear_attr(CellAttrs::STRIKE),
+                1..=5 | 7..=9 | 21..=25 | 27..=29 => self.grid.sgr_attr(code),
                 // Foreground color (standard 8 colors)
                 30..=37 => self.grid.set_fg(Color::Indexed((code - 30) as u8)),
                 38 => {
