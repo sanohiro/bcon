@@ -35,7 +35,10 @@ mod pane_view;
 mod session;
 mod terminal;
 mod screenshot;
+mod ui;
 mod utils;
+use ui::bindings::{Bindings, KeyTable};
+use ui::keys::*;
 use utils::background::Background;
 
 use anyhow::{anyhow, Context, Result};
@@ -531,454 +534,6 @@ fn new_term_setup(
     tab_mgr.resize_terminals_to_rects(cell_w, cell_h);
 }
 
-// Both startup and live reload build a complete binding set before installing it.
-macro_rules! bindings {
-    ($($action:ident),* $(,)?) => {
-        struct Bindings {
-            $($action: config::ParsedKeybinds,)*
-            swap: [(pane::NavDirection, config::ParsedKeybinds); 4],
-        }
-
-        impl Bindings {
-            /// Whether any action has this key
-            fn matches(&self, key: &input::evdev::RawKeyEvent) -> bool {
-                $(key.matches_binding(&self.$action))||* || self.swap.iter().any(|(_, keys)| key.matches_binding(keys))
-            }
-
-            fn new(keys: &config::KeybindConfig) -> Self {
-                use config::ParsedKeybinds;
-                use pane::NavDirection::*;
-                // Exhaustive so new config actions cannot be silently omitted.
-                // DisplayKeys handles hold durations and pending releases.
-                let config::KeybindConfig {
-                    $($action,)*
-                    swap_left, swap_right, swap_up, swap_down,
-                    display_next: _, display_restore: _, display_safe: _,
-                } = keys;
-                Self {
-                    $($action: ParsedKeybinds::parse($action),)*
-                    swap: [
-                        (Left, ParsedKeybinds::parse(swap_left)),
-                        (Right, ParsedKeybinds::parse(swap_right)),
-                        (Up, ParsedKeybinds::parse(swap_up)),
-                        (Down, ParsedKeybinds::parse(swap_down)),
-                    ],
-                }
-            }
-        }
-    };
-}
-
-bindings! {
-    copy, copy_last_output, copy_path, hints, paste, paste_single_line, screenshot, search,
-    copy_mode, font_increase, font_decrease, font_reset, previous_prompt,
-    next_prompt, scroll_up, scroll_down, select_left, select_right,
-    select_up, select_down, select_home, select_end, reset_terminal,
-    ime_toggle, notification_panel, notification_mute, split_right, split_down,
-    detach_pane, join_tab_right, join_tab_down,
-    close_pane, swap_pane, toggle_split_orientation, equalize_splits, clear_history, history_file, pane_left, pane_right, pane_up,
-    pane_down, resize_left, resize_right, resize_up, resize_down,
-    zoom_pane, new_tab, close_tab, next_tab, prev_tab, select_tab, rename_tab, toggle_last_tab, toggle_last_pane, move_tab_left, move_tab_right,
-}
-
-/// The keys of `[key_tables.NAME]`, which replace the others after a prefix
-struct KeyTable {
-    enter: config::ParsedKeybinds,
-    once: bool,
-    keys: Bindings,
-    /// The plain arrows swap panes, so the pane navigation keys do too
-    arrows_swap: bool,
-    /// Shown while the table is active, in the order of the file
-    help: Vec<String>,
-}
-
-impl KeyTable {
-    fn load(cfg: &config::Config) -> Vec<Self> {
-        cfg.key_tables.iter().filter_map(|(name, table)| {
-            let keys = table.keybinds().ok()?;
-            let entries = keys.entries();
-            let help = table.actions().filter_map(|action| {
-                let keys: Vec<_> = entries[action].iter().map(String::as_str).filter(|key| !key.is_empty()).collect();
-                let digits = keys.len() > 2 && keys.iter().zip('1'..='9').filter(|(key, digit)| key.starts_with(*digit) && key.len() == 1).count() == keys.len();
-                let keys = if digits { format!("1-{}", keys.len()) } else { keys.join("/") };
-                (!keys.is_empty()).then(|| format!("{keys}:{}", action.replace('_', " ")))
-            });
-            Some(Self {
-                enter: config::ParsedKeybinds::parse(&table.enter),
-                once: table.once, keys: Bindings::new(&keys),
-                arrows_swap: ["left", "right", "up", "down"].iter().all(|arrow|
-                    entries[&format!("swap_{arrow}")].iter().any(|key| key.eq_ignore_ascii_case(arrow))),
-                help: std::iter::once(format!("[{name}] Esc:exit")).chain(help).collect(),
-            })
-        }).collect()
-    }
-
-    /// Direction to swap panes for a key that the table itself does not list.
-    fn swap_choice(&self, key: &input::evdev::RawKeyEvent, shortcuts: &Bindings) -> Option<pane::NavDirection> {
-        (self.arrows_swap && !self.keys.matches(key) && !key.matches_binding(&self.enter))
-            .then(|| shortcuts.swap_choice(key)).flatten()
-    }
-
-    /// Accept the keys of the table while the modifiers of the prefix are
-    /// still held, so that a quick hand need not wait.
-    fn forget_held_prefix(&self, key: &mut input::evdev::RawKeyEvent) {
-        let held = self.enter.bindings.iter()
-            .any(|enter| (enter.ctrl, enter.shift, enter.alt) == (key.mods_ctrl, key.mods_shift, key.mods_alt));
-        if !held || key.matches_binding(&self.enter) || self.keys.matches(key)
-            || input::evdev::check_vt_switch(key).is_some() { return; }
-        let plain = input::evdev::RawKeyEvent { mods_ctrl: false, mods_shift: false, mods_alt: false, ..key.clone() };
-        if self.keys.matches(&plain) { *key = plain; }
-    }
-}
-
-#[test]
-fn a_key_table_accepts_keys_while_the_prefix_is_held() {
-    let tables = KeyTable::load(&config::Config::default());
-    let press = |keycode, (mods_ctrl, mods_shift, mods_alt)| {
-        let mut key = input::evdev::RawKeyEvent {
-            alternate: None, keypad: None, num_lock: false, mods_super: false, repeat_chord_changed: false,
-            keycode, action: input::KeyAction::Press, time_usec: 0, keysym: 0, xkb_state: 0, locks: 0, utf8: "".into(),
-            is_press: true, mods_ctrl, mods_shift, mods_alt,
-        };
-        tables[0].forget_held_prefix(&mut key);
-        (tables[0].keys.matches(&key), key.matches_binding(&tables[0].enter))
-    };
-    let held = (true, true, false);
-    assert_eq!(press(19, (false, false, false)), (true, false));
-    assert_eq!(press(19, held), (true, false), "r");
-    assert_eq!(press(25, held), (false, true), "the prefix again, not p");
-    assert_eq!(press(19, (true, false, false)), (false, false), "Ctrl+R");
-    assert_eq!(press(16, held), (false, false), "q is not in the table");
-    assert_eq!(press(6, held), (true, false), "5 selects a tab");
-    assert!(tables[0].help.iter().any(|entry| entry == "1-9:select tab"));
-}
-
-/// `Ctrl+Shift+P` and a direction swap panes as in 1.x.
-#[test]
-fn the_built_in_key_table_keeps_the_directions_for_swapping() {
-    use pane::NavDirection::*;
-    use xkbcommon::xkb::keysyms;
-    let table = &KeyTable::load(&config::Config::default())[0];
-    let choice = |keys: &config::KeybindConfig, keycode, keysym, held| {
-        let key = input::evdev::RawKeyEvent {
-            alternate: None, keypad: None, num_lock: false, mods_super: false, repeat_chord_changed: false,
-            keycode, action: input::KeyAction::Press, time_usec: 0, keysym, xkb_state: 0, locks: 0, utf8: "".into(),
-            is_press: true, mods_ctrl: held, mods_shift: held, mods_alt: false,
-        };
-        table.swap_choice(&key, &Bindings::new(keys)).or_else(||
-            table.keys.swap.iter().find(|(_, keys)| key.matches_binding(keys)).map(|(direction, _)| *direction))
-    };
-    let (default, vim) = (config::KeybindConfig::default(), config::KeybindConfig::vim_preset());
-    for held in [false, true] {
-        for (code, sym, direction) in [(105, keysyms::KEY_Left, Left), (106, keysyms::KEY_Right, Right),
-                                       (103, keysyms::KEY_Up, Up), (108, keysyms::KEY_Down, Down)] {
-            assert_eq!(choice(&default, code, sym, held), Some(direction));
-        }
-        for (code, sym, direction) in [(35, keysyms::KEY_h, Left), (38, keysyms::KEY_l, Right),
-                                       (37, keysyms::KEY_k, Up), (36, keysyms::KEY_j, Down)] {
-            assert_eq!(choice(&vim, code, sym, held), Some(direction));
-            assert_eq!(choice(&default, code, sym, held), None);
-        }
-        assert_eq!(choice(&vim, 19, keysyms::KEY_r, held), None);
-    }
-    // The chord for moving between panes wins over the plain key of the table.
-    let keys = config::KeybindConfig { pane_down: vec!["ctrl+shift+n".into()], ..default };
-    assert_eq!(choice(&keys, 49, keysyms::KEY_N, true), Some(Down));
-    assert_eq!(choice(&keys, 49, keysyms::KEY_n, false), None);
-}
-
-/// Arrange the help of a key table: on one line if it fits, otherwise in columns.
-fn help_lines(help: &[String], cols: usize, max_lines: usize) -> Vec<String> {
-    use unicode_width::UnicodeWidthStr;
-    let line = help.join("  ");
-    if line.width() <= cols { return vec![line]; }
-    let width = help.iter().map(|entry| entry.width()).max().unwrap_or(0) + 2;
-    let mut lines: Vec<String> = help.chunks(((cols + 2) / width).max(1)).map(|entries| {
-        let mut line = String::new();
-        for entry in entries {
-            line += entry;
-            line.extend(std::iter::repeat_n(' ', width - entry.width()));
-        }
-        truncate_to_width(line.trim_end(), cols)
-    }).collect();
-    if lines.len() > max_lines.max(1) {
-        lines.truncate(max_lines.max(1));
-        if let Some(last) = lines.last_mut() { *last = truncate_to_width(&format!("{last}  …"), cols); }
-    }
-    lines
-}
-
-#[test]
-fn key_table_help_wraps_into_columns() {
-    let help: Vec<String> = ["[panes] Esc:exit", "h/left:pane left", "日:new tab", "x:close tab"].map(Into::into).into();
-    assert_eq!(help_lines(&help, 80, 9), ["[panes] Esc:exit  h/left:pane left  日:new tab  x:close tab"]);
-    assert_eq!(help_lines(&help, 40, 9), ["[panes] Esc:exit  h/left:pane left", "日:new tab        x:close tab"]);
-    assert_eq!(help_lines(&help, 12, 2), ["[panes] Esc…", "h/left:pane…"]);
-    assert_eq!(help_lines(&help, 30, 2), ["[panes] Esc:exit", "h/left:pane left  …"]);
-}
-
-impl Bindings {
-    /// Direction chosen at the swap prompt. Arrows always work. The pane
-    /// navigation keys work too, with or without their modifiers, so a
-    /// preset keeps one set of direction keys.
-    fn swap_choice(&self, key: &input::evdev::RawKeyEvent) -> Option<pane::NavDirection> {
-        use pane::NavDirection::*;
-        use xkbcommon::xkb::keysyms;
-        if !key.mods_alt && !key.mods_super {
-            match key.keysym {
-                keysyms::KEY_Left => return Some(Left),
-                keysyms::KEY_Right => return Some(Right),
-                keysyms::KEY_Up => return Some(Up),
-                keysyms::KEY_Down => return Some(Down),
-                _ => {}
-            }
-        }
-        let panes = [(Left, &self.pane_left), (Right, &self.pane_right),
-                     (Up, &self.pane_up), (Down, &self.pane_down)];
-        panes.iter().find(|(_, keys)| key.matches_binding(keys))
-            .or_else(|| (!key.mods_alt && !key.mods_super).then(|| {
-                panes.iter().find(|(_, keys)| key.binding_codes().any(|code| keys.matches_key(code, key.keysym)))
-            }).flatten())
-            .map(|(direction, _)| *direction)
-    }
-}
-
-#[test]
-fn swap_prompt_accepts_arrows_and_pane_navigation_keys() {
-    use pane::NavDirection::*;
-    use xkbcommon::xkb::keysyms;
-    let key = |keycode, keysym, held| input::evdev::RawKeyEvent {
-        alternate: None, keypad: None, num_lock: false, mods_super: false,
-        repeat_chord_changed: false, keycode, action: input::KeyAction::Press, time_usec: 0,
-        keysym, xkb_state: 0, locks: 0, utf8: "".into(), is_press: true,
-        mods_ctrl: held, mods_shift: held, mods_alt: false,
-    };
-    let arrows = [(105, keysyms::KEY_Left, Left), (106, keysyms::KEY_Right, Right),
-                  (103, keysyms::KEY_Up, Up), (108, keysyms::KEY_Down, Down)];
-    let letters = [(35, keysyms::KEY_h, Left), (38, keysyms::KEY_l, Right),
-                   (37, keysyms::KEY_k, Up), (36, keysyms::KEY_j, Down)];
-    for held in [false, true] {
-        for keys in [config::KeybindConfig::default(), config::KeybindConfig::vim_preset(),
-                     config::KeybindConfig::emacs_preset()] {
-            let bindings = Bindings::new(&keys);
-            for (code, sym, direction) in arrows {
-                assert!(bindings.swap_choice(&key(code, sym, held)) == Some(direction));
-            }
-        }
-        let vim = Bindings::new(&config::KeybindConfig::vim_preset());
-        let default = Bindings::new(&config::KeybindConfig::default());
-        for (code, sym, direction) in letters {
-            assert!(vim.swap_choice(&key(code, sym, held)) == Some(direction));
-            assert!(default.swap_choice(&key(code, sym, held)).is_none());
-        }
-    }
-    // An exact chord wins when two directions share a key.
-    let mut keys = config::KeybindConfig::default();
-    keys.pane_left = vec!["ctrl+a".into()];
-    keys.pane_right = vec!["ctrl+shift+a".into()];
-    let bindings = Bindings::new(&keys);
-    assert!(bindings.swap_choice(&key(30, keysyms::KEY_a, true)) == Some(Right));
-    assert!(bindings.swap_choice(&key(30, keysyms::KEY_a, false)) == Some(Left));
-
-    // Alt-bound pane navigation chords still work at the swap prompt.
-    let mut alt_keys = config::KeybindConfig::default();
-    alt_keys.pane_left = vec!["alt+h".into()];
-    let alt_bindings = Bindings::new(&alt_keys);
-    let mut alt_h = key(35, keysyms::KEY_h, false);
-    alt_h.mods_alt = true;
-    assert_eq!(alt_bindings.swap_choice(&alt_h), Some(Left));
-    let mut alt_left = key(105, keysyms::KEY_Left, false);
-    alt_left.mods_alt = true;
-    assert_eq!(alt_bindings.swap_choice(&alt_left), None);
-}
-
-#[test]
-fn rebuilding_bindings_replaces_overrides_and_clears_unbound_actions() {
-    for mut keys in [
-        config::KeybindConfig::default(),
-        config::KeybindConfig::vim_preset(),
-        config::KeybindConfig::emacs_preset(),
-    ] {
-        assert!(Bindings::new(&keys).copy_last_output.bindings.is_empty());
-        let defaults = Bindings::new(&keys);
-        assert!(defaults.copy_path.bindings.is_empty());
-        assert!(defaults.paste_single_line.bindings.is_empty());
-        assert!(defaults.toggle_last_tab.bindings.is_empty());
-        assert!(defaults.toggle_last_pane.bindings.is_empty());
-        assert!(defaults.move_tab_left.bindings.is_empty());
-        assert!(defaults.move_tab_right.bindings.is_empty());
-        assert!(defaults.toggle_split_orientation.bindings.is_empty());
-        assert!(defaults.equalize_splits.bindings.is_empty());
-        assert!(defaults.clear_history.bindings.is_empty());
-        assert!(defaults.history_file.bindings.is_empty());
-        assert!(defaults.detach_pane.bindings.is_empty());
-        assert!(defaults.join_tab_right.bindings.is_empty());
-        assert!(defaults.join_tab_down.bindings.is_empty());
-        keys.copy_last_output = vec!["ctrl+shift+o".into(), "alt+y".into()];
-        keys.copy.clear();
-        let bindings = Bindings::new(&keys);
-        assert!(bindings.copy.bindings.is_empty());
-        assert!(bindings.copy_last_output.matches(true, true, false, 24, b'o' as u32));
-        assert!(bindings.copy_last_output.matches(false, false, true, 21, b'y' as u32));
-    }
-}
-
-fn write_raw_key(term: &mut terminal::Terminal, raw: &input::evdev::RawKeyEvent) {
-    match raw.action {
-        input::KeyAction::Press => term.grid.keyboard.note_press(raw.keycode),
-        input::KeyAction::Release if !term.grid.keyboard.take_release(raw.keycode) => return,
-        input::KeyAction::Repeat if !term.allows_repeat() => return,
-        _ => {}
-    }
-    write_key(term, raw.keypad.unwrap_or(raw.keysym), &raw.utf8, raw.mods_ctrl,
-        raw.mods_alt, raw.mods_shift, raw.action, raw.alternate, raw.mods_super,
-        raw.num_lock, raw.locks);
-    if raw.action != input::KeyAction::Release { term.note_key(raw.action == input::KeyAction::Repeat); }
-}
-
-fn write_key(
-    term: &mut terminal::Terminal,
-    keysym: u32,
-    utf8: &str,
-    ctrl: bool,
-    alt: bool,
-    shift: bool,
-    action: input::KeyAction,
-    alternate: Option<input::evdev::AlternateKeys>,
-    mods_super: bool,
-    num_lock: bool,
-    locks: u8,
-) {
-    let config = input::KeyboardConfig {
-        application_keypad: term.grid.modes.application_keypad && !num_lock,
-        mods_super,
-        locks,
-        application_cursor_keys: term.grid.modes.application_cursor_keys,
-        delete_sends_del: term.grid.modes.delete_sends_del,
-        backarrow_sends_bs: term.grid.modes.backarrow_sends_bs,
-        linefeed_newline: term.grid.modes.linefeed_newline,
-        modify_other_keys: term.grid.keyboard.modify_other_keys,
-        kitty_flags: term.grid.keyboard.kitty_flags,
-        key_action: action,
-        alternate,
-    };
-    let bytes = input::keysym_to_bytes_with_mods(
-        xkbcommon::xkb::Keysym::new(keysym),
-        utf8,
-        ctrl,
-        alt,
-        shift,
-        &config,
-    );
-    if !bytes.is_empty() {
-        if action != input::KeyAction::Release && !input::is_modifier_keysym(keysym) {
-            term.follow_input();
-        }
-        if term.write_to_pty(&bytes).is_ok() && action != input::KeyAction::Release {
-            latency::sent();
-        }
-    }
-}
-
-fn search_key(term: &mut terminal::Terminal, keysym: u32, utf8: &str, ctrl: bool, shift: bool) {
-    if let Some(ref mut search) = term.search {
-        let submitted = search.submitted;
-
-        match keysym {
-            xkbcommon::xkb::keysyms::KEY_Return | xkbcommon::xkb::keysyms::KEY_KP_Enter if search.naming => {
-                term.tab_name = term.search.take().map(|search| search.query);
-            }
-            xkbcommon::xkb::keysyms::KEY_u | xkbcommon::xkb::keysyms::KEY_U if ctrl && search.naming => search.query.clear(),
-            xkbcommon::xkb::keysyms::KEY_BackSpace if search.naming => { search.query.pop(); }
-            _ if search.naming && (ctrl || keysym != xkbcommon::xkb::keysyms::KEY_Escape) => {
-                if !ctrl { term.append_search_text(utf8); }
-            }
-            // Escape: End search
-            xkbcommon::xkb::keysyms::KEY_Escape => {
-                term.end_search();
-                info!("Search mode ended");
-            }
-            // Enter: Execute search
-            xkbcommon::xkb::keysyms::KEY_Return
-            | xkbcommon::xkb::keysyms::KEY_KP_Enter => {
-                term.submit_search();
-            }
-            xkbcommon::xkb::keysyms::KEY_Up => term.recall_search(true),
-            xkbcommon::xkb::keysyms::KEY_Down => term.recall_search(false),
-            xkbcommon::xkb::keysyms::KEY_i | xkbcommon::xkb::keysyms::KEY_I if ctrl => {
-                search.ignore_case = !search.ignore_case;
-                search.clear_matches();
-            }
-            xkbcommon::xkb::keysyms::KEY_r | xkbcommon::xkb::keysyms::KEY_R if ctrl => {
-                search.regex = !search.regex;
-                search.clear_matches();
-            }
-            xkbcommon::xkb::keysyms::KEY_w | xkbcommon::xkb::keysyms::KEY_W if ctrl => {
-                search.whole_word = !search.whole_word;
-                search.clear_matches();
-            }
-            // Backspace: Delete one character
-            xkbcommon::xkb::keysyms::KEY_BackSpace => {
-                search.query.pop();
-                // Clear matches when query changes
-                search.clear_matches();
-            }
-            // n / N: Move between matches (only after search executed)
-            xkbcommon::xkb::keysyms::KEY_n | xkbcommon::xkb::keysyms::KEY_N
-                if submitted =>
-            {
-                term.navigate_search(shift);
-            }
-            // Normal character: Add to query
-            _ => {
-                if !utf8.is_empty() && !ctrl {
-                    term.append_search_text(utf8);
-                }
-            }
-        }
-    }
-}
-
-#[test]
-fn tab_names_are_edited_in_the_search_bar() {
-    use xkbcommon::xkb::keysyms;
-    let mut term = terminal::Terminal::for_test(20, 3);
-    term.start_naming("old");
-    search_key(&mut term, keysyms::KEY_BackSpace, "", false, false);
-    search_key(&mut term, keysyms::KEY_n, "n", false, false);
-    // Search shortcuts do nothing here.
-    for key in [keysyms::KEY_r, keysyms::KEY_i, keysyms::KEY_w] { search_key(&mut term, key, "", true, false); }
-    for key in [keysyms::KEY_Up, keysyms::KEY_Down] { search_key(&mut term, key, "", false, false); }
-    assert_eq!(term.search.as_ref().unwrap().query, "oln");
-    search_key(&mut term, keysyms::KEY_U, "", true, false);
-    term.append_search_text("作業");
-    search_key(&mut term, keysyms::KEY_Return, "\r", false, false);
-    assert!(term.search.is_none());
-    assert_eq!(term.tab_name.take().as_deref(), Some("作業"));
-    term.start_naming("作業");
-    search_key(&mut term, keysyms::KEY_Escape, "\x1b", false, false);
-    assert!(term.search.is_none() && term.tab_name.is_none());
-}
-
-fn dispatch_key(
-    term: &mut terminal::Terminal,
-    ime: Option<&input::ime::ImeClient>,
-    raw: &input::evdev::RawKeyEvent,
-) -> bool {
-    // Only physical input dispatched to this pane can authorize an OSC 52 reply.
-    // Forward Ctrl+V normally so programs with their own binding still receive it.
-    let paste_key = raw.action != input::KeyAction::Release && raw.mods_ctrl
-        && !raw.mods_alt && !raw.mods_shift
-        && matches!(raw.keysym, xkbcommon::xkb::keysyms::KEY_v | xkbcommon::xkb::keysyms::KEY_V);
-    if let Some(ime) = ime {
-        if !ime.send_key(raw) { return false; }
-    } else {
-        write_raw_key(term, raw);
-    }
-    if paste_key { term.note_paste_key(); }
-    true
-}
-
 /// Drop a pane's IME session when its foreground may no longer use it.
 /// Keys fcitx5 already returned unhandled are the user's own keystrokes and
 /// still go to the terminal; text produced by the input method does not.
@@ -1148,16 +703,6 @@ struct HintPicker {
     hints: hints::Hints,
 }
 
-/// Direction for a configurable text-selection keybind.
-enum SelectionMove {
-    Left,
-    Right,
-    Up,
-    Down,
-    Home,
-    End,
-}
-
 /// Bit for a button in `pointer.forced_local` (0 for buttons never forced).
 fn forced_local_bit(button: input::MouseButton) -> u8 {
     match button {
@@ -1167,58 +712,34 @@ fn forced_local_bit(button: input::MouseButton) -> u8 {
     }
 }
 
-/// Update text selection range for a configured selection keybind.
-/// Returns whether the highlight changed.
-fn handle_selection_key(term: &mut terminal::Terminal, movement: SelectionMove) -> bool {
-    let previous = term.selection;
-    let cols = term.grid.cols();
-    let rows = term.grid.rows();
-    let cur_row = term.grid.cursor_row.saturating_add(term.scroll_offset).min(rows - 1);
-    let cur_col = term.grid.cursor_col.min(cols - 1);
-
-    // Start selection with cursor position as anchor if no selection exists
-    let sel = term.selection.get_or_insert(terminal::Selection {
-        anchor_row: cur_row,
-        anchor_col: cur_col,
-        end_row: cur_row,
-        end_col: cur_col,
-        block: false,
-    });
-
-    match movement {
-        SelectionMove::Left => {
-            if sel.end_col > 0 {
-                sel.end_col -= 1;
-            } else if sel.end_row > 0 && !sel.block {
-                sel.end_row -= 1;
-                sel.end_col = cols.saturating_sub(1);
-            }
+/// Arrange the help of a key table: on one line if it fits, otherwise in columns.
+fn help_lines(help: &[String], cols: usize, max_lines: usize) -> Vec<String> {
+    use unicode_width::UnicodeWidthStr;
+    let line = help.join("  ");
+    if line.width() <= cols { return vec![line]; }
+    let width = help.iter().map(|entry| entry.width()).max().unwrap_or(0) + 2;
+    let mut lines: Vec<String> = help.chunks(((cols + 2) / width).max(1)).map(|entries| {
+        let mut line = String::new();
+        for entry in entries {
+            line += entry;
+            line.extend(std::iter::repeat_n(' ', width - entry.width()));
         }
-        SelectionMove::Right => {
-            if sel.end_col < cols - 1 {
-                sel.end_col += 1;
-            } else if sel.end_row < rows - 1 && !sel.block {
-                sel.end_row += 1;
-                sel.end_col = 0;
-            }
-        }
-        SelectionMove::Up => {
-            sel.end_row = sel.end_row.saturating_sub(1);
-        }
-        SelectionMove::Down => {
-            sel.end_row = (sel.end_row + 1).min(rows - 1);
-        }
-        SelectionMove::Home => {
-            sel.end_col = 0;
-        }
-        SelectionMove::End => {
-            sel.end_col = cols.saturating_sub(1);
-        }
+        truncate_to_width(line.trim_end(), cols)
+    }).collect();
+    if lines.len() > max_lines.max(1) {
+        lines.truncate(max_lines.max(1));
+        if let Some(last) = lines.last_mut() { *last = truncate_to_width(&format!("{last}  …"), cols); }
     }
-    // At the edge of the view the selection may continue off screen.
-    let moved = term.selection != previous;
-    if moved { term.selection_end_moved(); }
-    moved
+    lines
+}
+
+#[test]
+fn key_table_help_wraps_into_columns() {
+    let help: Vec<String> = ["[panes] Esc:exit", "h/left:pane left", "日:new tab", "x:close tab"].map(Into::into).into();
+    assert_eq!(help_lines(&help, 80, 9), ["[panes] Esc:exit  h/left:pane left  日:new tab  x:close tab"]);
+    assert_eq!(help_lines(&help, 40, 9), ["[panes] Esc:exit  h/left:pane left", "日:new tab        x:close tab"]);
+    assert_eq!(help_lines(&help, 12, 2), ["[panes] Esc…", "h/left:pane…"]);
+    assert_eq!(help_lines(&help, 30, 2), ["[panes] Esc:exit", "h/left:pane left  …"]);
 }
 
 /// Truncate a string to fit within `max_cols` display columns.
@@ -1246,37 +767,13 @@ fn ellipsize(text: &mut String, max_cols: usize) {
 }
 
 #[test]
-fn selection_and_titles_use_visible_columns() {
+fn titles_use_visible_columns() {
     assert_eq!(truncate_to_width("ab日", 4), "ab日");
     assert_eq!(truncate_to_width("ab日", 3), "ab…");
     assert_eq!(truncate_to_width("abc", 0), "");
     assert_eq!(truncate_to_width("a👩‍💻bc", 4), "a👩‍💻…");
     assert_eq!(truncate_to_width("a🇯🇵bc", 3), "a…");
     assert_eq!(truncate_to_width("aか\u{3099}bc", 4), "aか\u{3099}…");
-    let mut term = terminal::Terminal::for_test(6, 5);
-    term.scroll_offset = 2;
-    handle_selection_key(&mut term, SelectionMove::End);
-    let sel = term.selection.unwrap();
-    assert_eq!((sel.anchor_row, sel.end_col), (2, 5));
-}
-
-#[test]
-fn selection_keys_keep_text_outside_the_view() {
-    let mut term = terminal::Terminal::test_with_scrollback(5, 2, 10);
-    for line in ["one", "two", "three", "four"] {
-        for ch in line.chars() { term.grid.put_char(ch); }
-        if line != "four" { term.grid.carriage_return(); term.grid.linefeed(); }
-    }
-    term.scroll_back(1);
-    term.selection = Some(terminal::Selection { anchor_row: 0, anchor_col: 0, end_row: 1, end_col: 4, block: false });
-    term.scroll_back(1);
-    assert_eq!(term.get_selection_text(), "two\nthree");
-    // The highlight already reaches the last visible cell.
-    assert!(!handle_selection_key(&mut term, SelectionMove::End));
-    assert_eq!(term.get_selection_text(), "two\nthree");
-    assert!(handle_selection_key(&mut term, SelectionMove::Up));
-    // The end is now the last cell of the first row, before the anchor.
-    assert_eq!(term.get_selection_text(), "\nt");
 }
 
 /// Consecutive successful swaps with the same scene and edit band.
@@ -1306,26 +803,6 @@ fn edit_needs_an_unbroken_history_covering_the_back_buffer() {
     assert!(!reuse);
     let (_, reuse) = EditHistory::next(Some(four), 8, 1);
     assert!(!reuse);
-}
-
-/// Return whether navigation changed the highlighted item.
-fn move_in_list(index: &mut usize, count: usize, steps: isize) -> bool {
-    let next = index.saturating_add_signed(steps).min(count.saturating_sub(1));
-    let changed = next != *index;
-    *index = next;
-    changed
-}
-
-#[test]
-fn list_endpoints_do_not_request_a_frame() {
-    let mut row = 0;
-    assert!(!move_in_list(&mut row, 0, 1));
-    assert!(!move_in_list(&mut row, 3, -1));
-    assert!(move_in_list(&mut row, 3, 10));
-    assert_eq!(row, 2);
-    assert!(!move_in_list(&mut row, 3, 1));
-    assert!(move_in_list(&mut row, 3, -10));
-    assert_eq!(row, 0);
 }
 
 fn main() -> Result<()> {
