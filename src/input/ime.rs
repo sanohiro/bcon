@@ -707,12 +707,25 @@ pub struct ImeClient {
     thread: std::thread::JoinHandle<()>,
 }
 
-impl ImeClient {
-    /// Connect to fcitx5 and create ImeClient
-    ///
-    /// Returns Err if fcitx5 is not running or D-Bus connection fails.
-    /// 3 second timeout.
-    fn try_new(endpoint: Endpoint) -> Result<Self> {
+/// Dropping an unfinished handshake cancels the connection through ImeClient.
+pub struct PendingClient {
+    client: ImeClient,
+    ready: mpsc::Receiver<Result<()>>,
+}
+
+impl PendingClient {
+    /// Prepare an unfocused context while the GPU starts. The login session
+    /// may still be registering fcitx5 on the existing desktop bus.
+    pub fn prepare_session(address: String) -> Result<Self> {
+        Self::start(Endpoint { address, launching: true })
+    }
+
+    pub fn into_ready(self) -> Option<ImeClient> {
+        self.ready.try_recv().ok()?.ok()?;
+        Some(self.client)
+    }
+
+    fn start(endpoint: Endpoint) -> Result<Self> {
         let (event_tx, event_rx) = mpsc::channel::<ImeEvent>();
         let (ready_tx, ready_rx) = mpsc::channel::<Result<()>>();
         let (key_tx, key_rx) = tokio::sync::mpsc::channel::<RawKeyEvent>(64);
@@ -735,19 +748,7 @@ impl ImeClient {
             })
             .map_err(|e| anyhow!("Failed to start IME thread: {}", e))?;
 
-        // Wait for connection (3 second timeout)
-        match ready_rx.recv_timeout(std::time::Duration::from_secs(3)) {
-            Ok(Ok(())) => {}
-            Ok(Err(e)) => return Err(e),
-            Err(mpsc::RecvTimeoutError::Timeout) => {
-                return Err(anyhow!("fcitx5 connection timeout"))
-            }
-            Err(mpsc::RecvTimeoutError::Disconnected) => {
-                return Err(anyhow!("fcitx5 setup ended before connecting"))
-            }
-        }
-
-        Ok(Self {
+        let client = ImeClient {
             event_rx,
             notified,
             key_tx,
@@ -755,7 +756,20 @@ impl ImeClient {
             focus,
             _cancel: cancel,
             thread,
-        })
+        };
+        Ok(Self { client, ready: ready_rx })
+    }
+}
+
+impl ImeClient {
+    /// Wait only on the background connection worker.
+    fn try_new(endpoint: Endpoint) -> Result<Self> {
+        let pending = PendingClient::start(endpoint)?;
+        match pending.ready.recv_timeout(std::time::Duration::from_secs(3)) {
+            Ok(result) => result.map(|()| pending.client),
+            Err(mpsc::RecvTimeoutError::Timeout) => Err(anyhow!("fcitx5 connection timeout")),
+            Err(mpsc::RecvTimeoutError::Disconnected) => Err(anyhow!("fcitx5 setup ended before connecting")),
+        }
     }
 
     /// Send key event to IME (non-blocking)
@@ -917,7 +931,7 @@ async fn ime_async_main(
     if endpoint.launching {
         // The launcher reports a running process before fcitx owns its bus
         // name. Subscribe first so registration cannot race the owner check.
-        // try_new bounds the whole handshake and drops the cancellation sender.
+        // The caller drops the cancellation sender if the handshake runs late.
         let dbus = zbus::fdo::DBusProxy::new(&connection).await?;
         let name = "org.fcitx.Fcitx5";
         let mut owners = dbus.receive_name_owner_changed_with_args(&[(0, name)]).await?;
@@ -1015,9 +1029,13 @@ async fn ime_async_main(
                 let active = *focused.borrow_and_update();
                 // Focus calls share the key dispatch loop. A stalled reply
                 // must not prevent the key timeout from ever starting.
+                let start = trace_latency.then(std::time::Instant::now);
                 let result = tokio::time::timeout(IME_REPLY_TIMEOUT, async {
                     if active { ic.focus_in().await } else { ic.focus_out().await }
                 }).await;
+                if let Some(start) = start {
+                    info!("IME focus active={active}: {} us", start.elapsed().as_micros());
+                }
                 match result {
                     Ok(Ok(())) => {}
                     Ok(Err(e)) => { warn!("IME focus update failed: {e}"); break; }
@@ -1288,8 +1306,12 @@ mod launcher_tests {
     #[cfg(target_os = "linux")]
     fn idle_clients_disconnect_when_fcitx_exits() -> Result<()> {
         let Some((_daemon, address, stop, server)) = fake_fcitx()? else { return Ok(()) };
+        let early = PendingClient::prepare_session(address.clone())?;
+        early.ready.recv_timeout(Duration::from_secs(5))??;
+        let prepared = early.client;
+        assert!(!*prepared.focus.borrow());
         let connect = || ImeClient::try_new(Endpoint { address: address.clone(), launching: false });
-        let clients = [connect()?, connect()?];
+        let clients = [prepared, connect()?];
         std::thread::sleep(Duration::from_millis(200));
         assert!(clients.iter().all(|c| !c.disconnected()));
         let _ = stop.send(());
@@ -1301,6 +1323,21 @@ mod launcher_tests {
         }
         let gone = clients.each_ref().map(|c| c.disconnected());
         assert_eq!(gone, [true, true]);
+        Ok(())
+    }
+
+    #[test]
+    fn startup_only_adopts_a_ready_input_context() -> Result<()> {
+        let (_, client) = test_client()?;
+        let (tx, ready) = mpsc::channel();
+        assert!(PendingClient { client, ready }.into_ready().is_none());
+        assert!(tx.send(Ok(())).is_err());
+
+        let (_, client) = test_client()?;
+        let (tx, ready) = mpsc::channel();
+        tx.send(Ok(()))?;
+        let prepared = PendingClient { client, ready }.into_ready().unwrap();
+        assert!(!*prepared.focus.borrow());
         Ok(())
     }
 

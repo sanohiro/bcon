@@ -1228,6 +1228,11 @@ Install seatd/logind or run as root (or set BCON_BACKEND=vt when root). Error: {
     } else {
         lcd_subpixel.to_lcd_mode()
     };
+    let dbus_addr = input::ime::ensure_ime_environment();
+    let mut early_ime = dbus_addr.as_ref()
+        .filter(|_| cfg.terminal.ime && !is_root && initial_drm_master)
+        .and_then(|address| input::ime::PendingClient::prepare_session(address.clone()).ok());
+
     // Loading the driver holds the dynamic loader lock, which every new thread
     // needs for a moment. Start the input and watcher threads before it.
     let gpu = startup::Gpu::spawn(drm_device.dup_fd()?, lcd_mode, startup.clock())?;
@@ -1298,7 +1303,6 @@ Install seatd/logind or run as root (or set BCON_BACKEND=vt when root). Error: {
 
     startup.mark("main_font");
     // Prepare the desktop session bus before starting a non-root shell.
-    let dbus_addr = input::ime::ensure_ime_environment();
     let extra_env: Vec<(&str, &str)> = if let Some(ref addr) = dbus_addr {
         vec![("DBUS_SESSION_BUS_ADDRESS", addr.as_str())]
     } else {
@@ -3152,6 +3156,14 @@ Install seatd/logind or run as root (or set BCON_BACKEND=vt when root). Error: {
             }
         }
 
+        // Only adopt a ready context for the original user pane. Never wait
+        // for startup or bypass the foreground check to send focus or keys.
+        if let Some(client) = early_ime.take().and_then(input::ime::PendingClient::into_ready) {
+            if cfg.terminal.ime && term.search_generation().is_none()
+                && term.ime_foreground_allowed(nix::unistd::Uid::effective().as_raw()) {
+                ime_states.entry((current_active_pid, None)).or_default().client = Some(client);
+            }
+        }
         if let Some(done) = pending_ime.as_ref().and_then(|(_, _, job)| job.completion()) {
             let (id, uid, _) = pending_ime.take().unwrap();
             if let Ok(result) = done {
